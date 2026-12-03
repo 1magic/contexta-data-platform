@@ -27,6 +27,7 @@
 | **接入作业** | ✅ 成立 | 四段式（fetch→gate→land→record）跑通：门禁拦得住、重跑不重复、锚点读得回、失败不丢批 |
 | **G1 薄切下游** | ✅ 成立 | SQLMesh 从 `raw` 产出 `bronze`：Trino 读得到、去重真的生效、无改动不重刷 |
 | **编排** | ✅ 成立 | Dagster 把 raw → bronze 串成依赖链：落了才触发、上游失败下游不跑、重跑不空转 |
+| **Nessie 持久化** | ✅ 已修 | version store 换 JDBC（PG `nessie` 库）；`docker restart` 后 13 个引用 / 37 行 / 41 条 commit 全在，按 tag 仍能读回 18 行 |
 
 **入口和这份手册都在 `data-platform/infra/`。** 从工作区根用 `make -C data-platform/infra <目标>`，
 或先 `cd data-platform/infra`。命令一律写成短的 `make xxx`，下面省略 `-C` 前缀。
@@ -44,7 +45,7 @@
 ```bash
 make env            # 建 .venv（一次）—— 两个仓共用一个解释器
 make where          # 路径推导不对时先看这个：四个变量 + 存在性
-make up             # 起 postgres / minio / nessie / trino
+make up             # 起 postgres / minio / nessie / trino（pg-init 建完 nessie 库即退出）
 make health         # 四项连通性
 
 make probe          # G0：Trino × Nessie 能不能建 view
@@ -76,7 +77,7 @@ make rollback HASH=xxx YES=1   # ⚠️ 分支级回退，该分支上所有表�
 
 ---
 
-## 这一层的三条边界
+## 这一层的四条边界
 
 ### 1. 结构归平台，数据归生产者
 
@@ -118,6 +119,29 @@ make rollback HASH=xxx YES=1   # ⚠️ 分支级回退，该分支上所有表�
 `make verify-raw` 的第 ③ 项用三条断言把这个语义钉死：
 ⓐ hash 当引用前缀必须 400；ⓑ tag 读旧版本 2 行、main 读新版本 3 行；
 ⓒ 两个引用的 `current_snapshot_id` 不同。任一反转，说明 catalog 行为变了，回来重审设计。
+
+### 4. Nessie 的价值是「全局引用」，不是「存元数据指针」
+
+三层要分清，混起来就会问出「换了 version store 是不是就不用 Nessie 了」：
+
+| 层 | 是什么 | 换 JDBC 后 |
+|---|---|---|
+| Catalog 服务 | Nessie 的 REST 端点：回答「这张表当前指向哪个 metadata.json」、做 commit 冲突检测、维护 branch/tag | **不变**，Trino / Spark / PyIceberg 照样连 `/iceberg/` |
+| version store | Nessie 自己的**记忆介质**——commit 图和 refs 存哪儿 | `IN_MEMORY` → PG |
+| 对象存储 | MinIO 里的 metadata.json / manifest / parquet | **不变** |
+
+version store 是 Nessie 的硬盘，catalog 是 Nessie 的岗位。**换硬盘不等于辞掉岗位。**
+
+真要「不要 Nessie」，得换 catalog 实现本身（Iceberg 自带 JDBC catalog、Polaris 等），
+代价是丢掉**跨表原子提交**和**全局引用**：Iceberg 规范里的分支/标签是**表级**的，
+没有「整个湖仓在某一刻长什么样」这个概念。而本项目的时间旅行、按批打 tag、rollback、
+编排回查全部长在全局引用上——换掉等于把这几样一起重写。
+
+**实现要点**（2026-12-03 落地）：commit 图存 PG 的 `nessie` 库，两张表 `objs` / `refs`，
+`refs.prev_ptr` 就是 commit 链的前驱指针。Nessie 不存表数据，只存「谁指向谁」——
+所以 **PG 卷和 MinIO 桶两个都得在**，少一个就残。
+
+**边界**：它解决的是「容器重启不丢」，**不是**「删了能恢复」。`make clean` 连 PG 卷一起删，照样归零。
 
 ---
 
@@ -302,7 +326,7 @@ DoD 脚本走的也是这条。所以「本地跑通了、换个入口就挂」�
 
 ---
 
-## 八个坑（都踩过了，别再踩第二遍）
+## 十个坑（都踩过了，别再踩第二遍）
 
 
 ### 坑 1：`Cannot obtain metadata` —— 真因在 Nessie，不在 Trino
@@ -415,6 +439,32 @@ step 一失败就直接抛异常，拿不到 result —— 而「失败之后下
 materialization 条数，只能看自己写进 metadata 的 `skipped` 字段。
 第一版就是这么判断错的：跳过被当成跑了，断言永远是绿的，**等于没测**。
 
+### 坑 9：`/docker-entrypoint-initdb.d` 只在**数据卷为空**时跑一次
+
+要给 PG 多建一个库（Nessie 的 `nessie`），最顺手的做法是往 initdb 目录扔一个 `.sql`。
+但那些脚本**只在数据卷首次初始化时执行**。本机 `pg_data` 早就初始化过了，
+脚本放进去永远不会跑——**看着配了、实际静默失效**，比直接报错难查得多。
+
+改用一次性服务（`pg-init`，和 `minio-init` 对称）：每次 `up` 都跑一遍幂等 SQL，
+`restart: "no"`，跑完退出；`nessie` 用 `depends_on: service_completed_successfully` 等它。
+
+**附带一个 YAML 坑**：`entrypoint: >` 折叠标量会把「缩进更深 / 显式换行」的行保留成真实换行，
+`sh` 看到行首的 `&&` 直接 `syntax error near unexpected token`。多行命令要么写成一整行，
+要么别用折叠标量。第一次就是这么挂的，容器 exit 2，报错在 `docker logs ctx-pg-init` 里。
+
+### 坑 10：catalog 被清空后，SQLMesh 的 state 还在说谎
+
+重建 Nessie（换 version store 必然重建）之后，表 / 视图 / tag 全没了，但
+`.state/contexta.duckdb` 里仍然记着「prod 环境已部署、模型无变更」。于是
+`--restate-model` 只重算**物理表**（它还认得那张表），**不会重建视图**——
+`bronze.doc_asset` 这个对外名字就凭空消失了。表现出来是 m3 的 8 条断言一起红，
+而「物理表是 BASE TABLE」那条反而是绿的，很容易误判成列类型问题。
+
+要点：**SQLMesh state 和 catalog 是两份独立的记忆**，catalog 被清 = state 已经过时，
+必须重建 state（备份 duckdb 后让 SQLMesh 重新 `plan prod --auto-apply` 初始化环境）。
+另外全新 state 下 `--restate-model` 会报 `Environment 'prod' must exist`——
+得先跑一次不带 restate 的普通 plan 把环境建出来。
+
 ---
 
 ## 目录
@@ -485,8 +535,9 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
    还没有「多源并行」这个真实场景；
 3. **调度**：现在编排是「按需跑」（`make orchestrate` / UI 点按钮），没有定时。
    要定时就加 Dagster schedule，但先得回答「多久跑一次」——这是业务问题，不是技术问题；
-4. **Nessie 的 version store 要持久化**：现在是 `IN_MEMORY`，容器一重启，
-   **所有表、所有 tag、所有历史全没**（S3 上的数据文件还在，但 catalog 不认了）。
-   这不是「优化项」，是「什么时候炸」的问题——`docker compose down` 就够了；
+4. ~~**Nessie 的 version store 要持久化**~~ —— **已修（2026-12-03）**：换 JDBC version store，
+   commit 图存进 PG 的 `nessie` 库（`objs` / `refs` 两张表）。实测 `docker restart nessie`
+   之后引用、数据、commit 历史一条不少，`load_table(..., ref=<tag>)` 照样读得回旧版本。
+   注意它解决的是「重启不丢」，**不是**「删了能恢复」——`make clean` 连 PG 卷一起删，照样归零；
 5. **tag 清理约定**：`release_*` 长期保留、`pre_rollback_*` 90 天、`seed_*.<batch>.*`
    随批次过期。tag 会堆积，现在只有 main + 几个批次 tag，还来得及定规矩。

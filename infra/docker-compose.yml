@@ -54,14 +54,54 @@ services:
       "
     restart: "no"
 
+  # 一次性建 nessie 库，跑完就退出（restart: no），和 minio-init 对称。
+  #
+  # 为什么不用 /docker-entrypoint-initdb.d：initdb 目录下的脚本**只在数据卷为空的首次
+  # 初始化时执行一次**。本机 pg_data 卷早就初始化过了，脚本放进去永远不会跑 ——
+  # 属于「看着配了、实际静默失效」，比报错难查得多。一次性服务每次 up 都校验一遍，幂等。
+  pg-init:
+    image: pgvector/pgvector:pg16
+    container_name: ctx-pg-init
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: ${PG_PASSWORD:-contexta_dev}
+    # 注意：这里必须是**一整行**。缩进更深 / 显式换行会让 YAML 折叠标量保留真实换行，
+    # bash 看到行首的 && 就直接 syntax error（第一次就是这么挂的）。
+    entrypoint: >
+      /bin/bash -c "
+      ( psql -h postgres -U ${PG_USER:-contexta} -d postgres -tAc \"SELECT 1 FROM pg_database WHERE datname='nessie'\" | grep -q 1 && echo '[pg-init] nessie 库已存在' ) || ( psql -h postgres -U ${PG_USER:-contexta} -d postgres -c 'CREATE DATABASE nessie' && echo '[pg-init] nessie 库已创建' );
+      "
+    restart: "no"
+
   nessie:
     # 钉版本，别用 latest：Nessie 的 REST 端点行为、默认配置项、引用 API 路径都随版本变，
-    # 而且本机的 version store 是 IN_MEMORY（见下方 version store 段），版本一漂，
-    # 重建环境就是「表全没了 + 历史全没了」，排查时会以为是自己的代码坏了。
+    # 版本一漂，「这周实测过的能力边界」下周就不成立了，排查时会以为是自己的代码坏了。
+    # 升级姿势：改 tag → make up → 跑一遍 make verify，别只改数字了事。
     image: ghcr.io/projectnessie/nessie:0.110.1
     container_name: ctx-nessie
+    depends_on:
+      pg-init:
+        condition: service_completed_successfully
     environment:
       QUARKUS_HTTP_PORT: 19120
+      # ── version store：Nessie 的「记忆介质」 ─────────────────────────────
+      # 默认 IN_MEMORY（日志会打 "only for testing purposes"）：容器一重启，
+      # 所有表 / 全部 tag / 全部 commit 历史全没；S3 里的数据文件还在，但 catalog 不认。
+      # 注意换的不是「catalog 角色」—— Trino/Spark 照样连 /iceberg/，上层零感知，
+      # 换的只是 Nessie 把 commit 图存到哪儿。
+      #
+      # JDBC 版本在 PG 里建 objs / refs 两张表（refs 表的 prev_ptr 列就是 commit 链前驱）。
+      # 用 0.110.1 推荐的新写法 quarkus.datasource.postgresql.*：旧写法 quarkus.datasource.*
+      # 仍能跑，但启动会 WARN 要求迁移，留着等于埋一条会断裂的兼容路径。
+      NESSIE_VERSION_STORE_TYPE: JDBC
+      NESSIE_VERSION_STORE_PERSIST_JDBC_DATASOURCE: postgresql
+      QUARKUS_DATASOURCE_POSTGRESQL_JDBC_URL: jdbc:postgresql://postgres:5432/nessie
+      QUARKUS_DATASOURCE_POSTGRESQL_USERNAME: ${PG_USER:-contexta}
+      QUARKUS_DATASOURCE_POSTGRESQL_PASSWORD: ${PG_PASSWORD:-contexta_dev}
+      # 不关的话 Quarkus devservices 会自己拉起一个临时 PG，连的就不是我们这个库
+      QUARKUS_DATASOURCE_DEVSERVICES_ENABLED: "false"
       # Nessie 的 Iceberg REST 端点必须知道"表往哪儿写"，否则 /iceberg/v1/config 直接返
       # 500 "No default-warehouse configured"，Trino 那边只会看到 "Cannot obtain metadata"。
       # 注意：>= 0.91.2 才有 default-options 这一段，之前的版本没有。
