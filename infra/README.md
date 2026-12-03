@@ -285,10 +285,10 @@ raw_doc_asset  ──▶  bronze_doc_asset
 
 ### 三个决定
 
-**1. Dagster 跑在宿主机，不进容器。**
-现有代码全部按 `localhost` 配的（S3 / Nessie / Trino）。进容器就得给每个 endpoint
-做「容器内 vs 宿主机」两套解析——那是独立工程，不该混进「加编排」这一步。
-真要多用户、常驻调度时再谈容器化，那时改的是部署形态，不是 asset 定义。
+**1. Dagster 跑在宿主机，不进容器 —— 这是开发期取舍，不是架构决定。**
+（原先写的理由是「代码全按 `localhost` 配，进容器要做两套 endpoint 解析」，**这条不成立**：
+`catalog.py` 早就留了 `CONTEXTA_CATALOG_URI` / `S3_ENDPOINT` 环境变量口子，真要搬进容器改两个值就行。
+真实理由见下一小节。）
 
 **2. Dagster 不碰 Iceberg，只触发。**
 它读 PG 的证据表、调 SQLMesh，自己不写一行数据。写入权仍在 data-model 手里，
@@ -299,6 +299,43 @@ raw_doc_asset  ──▶  bronze_doc_asset
 那张表本来就是「写给别的系统看的证据」，编排层当它的第一个读者正合适。
 好处很实际：raw 没新数据时 bronze 一行都不动，不是「跑了但没变化」——
 后者会让 Nessie 里堆一串内容完全相同的 commit。
+
+### 它跑在哪：「不在 docker」≠「不在平台里」
+
+把平台拆成两层，这个位置问题就清楚了：
+
+| | 数据面 | 控制面 |
+|---|---|---|
+| 谁 | Trino / Nessie / MinIO / PG | Dagster / SQLMesh state |
+| 干什么 | 存、算 | 决定「什么时候、按什么顺序」 |
+| 挂了的后果 | 读写停摆 | 暂时没人自动触发，手动跑照样通 |
+| 现在跑在 | docker | 笔记本 |
+| 部署时跑在 | 集群 | 集群 |
+
+真实理由三条，都是「值不值」，不是「能不能」：
+
+1. **改得勤**：`definitions.py` 一天改好几轮，容器化把反馈从 2 秒变成 2 分钟；
+2. **它得吃两个仓的代码**：import `data-model` 的模块、调 `sqlmesh` CLI、读 `transforms/` 的配置。
+   塞进镜像 = 把 `.venv` + 两个仓一起打进去（或 bind mount 整个工作区），两种都比直接跑重；
+3. **它没有要保护的运行时状态**。数据面那些（Trino / Nessie / MinIO / PG）挂了是事故；
+   Dagster 挂了重启就行，`.dagster/` 里的运行记录可重建。
+
+换地方部署时它**必须在容器里**，而且是独立部署单元：`dagster-webserver`（UI + API）
++ `dagster-daemon`（schedule / sensor / 重试）+ PG 当 run storage，官方有镜像和 helm chart。
+**职责一字不改，只是从笔记本搬进集群。**
+
+搬家只改三处，全是配置级，不是重写：endpoint 从 `localhost` 换服务名；SQLMesh state 从
+duckdb 换 PG（SQLMesh 启动时自己就在警告 duckdb 不推荐用于生产）；Dagster run storage
+从本地 `.dagster/` 换 PG。
+
+### 这层是可以换掉的
+
+它只做两件事：读 PG 证据、调 SQLMesh。业务逻辑在 `ingest.run` 和模型文件里。
+换成 Airflow / Prefect / Argo / 甚至 cron + 一个脚本，业务代码一行不用动。
+这是有意留的余地——**编排层一旦塞满业务判断，就锁死在某个工具上了**。
+
+反过来，什么时候**可以不要编排器**：如果永远手动 `make orchestrate`。一旦要定时、失败重试、
+「上游没数据下游别跑」这类语义，就得有一个。
 
 ### 「落 0 行」有两种，必须分开判
 
