@@ -19,6 +19,7 @@ DATA_MODEL ?= $(CTX)/data-model
 PY       := $(CTX)/.venv/bin/python
 SQLMESH  := $(CTX)/.venv/bin/sqlmesh
 DAGSTER  := $(CTX)/.venv/bin/dagster
+DAGSTER_DAEMON := $(CTX)/.venv/bin/dagster-daemon
 TRANSFORMS := $(DATA_MODEL)/transforms
 ORCHESTRATION := $(PLATFORM)/orchestration
 # 本地运行态（compute log / 旧 SQLite 残留），配置本体在 orchestration/dagster.yaml
@@ -150,14 +151,34 @@ verify-bronze:   ## DoD：薄切下游（稳定名字/口径对/去重真生效/
 verify-silver:   ## DoD：silver 当前态（口径/一对象一行/upsert 不追加/重建不丢）
 	@$(PY) $(DATA_MODEL)/verify/m5_silver.py
 
-dagster-home:    ## 准备 DAGSTER_HOME：把 dagster.yaml 软链进去（幂等，不覆盖本地运行态）
+dagster-home:    ## 准备 DAGSTER_HOME：把 dagster.yaml / workspace.yaml 软链进去（幂等，不覆盖本地运行态）
 	@mkdir -p $(DAGSTER_HOME)
 	@ln -sfn $(ORCHESTRATION)/dagster.yaml $(DAGSTER_HOME)/dagster.yaml
-	@echo "DAGSTER_HOME=$(DAGSTER_HOME) → $(ORCHESTRATION)/dagster.yaml"
+	@ln -sfn $(ORCHESTRATION)/workspace.yaml $(DAGSTER_HOME)/workspace.yaml
+	@echo "DAGSTER_HOME=$(DAGSTER_HOME) → $(ORCHESTRATION)/{dagster,workspace}.yaml"
 
 dagster: dagster-home  ## 起 Dagster UI：看 asset 图 / run 历史（默认 http://localhost:3000）
 	@test -x $(DAGSTER) || (echo "先 make env"; exit 1)
-	@$(WITH_ENV) cd $(ORCHESTRATION) && DAGSTER_HOME=$(DAGSTER_HOME) $(DAGSTER) dev -f definitions.py
+	@# 故意从 PLATFORM 起、不 cd 进 orchestration：那里放着一份 dagster.yaml，
+	@# 从那儿起 Dagster 会警告「当前目录里的 dagster.yaml 不会被使用」——
+	@# 配置其实生效了（DAGSTER_HOME 里是指向同一份文件的软链），但那行警告足够把人带沟里。
+	@$(WITH_ENV) cd $(PLATFORM) && DAGSTER_HOME=$(DAGSTER_HOME) $(DAGSTER) dev -f orchestration/definitions.py
+
+dagster-daemon: dagster-home  ## 起 dagster-daemon：跑 schedule 与 run 队列（不开 UI，另开一个终端）
+	@test -x $(DAGSTER_DAEMON) || (echo "先 make env"; exit 1)
+	@# 和 make dagster 的关系是**二选一**，不是叠加：dagster dev 自己就在后台起了一个 daemon，
+	@# 再手工起一个，同一个整点会被 tick 两次（两个 daemon 看的是同一份 PG 里的 schedule 状态）。
+	@# 需要 UI 就用 make dagster；只想让它按点跑、不占端口，就用这个。
+	@$(WITH_ENV) cd $(ORCHESTRATION) && DAGSTER_HOME=$(DAGSTER_HOME) $(DAGSTER_DAEMON) run
+
+daemon-status:   ## 调度活着没：查 PG 里的心跳与 tick，不看进程名
+	@$(WITH_ENV) cd $(ORCHESTRATION) && DAGSTER_HOME=$(DAGSTER_HOME) $(PY) daemon_status.py
+
+schedule-off:    ## 关掉定时（状态改成 STOPPED，daemon 重新起来也不会跑）
+	@$(WITH_ENV) cd $(ORCHESTRATION) && DAGSTER_HOME=$(DAGSTER_HOME) $(DAGSTER) schedule stop ingest_all_hourly
+
+schedule-on:     ## 重新打开定时
+	@$(WITH_ENV) cd $(ORCHESTRATION) && DAGSTER_HOME=$(DAGSTER_HOME) $(DAGSTER) schedule start ingest_all_hourly
 
 orchestrate: dagster-home  ## 跑一次编排链（raw → bronze → silver）：make orchestrate [SRC=seed_verify] [FULL=1]
 	@test -x $(PY) || (echo "先 make env"; exit 1)
@@ -176,16 +197,22 @@ verify-multi:    ## DoD：多源（共存不覆盖/水位隔离/缺省按源/跨
 verify-ticket:   ## DoD：加一张表（结构/门禁/业务键幂等/bronze 对齐/旧表不动）
 	@$(PY) $(DATA_MODEL)/verify/m7_ticket.py
 
+verify-ticket-silver:  ## DoD：工单事实表（生命周期/迟到事件/重开/跨租户不合并/重建安全）
+	@$(WITH_ENV) $(PY) $(DATA_MODEL)/verify/m8_ticket_silver.py
+
 verify-state:    ## DoD：state 介质（在 PG 的独立库/跨进程记得住/双向权限边界/不混库）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m8_state_backend.py
 
 verify-run-storage:  ## DoD：run storage 在 PG / CLI 的 run 进库 / 本地 SQLite 已退休 / 四向权限
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m9_run_storage.py
 
+verify-schedule: dagster-home  ## DoD：定时真会跑（定义/配置不退化/心跳进 PG/tick 产生 run/asset 集合对/不改坏数据）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m10_schedule.py
+
 race-probe:      ## 取证（不是 DoD）：多个 plan 同时跑会怎样；跑在 state 克隆库上，不碰真库
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/race_probe.py
 
-verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-orchestration verify-multi verify-ticket verify-state verify-run-storage  ## 十项 DoD 都跑
+verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule  ## 十二项 DoD 都跑
 
 tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
 	@test -n "$(NAME)" || { echo "用法：make tag NAME=release_2026_12_03"; exit 1; }

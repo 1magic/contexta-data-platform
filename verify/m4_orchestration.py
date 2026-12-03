@@ -144,12 +144,17 @@ def main() -> int:
     check("raw 没有上游（它是链头）", not orc.RAW_ASSETS[SOURCE].dependency_keys,
           f"raw 上游 = {orc.RAW_ASSETS[SOURCE].dependency_keys}")
 
-    # 链长由契约决定：doc_asset 有 silver，ticket_event 目前没有。
-    check(
-        "doc_asset 的链是三节，ticket_event 的链是两节（链长跟着契约走）",
-        len(orc.chain_for("seed_s3_apac")) == 3 and len(orc.chain_for("seed_ticket_apac")) == 2,
-        f"apac={len(orc.chain_for('seed_s3_apac'))} ticket={len(orc.chain_for('seed_ticket_apac'))}",
-    )
+    # 链长由契约决定：契约登记了 silver 就是三节，没登记就是两节。
+    # 2026-12-03 起两个契约都有 silver 了（补的是 silver.ticket_current），所以两边都是三节 ——
+    # 这条以前断言「ticket 是两节」，它红过一次，红得对：契约变了，链就该变。
+    # 现在改成断言**链的具体组成**，第三个契约（可能只到 bronze）加进来时也不用再改这里。
+    for src, contract in (("seed_s3_apac", "doc_asset"), ("seed_ticket_apac", "ticket_event")):
+        want = [orc.raw_asset_name(src), orc.bronze_asset_name(contract)]
+        if orc.CONTRACTS[contract]["silver"]:
+            want.append(orc.silver_asset_name(contract))
+        got = [a.key.to_user_string() for a in orc.chain_for(src)]
+        check(f"{src} 的链组成对（raw → bronze → silver，跟着契约走）",
+              got == want, f"实际 {got} / 期望 {want}")
 
     # ---------- ② 有数据 → 自动重算 ----------
     print("\n② 上游落了新行 → bronze 自动重算")

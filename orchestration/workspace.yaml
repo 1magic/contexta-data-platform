@@ -1,0 +1,18 @@
+# 代码位置的声明 —— **dagster-daemon 靠这份文件找到 definitions.py**。
+#
+# 为什么必须有它：`dagster dev -f definitions.py` 的 `-f` 是 dev 命令自己的参数，
+# `dagster-daemon run` **没有** `-f`。daemon 只认 DAGSTER_HOME 里的 workspace.yaml。
+# 少了它，daemon 会正常起来、正常心跳、然后**什么都不跑** —— 因为它不知道去哪儿加载
+# schedule。表是空的、日志是干净的，这是最难查的那类「静默无操作」。
+#
+# 和 dagster.yaml 一样：**唯一真相是这份文件**，`.dagster/workspace.yaml` 是指向它的软链
+# （`make dagster-home` 建；definitions.py 里也有一份兜底软链）。放 DAGSTER_HOME 外面，
+# 是因为 .dagster/ 被 gitignore —— 配置只存在我这台机器上，换个人就跑不起来。
+#
+# relative_path 是相对**这份文件所在目录**（data-platform/orchestration/）的路径：
+#   ../orchestration/definitions.py  →  data-platform/orchestration/definitions.py
+# 走软链时 Dagster 用的是软链所在的目录（.dagster/），所以这里写成从 .dagster/ 出发
+# 也能命中同一份文件 —— 两种解析结果相同，是刻意选这种写法的原因。
+load_from:
+  - python_file:
+      relative_path: ../orchestration/definitions.py

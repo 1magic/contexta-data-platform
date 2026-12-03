@@ -32,6 +32,7 @@
 | **多源** | ✅ 成立 | 第二个源（欧非库）只加了一个 YAML：raw/bronze/silver 三层自动容纳、水位各走各的、缺省策略按源生效；跨源同内容不互相吃 |
 | **第二张表** | ✅ 成立 | `ticket_event` 契约 + `raw.ticket_event` + `bronze.ticket_event`：门禁拦得住 3 类坏事件、**幂等键是业务键不是文件指纹**（重导出落 0 行）、旧表一行没动 |
 | **state 换 PG** | ✅ 成立 | 计算的记忆从 duckdb 文件搬到 PG 独立库 `sqlmesh`（`contexta_sqlmesh` 角色独占）：把 `.state/` 整个挪走仍认得 prod 是最新的、业务角色连不上 state 库、state 角色碰不到业务表；数据行数 224/224/215/35 一字未变 |
+| **工单事实表** | ✅ 成立 | `silver.ticket_current` 一工单一行：5 条事件收成 1 行、**迟到事件不回写当前态**（却前移创建时间）、关闭后重开会把 `closed_at` 变回 NULL、同号工单在 apac / emea 两租户下是两行、restate 后整表指纹不变 |
 | **run storage 换 PG** | ✅ 成立 | 控制面的记忆从 `.dagster/history/runs.db` 搬到 PG 独立库 `dagster`（`contexta_dagster` 角色独占）：CLI 跑的 run 真的进库、`history/` 整个挪走仍列得出历史、四向权限互斥、本地 SQLite 不再被写。顺带修了两个真 bug，见「控制面：run storage 从 SQLite 搬到 PG」 |
 
 **入口和这份手册都在 `data-platform/infra/`。** 从工作区根用 `make -C data-platform/infra <目标>`，
@@ -67,8 +68,10 @@ make sources        # 注册表里有哪些源
 make verify-ingest  # DoD：门禁 / 幂等 / 锚点 / 提交式推进 / 失败可见 / 跨引擎
 make verify-multi   # DoD：多源共存 / 水位隔离 / 缺省按源 / 跨源同内容不互吃
 make verify-ticket  # DoD：加一张表（结构 / 门禁 / 业务键幂等 / bronze 对齐 / 旧表不动）
+make verify-ticket-silver  # DoD：工单事实表（生命周期 / 迟到事件 / 重开 / 跨租户不合并 / 重建安全）
 make verify-state   # DoD：state 在 PG 独立库 / 跨进程记得住 / 双向权限边界 / 不混库
 make verify-run-storage  # DoD：run 在 PG / CLI 的 run 进库 / 本地 SQLite 已退休 / 四向权限
+make verify-schedule  # DoD：定时真会跑（定义 / 存储不退化 / 心跳进 PG / tick 产生 run / asset 集合对）
 make race-probe     # 取证（不是 DoD）：多个 plan 同时跑会怎样；跑在 state 克隆库上，不碰真库
 
 make plan           # SQLMesh 只出计划不落库：看它打算做什么
@@ -77,7 +80,10 @@ make verify-bronze  # DoD：稳定名字 / 口径 / 去重 / 无改动不重刷
 make verify-silver  # DoD：当前态 / 一对象一行 / upsert 只更新不追加 / 重建不丢行
 
 make orchestrate    # 跑一次编排链 raw → bronze → silver（落盘即触发，silver 由上游传播带下去）
-make dagster        # 起 Dagster UI（http://localhost:3000）：看 asset 图 / run 历史
+make dagster        # 起 Dagster UI（http://localhost:3000）：看 asset 图 / run 历史（自带 daemon）
+make dagster-daemon # 只起 daemon：按点跑 schedule、管队列（不开 UI；和上一条二选一）
+make daemon-status  # 调度活着没：查 PG 里的心跳与 tick —— 别看进程名
+make schedule-off   # 关掉定时（再 make schedule-on 打开）
 make verify-orchestration  # DoD：依赖真 / 落库即触发 / 失败不下传 / 空转被拦住 / 传播不重算
 
 make refs           # 有哪些 branch / tag
@@ -85,7 +91,7 @@ make refs-log N=20  # 最近 20 个 commit（message 里能看出是哪张表被
 make tag NAME=xxx   # 打 tag —— 回滚前、发版时、想回看某一点时
 make rollback HASH=xxx YES=1   # ⚠️ 分支级回退，该分支上所有表一起回去
 
-make verify         # 十项 DoD 一起跑（pg / raw / ingest / bronze / silver / 编排 / 多源 / 加表 / state / run storage）
+make verify         # 十二项 DoD 一起跑（pg / raw / ingest / bronze / silver / 编排 / 多源 / 加表 / 工单事实表 / state / run storage / 调度）
 ```
 
 ---
@@ -507,6 +513,93 @@ restate 一律全表重建），**任何存在模型自己表里的「已处理�
 
 ---
 
+## 工单事实表：同一套问题，换了个「流水」
+
+`silver.doc_object` 做完之后，「事件流 → 工单当前态」是同一道题换了个形状：
+**流水都是流水，当前态都是当前态**。所以它和上面那一节是**同构的**，
+差别只在两个地方 —— 主键是什么、以及「当前状态」由哪条事件说了算。
+
+| | bronze.ticket_event | silver.ticket_current |
+|---|---|---|
+| 主键 | `(source_id, event_id)`，`event_id` 由 `(工单号, 事件类型, 发生时间)` 派生 | `(source_id, tenant_id, ticket_id)` |
+| 回答 | 「发生过哪些事件」 | 「这张工单现在什么状态」 |
+| 形态 | append-only 流水，一工单多行 | 一工单一行，新事件进来就更新那行 |
+| 模型 | `FULL` | `INCREMENTAL_BY_UNIQUE_KEY` |
+
+### 「哪几种事件合成一条工单」= 全部四种，口径只有一条
+
+这条口径是真要拍板的业务问题（README 里挂了很久的那个）。最后定的是：
+
+> **当前态只由 `occurred_at` 最大的那条事件决定。**
+
+不是「`ticket_created` 说了算」，也不是「最后一个 `ticket_closed` 说了算」——
+后者会让「关闭之后又收到一条评论」的工单永远显示已关闭，而那正是客服看板上最常见的卡点。
+
+排序键写全三档：`occurred_at DESC, ingested_at DESC, event_id DESC`。
+第二档管「同一时刻的两条不同事件」（补录撞车），第三档是**必须有的最终 tie-break**：
+少了它 `ROW_NUMBER` 结果不稳定，restate 一次当前态就可能翻转 —— 那会让 DoD 时绿时红，
+比直接错更难查。
+
+### 主键为什么是三层
+
+- `tenant_id`：契约只说 `ticket_id` 是 `TCK-\d{6}`，**没承诺全局唯一**。跨租户串数是这个项目
+  最贵的一类事故，所以租户进键 —— 宁可多一行，不许合并。
+- `source_id`：沿用 bronze 那条用血换来的原则「跨源不合并」（见「第二个源」那节的破点二）。
+  两个工单系统里的同号工单是两张单，和 `silver.doc_object` 带 `source_id` 是同一个道理。
+
+为了**真能验到**这一条，加了第二个工单源 `sources/seed_ticket_emea.yaml`：
+造数用的 `ticket_id` 和 apac 完全一样，`tenant_id` 是 `emea`。加它只改了一个 YAML ——
+因为契约已经在了，这正好又把「同一个契约下加源只改配置」验了一遍。
+
+### `created_at` / `closed_at` 允许 NULL，而且 NULL 是有意义的
+
+- `created_at` **只**取真的存在 `ticket_created` 事件的最早时间。没有就是 NULL。
+  不拿 `min(occurred_at)` 冒充 —— 那会把「创建事件漏采了」粉饰成「它有创建时间」，
+  而漏采本来就是要被看见的事。
+- `closed_at` **只在当前处于终态时才填**，取最晚一条「关闭类」事件的时间；
+  后来又来了把状态改回 `open` 的事件，这一格自动变回 NULL。
+  「关闭类」= `event_type = 'ticket_closed'` **或** `payload.status ∈ (resolved, closed)`。
+  为什么不只看 `event_type`：工单系统里 `status` 是业务真相、`event_type` 是动作类型，
+  一次 `ticket_updated` 也可能直接把状态改成 resolved。
+- `pii` **只升不降**：一张工单只要有一条事件是 `high`，整单按 `high` 对待。
+  降级必须是显式动作，不能因为「最后一条恰好是条评论」就自动降下来。
+
+### 迟到事件：这才是这张表不能「只读新行」的原因
+
+文档那边不走增量是为了**幂等**；事件这边还多一条硬理由：
+
+> 迟到事件按**到达顺序**看是新的，按**业务时间**看是旧的。
+
+补录一条 `occurred_at` 在十天前的事件，它**不该**改写当前态，但必须进 `event_count`、
+也可能把 `created_at` 前移。只有整组重算才能同时满足这两条。用「只读新行」的增量做，
+迟到事件会被当成新状态写进去 —— 拿十天前的状态覆盖今天的状态，而且完全静默（表里永远有值）。
+
+`verify-ticket-silver` 的第 ④ 组就是造这个场景：5 条事件跑完（状态 closed、创建 09:00），
+再补一条 08:00 的 `ticket_created`，断言 `created_at` 前移到 08:00、`event_count` 从 5 变 6，
+而**状态 / 优先级 / 处理人 / 最后事件时间 / 关闭时间一格都没动**。
+
+### `verify-ticket-silver` 九组断言
+
+`m8_ticket_silver.py`（data-model 仓的编号），19 项：
+
+| 组 | 断言 | 为什么值得单独一组 |
+|---|---|---|
+| ① | 对外开放是稳定 VIEW，物理表在 `sqlmesh__silver` | 下游只认名字，不认带版本号的物理表 |
+| ② | 造一个工单的完整生命周期（5 条事件，时间戳写死） | 时间戳写死 → `event_id` 稳定 → 每次跑都落 0 行，断言可以反复做 |
+| ③ | 5 条事件 → 1 行，8 格逐格比对 | 状态取自最后一条、创建取最早 created、关闭取关闭那条 |
+| ④ | **迟到事件**：创建时间前移，当前态一格不动 | 见上一节，这是「必须读全量」的唯一理由 |
+| ⑤ | **重开**：关闭后再来事件 → `closed_at` 回 NULL | 防止「关闭时间一旦写上就永远留着」 |
+| ⑥ | **跨租户不合并**：同号工单 apac / emea 各一行 | 租户不进键时表看着一切正常，只是把两家合成了一张 |
+| ⑦ | 全表逐行：`current_event_id` == bronze 里该工单最晚那条（双向 EXCEPT） | 参照答案用另一条路径手写 SQL 算，不 import 模型定义 |
+| ⑧ | 一工单一行（主键唯一） | |
+| ⑨ | restate 后整表指纹不变；`silver.doc_object` 一行没动 | 增量模型重建必须幂等；加表不许动老表 |
+
+探针工单号**每轮换一个**（`TCK-900000 + epoch 秒 % 100000`）：事件是 append-only 的，
+上一轮写进去的 7 条删不掉；固定号会让「第二轮跑到第 ③ 组时已经是 7 条事件、状态还被 ⑤ 改过」——
+第一版就是这么红的。这和 `verify-silver` 每轮换一个对象路径是同一个办法。
+
+---
+
 ## state：从 duckdb 文件搬到 PG
 
 SQLMesh 的 state 是「**计算的记忆**」——决定下次谁要重跑。它和 Iceberg 的 snapshot
@@ -885,7 +978,106 @@ snapshot 一条没少（5 → 7，只多不少）。所以当务之急不是加�
 
 ---
 
-## 二十个坑（都踩过了，别再踩第二遍）
+## 调度：从「按需跑」变成「每小时自己跑」
+
+这一步挂了很久，原因不是难，是**顺序**：定时的前提是「控制面没有本地记忆」——
+run 历史和 state 只要有一个还躺在 `.dagster/` / `.duckdb` 里，daemon 一起来就会和 CLId
+抢同一份文件。前两节把这两块都搬进 PG 之后，它才变成一件纯加法。
+
+### 「多久跑一次」= 每小时整点，这个数字从哪来
+
+不是技术参数，是业务口径：文档源是外部资料库，**小时级延迟可以接受**；
+工单事件流跟着一起跑（4 个源共用一次 run，单次约 40 秒，间隔 3600 秒，不会堆叠）。
+要改就改 `definitions.py` 里那一行 —— 但改之前先回答「多久必须看见上游的变化」。
+
+时区写死 `Asia/Shanghai` 而不是留默认的 UTC：整点调度下两者本来就是同一时刻
+（UTC+8 是整小时偏移），但**以后要是改成「每天 02:00」**，不写时区就会在 UTC 02:00
+（北京时间上午十点）跑一次夜间批。
+
+### 一个 job 跑全部源，不是每源一个 job
+
+`ingest_all` 的 selection = 全部 asset 减去探针源 `raw_seed_verify`（它装的是 DoD 写进去的
+测试对象，不该被定时任务当真数据接进来）。
+
+不做「每源一个 job」的理由：bronze 是一次扇入（一张表、多个上游）。按源拆 job 的话，
+同一小时内 bronze 会被 restate N 次 —— 它是 FULL，每次都全量重算。这和「按源拆 raw asset」
+不矛盾：**raw 是身份，bronze 是表**。
+
+代价说清楚：**任一源挂了，这次 run 的 bronze 与 silver 都不会跑**（Dagster 的下游语义）。
+接受它的理由是上游挂掉本来就该让人看见，而不是让 bronze 拿半份数据算出「看起来正常」的新表。
+真到「源多到互相不该牵连」那天再拆，那时代价换成 bronze 被算 N 次 —— 是个量的问题，不是对错问题。
+
+### 默认状态 RUNNING，不用记得去按开关
+
+起了一个没开的调度器，和没起区别只在心理上。要停：`make schedule-off`
+（`dagster schedule stop ingest_all_hourly`），再开：`make schedule-on`。
+
+### daemon 需要 `workspace.yaml`，而它缺了**不报错**
+
+`dagster dev -f definitions.py` 的 `-f` 是 dev 命令自己的参数，`dagster-daemon run` 没有它。
+daemon 只认 `DAGSTER_HOME/workspace.yaml`。少了这份文件，daemon 会**正常起来、正常心跳、
+然后一个 tick 都不产生** —— 因为它不知道去哪儿加载 schedule。表是空的、日志是干净的。
+所以 `orchestration/workspace.yaml` 和 `dagster.yaml` 是同一套待遇：唯一真相在 `orchestration/`，
+`.dagster/` 放软链，`make dagster-home` 和 `definitions.py` 两处都补（见坑 22）。
+
+### 同一时刻只跑一个 run
+
+`dagster.yaml` 里配了 `QueuedRunCoordinator` + `max_concurrent_runs: 1`。
+这不是性能配置，是**正确性配置**：`make race-probe` 已经量过，4 个 plan 同时 apply
+同一份改动会撞 `_snapshots_pkey`（失败是事务回滚，不会写坏，但白跑）。
+排队挡不住 SQLMesh 的锁问题，它挡住的是**我们自己**会制造的那种并发。
+
+代价：run 不再就地开跑，而是先 QUEUED 等人（daemon）来取。所以 **daemon 没起来的时候，
+UI 点「Materialize」会一直停在 QUEUED**。`dagster dev` 自带 daemon，`make dagster` 不受影响；
+`make dagster-daemon` 与 `make dagster` 是**二选一**（两个 daemon 会让同一个整点被 tick 两次）。
+
+### 怎么判断它真的在跑：查 PG，别查进程
+
+`ps | grep dagster` 是骗人的：`dagster dev` 自带一个 daemon，手工起的是另一个，长得一模一样。
+真正的证据只有两条 —— 心跳有没有在跳、schedule 有没有产生 tick，而它们都在 `dagster` 库里：
+
+```bash
+make daemon-status
+```
+
+它打四段：各 daemon 线程的心跳年龄、代码里声明的 schedule、PG 里**实际生效**的 cron 与状态、
+最近 5 条 tick（带它调度出的 run_id）。`DECLARED_IN_CODE` 不是「没开」，意思是「用户没显式
+start/stop 过，按代码里的默认状态跑」。
+
+### `verify-schedule` 七组断言
+
+`m10_schedule.py`（data-platform 仓），24 项：
+
+| 组 | 断言 | 为什么非它不可 |
+|---|---|---|
+| ① | cron / 时区 / 默认状态 / 挂的 job；job 覆盖的 asset 集合 == 期望 | 在**干净子进程**里读，不让后面的环境变量污染答案 |
+| ② | `PostgresRunStorage` + `PostgresScheduleStorage` + `QueuedRunCoordinator(1)` | schedule storage 是最容易漏的那块：run 搬了、调度状态还躺本地 |
+| ③ | daemon 起得来，心跳真的写进 PG | 「进程还在」不等于「它在干活」 |
+| ④ | 到点真的 tick 了（SUCCESS），且**拿到了它产生的 run_id** | 这是全脚本唯一「配置伪造不出来」的一格 |
+| ⑤ | 那个 run 终态 SUCCESS，物化的 asset 集合不多不少 | 顺带证探针源没被定时任务碰 |
+| ⑥ | 三张表主键唯一、bronze 行数 == raw distinct | 每小时跑一次，幂等坏了表会慢慢跑胖 |
+| ⑦ | 本地 `schedules.db` / `runs.db` 的 mtime 一格没动 | 用「有没有被写」当判据，不是「文件在不在」 |
+
+④ 要一次真实的 tick，而真实周期是一小时 —— 等不起。所以 `definitions.py` 留了一个显式口子
+`CONTEXTA_SCHEDULE_CRON_OVERRIDE`，只在 daemon 那个子进程里设成每分钟，被设时打一条 stderr 警告；
+① 又在**不带它**的子进程里断言真实 cron 仍是整点。默认值有独立证据，不靠自我保证。
+
+### 顺带量到的一件事：库里那个 cron 是**展示用的副本**
+
+用覆盖值跑过之后，`jobs.job_specific_data.cron_schedule` 会一直停在 `* * * * *`。
+但不带覆盖重启 daemon，到点**不会**每分钟 tick（实测 45 秒内零 tick）——
+真正决定 tick 的是代码里的 cron，库里那份是给 UI 和 `schedule preview` 看的。
+不知道这一点会被那个副本吓到，跑去手工改库。
+
+### 还没做的
+
+- **retry / 告警**：现在一次 run 失败就是失败，没人知道。上 `RetryPolicy` 和通知是下一件事；
+- **多 worker**：`max_concurrent_runs: 1` 是「一台机器一个人」的形态，真要并行得先解决 SQLMesh 的锁；
+- compute log 还在本地 `.dagster/storage/<run_id>/`（见上一节）。
+
+---
+
+## 二十三个坑（都踩过了，别再踩第二遍）
 
 
 ### 坑 1：`Cannot obtain metadata` —— 真因在 Nessie，不在 Trino
@@ -1232,6 +1424,51 @@ m9 的 `run_pipeline()` 就是按这个写的，注释里写了为什么不能�
 和坑 19 长得几乎一样 —— 区别是坑 19 里 run.py 自己就不退出，这里 run.py 退了、
 **读它的人**不返回。
 
+### 坑 21：`CAST(payload AS JSON)` 之后 `json_extract_scalar` 恒为 NULL，而且不报错
+
+`payload` 在 raw 里是 `VARCHAR`（契约拍平后的字符串）。想取 `$.status`，最自然的写法是：
+
+```sql
+json_extract_scalar(CAST(payload AS JSON), '$.status')   -- ❌ 恒为 NULL
+json_extract_scalar(json_parse(payload), '$.status')     -- ✅
+```
+
+实测（Trino 475）：前者不报错、不警告、**每一行都是 NULL**。原因是 CAST 把整串当成了一个
+JSON *字符串值*，根节点不是对象，`$.status` 自然取不到。
+最阴的地方是**肉眼看不出**：`substr(CAST(CAST(payload AS JSON) AS VARCHAR), 1, 40)` 打出来
+跟原文一模一样，所以你只会怀疑「数据里是不是没这个字段」。
+下游要是再套一层 `coalesce(..., 'unknown')`，就变成「全表状态都是 unknown」而没人发现。
+
+### 坑 22：`dagster-daemon run` 没有 `-f`，缺 `workspace.yaml` 时它静默地什么都不做
+
+`dagster dev -f definitions.py` 里的 `-f` 是 **dev 子命令**的参数。`dagster-daemon` 不认它，
+它只去 `DAGSTER_HOME/workspace.yaml` 找代码位置。
+
+少了这份文件的现象：daemon 起得来、心跳正常、日志干净、`daemon-status` 显示它活着 ——
+**一个 tick 都不产生**，`job_ticks` 永远是空的。没有一条报错指向「你没配 workspace」。
+
+所以它和 `dagster.yaml` 一个待遇：唯一真相放在 `orchestration/`，`.dagster/` 放软链，
+`make dagster-home` 和 `definitions.py` 两处都补一份。
+教训可以推广：**「进程活着」和「它在干活」是两件事，中间隔着一份配置文件**。
+
+### 坑 23：两个源喂同一批事件时 `event_id` 相同，`count(DISTINCT event_id)` 会少算
+
+`event_id` 由 `(ticket_id, event_type, occurred_at)` 派生 —— 这是契约要的（上游重新导出
+同一批事件时 id 不能变）。副作用是：apac 和 emea 喂同一批假事件时，两边算出**完全相同**的
+`event_id`，区别只在 `source_id`。
+
+于是 `SELECT count(DISTINCT event_id) FROM raw.ticket_event` 得到 76，而
+`SELECT count(*) FROM bronze.ticket_event` 得到 81 —— 看起来像「bronze 比 raw 还多」的
+灵异现象，其实是断言口径错了。正确写法是数 `(source_id, event_id)`：
+
+```sql
+SELECT count(*) FROM (SELECT DISTINCT source_id, event_id FROM iceberg.raw.ticket_event)
+```
+
+同类教训还有一条：`verify-schedule` 的 ⑦ 组第一版断言「`.dagster/schedules/` 下没有
+`schedules.db`」，结果红在一个**切换前遗留的空库**上（0 tick / 0 schedule）。
+**断言「文件在不在」不如断言「它有没有被写」**（比 mtime）——前者会被历史残留骗。
+
 ---
 
 ## 目录
@@ -1256,8 +1493,10 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 │   │       ├── 0005_nessie_anchor.sql  # 锚点列 last_ref/last_commit_hash + 约束
 │   │       └── 0006_revoke_public_connect.sql  # 业务库对 PUBLIC 关掉 CONNECT（边界补齐）
 │   ├── orchestration/              # 编排层：Dagster asset 定义
-│   │   ├── dagster.yaml            # DAGSTER_HOME 的唯一一份配置：run storage = PG
-│   │   ├── definitions.py          # 每源一个 raw_<source>；按契约扇入 bronze；silver 作证
+│   │   ├── dagster.yaml            # DAGSTER_HOME 的唯一一份配置：run storage = PG + 并发 1
+│   │   ├── workspace.yaml          # daemon 靠它找到代码位置（缺了会静默什么都不做）
+│   │   ├── definitions.py          # 每源一个 raw_<source>；按契约扇入 bronze；含每小时 schedule
+│   │   ├── daemon_status.py        # 调度活着没：查 PG 的心跳与 tick（不看进程名）
 │   │   └── run.py                  # 命令行跑一次某源的链（比 dagster CLI 快两个数量级）
 │   └── verify/
 │       ├── probe_catalog.py        # G0 探针，退出码有语义
@@ -1265,6 +1504,7 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 │       ├── m4_orchestration.py     # DoD：按源拆 / 依赖真 / 落库即触发 / 失败不下传 / 扇入不串源
 │       ├── m8_state_backend.py     # DoD：state 介质 / 跨进程记忆 / 双向权限边界 / 不混库
 │       ├── m9_run_storage.py       # DoD：run storage 介质 / 进库 / 本地记忆退休 / 四向权限
+│       ├── m10_schedule.py         # DoD：定时真会跑（心跳 / tick / run / asset 集合 / 不改坏数据）
 │       └── race_probe.py           # 不是 DoD：并发取证（多个 plan 同时跑会怎样）
 └── data-model/        (git)
     ├── contracts/data/
@@ -1274,7 +1514,8 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     │   ├── seed_s3_apac.yaml         # 假数据源（20 份，含 2 份坏样本，lang=zh）
     │   ├── seed_s3_emea.yaml         # 第二个源（同契约，lang=en / pii=none）—— 验「只改 YAML」
     │   ├── seed_ticket_apac.yaml     # 第三个源，**换契约** —— 验「加一张表」
-    │   └── seed_verify.yaml          # verify-ingest 专用源
+    │   ├── seed_ticket_emea.yaml     # 第四个源，同契约换租户 —— 验「同号工单跨租户不合并」
+    │   └── seed_verify.yaml          # 探针专用源（不进定时任务）
     ├── ingest/                       # 接入作业
     │   ├── registry.py               # YAML → SourceSpec
     │   ├── fetch.py                  # ① 取清单（元数据 + 自己算 sha256；需要正文才读）
@@ -1289,7 +1530,8 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     │   └── models/
     │       ├── bronze/doc_asset.sql     # FULL，一 asset 一行，按 ingested_at 取最新
     │       ├── bronze/ticket_event.sql  # FULL，一 event 一行，按 (源, event_id) 收重复接入
-    │       └── silver/doc_object.sql    # 增量 upsert，一对象一行（业务键）
+    │       ├── silver/doc_object.sql    # 增量 upsert，一对象一行（业务键）
+    │       └── silver/ticket_current.sql # 增量 upsert，一工单一行当前态（迟到事件不回写）
     ├── lakehouse/
     │   ├── catalog.py                # 唯一的 Iceberg 入口（含三个坑的规避 + ref 支持）
     │   ├── raw_tables.py             # raw 表定义（唯一真相：结构 + 分区 + 幂等键）
@@ -1302,7 +1544,8 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     │   ├── m3_bronze.py              # DoD：薄切下游六条
     │   ├── m5_silver.py              # DoD：silver 五组（含重建安全回归）
     │   ├── m6_multi_source.py        # DoD：多源六组（含跨源同内容不互吃的回归）
-    │   └── m7_ticket.py              # DoD：加一张表六条（含「重导出不重复入库」）
+    │   ├── m7_ticket.py              # DoD：加一张表六条（含「重导出不重复入库」）
+    │   └── m8_ticket_silver.py       # DoD：工单事实表九组（迟到事件 / 重开 / 跨租户）
 ```
 
 ---
@@ -1318,22 +1561,28 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
    ~~**剩下的尾巴：控制面还是单 asset**~~ —— **也已做（2026-12-03）**：每源一个 `raw_<source>`
    asset，扇入按契约，见「编排层 · 按源拆 asset」；
 3. ~~**第二个契约**~~ —— **已做（2026-12-03）**：`ticket_event` 从契约一路到 `bronze.ticket_event`。
-   见「第二张表：把『加一张表』拆开看」。**没做的是它的 silver**（事件流 → 工单事实表），
-   那要先定「哪几种事件合成一条工单」，是业务口径；
-4. **调度**：现在编排是「按需跑」（`make orchestrate` / UI 点按钮），没有定时。
-   要定时就加 Dagster schedule，但先得回答「多久跑一次」——这是业务问题，不是技术问题；
+   见「第二张表：把『加一张表』拆开看」。
+   ~~**没做的是它的 silver**~~ —— **也已做（2026-12-03）**：`silver.ticket_current` 一工单一行，
+   口径是「只由 `occurred_at` 最大的那条事件决定」，见「工单事实表：同一套问题，换了个『流水』」；
+4. ~~**调度**~~ —— **已做（2026-12-03）**：`ingest_all_hourly` 每小时整点跑 `ingest_all`
+   （全部源一次 run，不含探针源）；`dagster-daemon` + PG 存储 + `max_concurrent_runs: 1`。
+   见「调度：从『按需跑』变成『每小时自己跑』」。**没做的是 retry 与告警** ——
+   现在 run 失败了没人知道，那是下一步；
 5. ~~**Nessie 的 version store 要持久化**~~ —— **已修（2026-12-03）**：换 JDBC version store，
    commit 图存进 PG 的 `nessie` 库（`objs` / `refs` 两张表）。实测 `docker restart nessie`
    之后引用、数据、commit 历史一条不少，`load_table(..., ref=<tag>)` 照样读得回旧版本。
    注意它解决的是「重启不丢」，**不是**「删了能恢复」——`make clean` 连 PG 卷一起删，照样归零；
 6. ~~**SQLMesh state 换 PG**~~ —— **已做（2026-12-03）**：搬到 PG 独立库 `sqlmesh`，
    `contexta_sqlmesh` 角色独占，业务角色连不上、它也碰不到业务表。
-   见「state：从 duckdb 文件搬到 PG」。**没做的是并发本身**：现在只是「结构上允许并发」，
-   两个 plan 同时跑会怎么样还没测过（真跑起来 SQLMesh 会抢同一份 snapshot，那是它自己的锁问题，不是我们的）；
+   见「state：从 duckdb 文件搬到 PG」。**并发也量过了**：见「并发：量过了」，
+   结论是一部分人报错、不是静默坏掉（撞的是 SQLMesh 自己的 `_snapshots_pkey`）；
 7. ~~**Dagster run storage 换 PG**~~ —— **已做（2026-12-03）**：搬到 PG 独立库 `dagster`，
    `contexta_dagster` 角色独占，CLI 与 UI 共用一份 run 记忆。见
    「控制面：run storage 从 SQLite 搬到 PG」。上 daemon 的两个前提（run storage 与 state
    都不在本地）现在都齐了；**并发量过了**，见「并发：量过了」，结论是一部分人报错、不是静默坏掉；
-8. **silver for ticket**：事件流 → 工单事实表。要先定「哪几种事件合成一条工单」，是业务口径；
+8. ~~**silver for ticket**~~ —— **已做（2026-12-03）**：见第 3 条；
+   ~~**调度**~~ —— 见第 4 条；
+   **新冒出来的两条**：① `dagster` 的 run 失败没有重试也没有通知（`RetryPolicy` + 告警）；
+   ② compute log 还写本地 `.dagster/storage/<run_id>/`，要不要进 S3 是个产品决定；
 9. **tag 清理约定**：`release_*` 长期保留、`pre_rollback_*` 90 天、`seed_*.<batch>.*`
    随批次过期。tag 会堆积，现在只有 main + 几个批次 tag，还来得及定规矩。

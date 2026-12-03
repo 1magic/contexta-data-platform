@@ -1,0 +1,391 @@
+"""M10 DoD：**定时真的会跑** —— 不是「配置里写了 schedule」。
+
+这个脚本存在的原因是上一轮 m9 教会的那件事：配置能写成任何样子，绿不绿和它没关系
+（dagster.yaml 写着 PG，实际退回 SQLite，DoD 全绿）。所以这里每一步都要一条
+**配置伪造不出来**的证据：
+
+  ① 代码里的定义     —— cron / 时区 / 默认状态 / job 覆盖了哪些 asset（在**干净的子进程**里读，
+                        不让本进程的环境变量把答案改掉）
+  ② 配置没退化       —— run_coordinator 是排队式且并发 1；schedule/run both 在 PG，不在本地 SQLite
+  ③ daemon 真心跳     —— `daemon_heartbeats` 里出现本次启动的新行（不是「进程还在」）
+  ④ tick 真发生       —— `job_ticks` 里出现一条 SUCCESS 的 tick，并拿到它**产生的 run_id**
+  ⑤ run 真跑完        —— 那个 run 终态 SUCCESS，且物化的 asset 集合 == 期望集合（不多不少）
+  ⑥ 定时跑不改坏数据  —— 三张表主键唯一、bronze 行数 == raw distinct（每小时一次不许把表跑胖）
+  ⑦ 调度记忆不落本地  —— 本地 schedules.db / runs.db 的 mtime 一格没动（用「有没有被写」
+                        做判据，不是「文件在不在」：切换前的遗留空库会让后者误报）
+
+## 为什么允许覆盖 cron
+
+④ 要的是「一次真实的 tick」。真实的周期是一小时，等不起；而「只断言 schedule 定义存在」
+等于拿配置证明配置。所以 definitions.py 留了一个显式口子
+`CONTEXTA_SCHEDULE_CRON_OVERRIDE`，本脚本把它设成每分钟，只在 daemon 那个子进程里生效，
+① 又在不带它的子进程里断言真实 cron 仍是整点 —— 默认值有独立证据，不靠自我保证。
+
+## 顺带量到的一件事（写在这里，免得下次又怀疑）
+
+库里 `jobs.job_specific_data.cron_schedule` 存的是**展示用的副本**，不是 tick 的判据：
+用覆盖值跑过之后，那个副本会一直停在 `* * * * *`；但不带覆盖重启 daemon，
+到点**不会**每分钟 tick（实测 45 秒内零 tick）。真正决定 tick 的是代码里的 cron。
+这一点值得知道，否则会被那个副本吓到，去手工改库。
+
+退出码：
+  0  全过
+  3  连不上 Trino / PG / Dagster 实例
+  4  DoD 有条目没通过
+  5  daemon 起不来或 run 失败
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import psycopg
+
+PLATFORM = Path(__file__).resolve().parents[1]
+CTX = PLATFORM.parent
+ORCHESTRATION = PLATFORM / "orchestration"
+DAGSTER_HOME = PLATFORM / ".dagster"
+DATA_MODEL = CTX / "data-model"
+COMPOSE = PLATFORM / "infra" / "docker-compose.yml"
+DAEMON_BIN = Path(sys.executable).parent / "dagster-daemon"
+
+SCHEDULE_NAME = "ingest_all_hourly"
+JOB_NAME = "ingest_all"
+EXPECTED_CRON = "0 * * * *"
+
+# 期望被物化的 asset —— **手写在这里，不从 definitions 推**。
+# 从模块里读同一个常量来对比自己，是循环论证；这里写的是「我认为定时该跑什么」，
+# 模块变了而我没改这里，⑤ 会红，那正是要的。
+EXPECTED_ASSETS = {
+    "raw_seed_s3_apac", "raw_seed_s3_emea",
+    "raw_seed_ticket_apac", "raw_seed_ticket_emea",
+    "bronze_doc_asset", "bronze_ticket_event",
+    "silver_doc_object", "silver_ticket_current",
+}
+# 探针源不该进定时任务（它装的是 m4/m5/m6 写进去的测试对象）
+MUST_NOT_RUN = {"raw_seed_verify"}
+
+# 覆盖用的 cron：每分钟。只在 daemon 子进程里生效。
+FAST_CRON = "* * * * *"
+
+# DagsterInstance.get() 只认环境变量，不认模块里的常量 —— 不设就是
+# DagsterHomeNotSetError。definitions.py 里也有同样的 setdefault，两边都要有：
+# 本脚本并不总是经过 definitions（① 是故意绕开它的）。
+os.environ.setdefault("DAGSTER_HOME", str(DAGSTER_HOME))
+
+TICK_TIMEOUT = 180      # 等一次 tick（cron 是每分钟，daemon 轮询 30 秒上下，180 秒很宽）
+RUN_TIMEOUT = 420       # 等 run 跑完（4 个源接入 + 一次 plan，实测 60~90 秒）
+
+results: list[tuple[str, bool, str]] = []
+
+
+def check(label: str, ok: bool, detail: str = "") -> bool:
+    results.append((label, ok, detail))
+    print(f"  {'PASS' if ok else 'FAIL'}  {label}" + (f"\n        {detail}" if detail else ""))
+    return ok
+
+
+def trino(sql: str) -> tuple[int, str]:
+    p = subprocess.run(
+        ["docker", "compose", "-f", str(COMPOSE), "exec", "-T", "trino",
+         "trino", "--execute", sql, "--output-format", "TSV"],
+        capture_output=True, text=True, timeout=180,
+    )
+    return p.returncode, (p.stdout.strip() if p.returncode == 0 else (p.stderr or p.stdout).strip())
+
+
+def scalar(sql: str) -> str | None:
+    rc, out = trino(sql)
+    return out.splitlines()[0].strip() if rc == 0 and out else None
+
+
+def child_env(**extra: str) -> dict[str, str]:
+    """子进程环境：继承 + 显式覆盖。**先剔掉 cron 覆盖**，避免本进程的环境漏进去。"""
+    env = {k: v for k, v in os.environ.items() if k != "CONTEXTA_SCHEDULE_CRON_OVERRIDE"}
+    env["DAGSTER_HOME"] = str(DAGSTER_HOME)
+    env.update(extra)
+    return env
+
+
+def pg() -> psycopg.Connection:
+    return psycopg.connect(
+        host="localhost", port=5432,
+        user=os.environ.get("DAGSTER_DB_USER", "contexta_dagster"),
+        password=os.environ["DAGSTER_DB_PASSWORD"],
+        dbname=os.environ.get("DAGSTER_DB_NAME", "dagster"),
+        autocommit=True,
+    )
+
+
+def read_definitions() -> dict:
+    """在**干净子进程**里读 definitions：cron/时区/状态/job 覆盖了哪些 asset。
+
+    为什么不在本进程 import：本脚本等下要把 daemon 的 cron 改成每分钟，
+    一旦本进程也带着那个环境变量，① 断言的就是被覆盖后的值 —— 自己骗自己。
+    """
+    code = (
+        "import json, definitions as d\n"
+        "g = d.defs.resolve_asset_graph()\n"
+        "sel = d.ingest_all_job.selection.resolve(g)\n"
+        "print(json.dumps({\n"
+        "  'schedules': [{'name': s.name, 'cron': s.cron_schedule,"
+        " 'tz': s.execution_timezone, 'status': s.default_status.value,"
+        " 'job': s.job.name} for s in d.defs.schedules],\n"
+        "  'assets': sorted(k.to_user_string() for k in sel),\n"
+        "}))\n"
+    )
+    p = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(ORCHESTRATION), env=child_env(), capture_output=True, text=True, timeout=180,
+    )
+    if p.returncode != 0:
+        raise RuntimeError(f"读 definitions 失败：{p.stderr[-800:]}")
+    # stderr 里可能有那行「调度周期被覆盖」的警告 —— 这里用 stdout 的最后一行 JSON
+    return json.loads(p.stdout.strip().splitlines()[-1])
+
+
+def wait_for(fn, timeout: int, interval: float = 3.0):
+    """轮询直到 fn() 返回真值。超时返回最后一次的结果（None 或假值）。"""
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        last = fn()
+        if last:
+            return last
+        time.sleep(interval)
+    return last
+
+
+def main() -> int:
+    print("=" * 62)
+    print("M10 DoD：定时调度（schedule + daemon）")
+
+    # ---------- ⓪ 预检 ----------
+    print("\n⓪ 预检")
+    if not DAEMON_BIN.exists():
+        print(f"  [FATAL] 找不到 {DAEMON_BIN}，先 make env")
+        return 3
+    if scalar("SELECT 1") != "1":
+        print("  [FATAL] Trino 连不上，先 make up")
+        return 3
+    if not DAGSTER_HOME.joinpath("dagster.yaml").exists():
+        print("  [FATAL] DAGSTER_HOME 里没有 dagster.yaml —— 先 make dagster-home")
+        return 3
+    try:
+        db = pg()
+    except KeyError:
+        print("  [FATAL] 缺 DAGSTER_DB_PASSWORD —— 用 make verify-schedule（它会带上 .env）")
+        return 3
+    except psycopg.Error as e:
+        print(f"  [FATAL] 连不上 dagster 库：{e}")
+        return 3
+    check("daemon 二进制在、Trino 与 dagster 库连得上", True)
+
+    # ⑦ 要的基线必须在 daemon 起来之前记：旧 runs.db 的 mtime 若被 daemon 写过，
+    # 说明 run storage 悄悄退回了本地 SQLite。放在起 daemon 之后再记就等于没记。
+    legacy = DAGSTER_HOME / "history" / "runs.db"
+    legacy_mtime = legacy.stat().st_mtime_ns if legacy.exists() else None
+    # schedules.db 同理。注意这台机器上它**本来就存在**（切成 PG 之前的遗留空库，
+    # 0 tick / 0 schedule —— 第一版就是拿「文件在不在」当证据，于是红在这儿）。
+    # 存在与否不能说明任何事，**有没有被写**才能。
+    sched_db = DAGSTER_HOME / "schedules" / "schedules.db"
+    sched_db_mtime = sched_db.stat().st_mtime_ns if sched_db.exists() else None
+
+    # ---------- ① 代码里的定义 ----------
+    print("\n① 代码里声明的 schedule 与它覆盖的 asset")
+    try:
+        info = read_definitions()
+    except Exception as e:  # noqa: BLE001
+        print(f"  [FATAL] {e}")
+        return 3
+    by_name = {s["name"]: s for s in info["schedules"]}
+    sched = by_name.get(SCHEDULE_NAME)
+    check(f"存在名为 {SCHEDULE_NAME} 的 schedule", sched is not None,
+          f"实际有 {sorted(by_name)}")
+    if sched:
+        check(f"cron 是整点 `{EXPECTED_CRON}`（默认值，没被环境变量改掉）",
+              sched["cron"] == EXPECTED_CRON, f"实际 {sched['cron']!r}")
+        check("时区写死 Asia/Shanghai（以后改成每天几点时这条才有意义）",
+              sched["tz"] == "Asia/Shanghai", f"实际 {sched['tz']}")
+        check("默认状态 RUNNING（daemon 一起来就真的在跑，不用记得去按开关）",
+              sched["status"] == "RUNNING", f"实际 {sched['status']}")
+        check(f"挂的 job 是 {JOB_NAME}", sched["job"] == JOB_NAME, f"实际 {sched['job']}")
+
+    got_assets = set(info["assets"])
+    check("job 覆盖的 asset 集合 == 期望（不多不少）",
+          got_assets == EXPECTED_ASSETS,
+          f"缺 {sorted(EXPECTED_ASSETS - got_assets)} / 多 {sorted(got_assets - EXPECTED_ASSETS)}")
+    check("探针源 raw_seed_verify 不在定时任务里",
+          not (got_assets & MUST_NOT_RUN),
+          f"实际含 {sorted(got_assets & MUST_NOT_RUN)}")
+
+    # ---------- ② 配置没退化 ----------
+    print("\n② 存储与队列配置")
+    import dagster as dg  # noqa: E402 - 放这里是为了 ① 之前不碰 Dagster 的全局状态
+
+    instance = dg.DagsterInstance.get()
+    try:
+        run_storage = type(instance.run_storage).__name__
+        sched_storage = type(instance.schedule_storage).__name__
+        check("run storage 是 PG（不是本地 SQLite）",
+              run_storage == "PostgresRunStorage", f"实际 {run_storage}")
+        # schedule storage 是最容易被漏掉的那块：run 搬了、调度状态还躺在 .dagster/schedules/。
+        check("schedule storage 也是 PG",
+              sched_storage == "PostgresScheduleStorage", f"实际 {sched_storage}")
+
+        coord = type(instance.run_coordinator).__name__
+        limit = getattr(instance.run_coordinator, "_max_concurrent_runs", None)
+        check("run_coordinator 是排队式且 max_concurrent_runs = 1",
+              coord == "QueuedRunCoordinator" and limit == 1,
+              f"实际 {coord} / max_concurrent_runs={limit}")
+
+        # ---------- ③ 起 daemon，等心跳进 PG ----------
+        print("\n③ 起 dagster-daemon（cron 临时覆盖成每分钟），等心跳落 PG")
+        start = datetime.now(timezone.utc).replace(tzinfo=None)
+        log_path = Path("/tmp") / f"m10_daemon_{int(time.time())}.log"
+        # 日志必须落**文件**，不能用管道：Dagster 的 capture_logs 会起 tail 子进程继承
+        # stdout，父进程退了它还握着管道写端 —— 那就是坑 20，这里不再踩第二次。
+        log = log_path.open("w")
+        proc = subprocess.Popen(
+            [str(DAEMON_BIN), "run"],
+            cwd=str(ORCHESTRATION),
+            env=child_env(CONTEXTA_SCHEDULE_CRON_OVERRIDE=FAST_CRON),
+            stdout=log, stderr=subprocess.STDOUT,
+        )
+        try:
+            beat = wait_for(
+                lambda: db.execute(
+                    "SELECT count(*) FROM daemon_heartbeats WHERE timestamp > %s", (start,)
+                ).fetchone()[0] or None,
+                timeout=90,
+            )
+            check("daemon 心跳写进了 PG（daemon_heartbeats 有新行）",
+                  bool(beat), f"日志：{log_path}")
+
+            # ---------- ④ 等一次真实 tick ----------
+            print(f"\n④ 等一次 tick（cron={FAST_CRON}，最多 {TICK_TIMEOUT} 秒）")
+
+            def latest_tick():
+                return db.execute(
+                    "SELECT timestamp,"
+                    "       tick_body::json -> 'status' ->> '__enum__',"
+                    "       tick_body::json -> 'run_ids'"
+                    "  FROM job_ticks WHERE timestamp > %s ORDER BY id DESC LIMIT 1",
+                    (start,),
+                ).fetchone()
+
+            tick = wait_for(latest_tick, timeout=TICK_TIMEOUT, interval=5)
+            check("到点真的产生了 tick（job_ticks 有新行）", bool(tick),
+                  f"日志：{log_path}")
+            if not tick:
+                return 4
+            tick_ts, tick_status, run_ids = tick
+            check("tick 结果是 SUCCESS（不是 SKIPPED/FAILURE）",
+                  tick_status == "TickStatus.SUCCESS", f"实际 {tick_status}")
+            run_ids = run_ids or []
+            check("tick 真的调度出了一个 run（run_ids 非空）", len(run_ids) >= 1,
+                  f"实际 {run_ids}")
+            if not run_ids:
+                return 4
+            run_id = run_ids[0]
+
+            # ---------- ⑤ run 跑完、物化的 asset 对得上 ----------
+            print(f"\n⑤ 等 run {run_id[:8]} 跑完")
+
+            def run_status():
+                row = db.execute("SELECT status FROM runs WHERE run_id = %s", (run_id,)).fetchone()
+                return row[0] if row else None
+
+            final = wait_for(
+                lambda: (lambda s: s if s in ("SUCCESS", "FAILURE", "CANCELED") else None)(run_status()),
+                timeout=RUN_TIMEOUT, interval=4,
+            )
+            check(f"run 终态是 SUCCESS（不是卡在 QUEUED 或失败）",
+                  final == "SUCCESS", f"实际 {final}；日志：{log_path}")
+            if final != "SUCCESS":
+                return 5
+
+            records = instance.get_records_for_run(
+                run_id, of_type=dg.DagsterEventType.ASSET_MATERIALIZATION
+            ).records
+            materialized = {
+                rec.event_log_entry.dagster_event.asset_key.to_user_string()
+                for rec in records
+                if rec.event_log_entry.dagster_event
+            }
+            check("这次 run 物化的 asset 集合 == 期望集合",
+                  materialized == EXPECTED_ASSETS,
+                  f"缺 {sorted(EXPECTED_ASSETS - materialized)} / 多 {sorted(materialized - EXPECTED_ASSETS)}")
+            check("探针源没被定时任务碰：raw_seed_verify 没物化",
+                  not (materialized & MUST_NOT_RUN), "")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:  # pragma: no cover - 兜底
+                proc.kill()
+            log.close()
+
+    finally:
+        # DagsterInstance 是进程级单例且带后台线程，不 dispose 脚本退不出去（上一轮踩过）
+        instance.dispose()
+
+    # ---------- ⑥ 定时跑不改坏数据 ----------
+    print("\n⑥ 定时跑了一轮之后，表没被跑胖")
+    dup_doc = scalar(
+        "SELECT count(*) - count(DISTINCT (source_id, asset_id)) FROM iceberg.bronze.doc_asset"
+    )
+    dup_evt = scalar(
+        "SELECT count(*) - count(DISTINCT (source_id, event_id)) FROM iceberg.bronze.ticket_event"
+    )
+    dup_sil = scalar(
+        "SELECT count(*) - count(DISTINCT (source_id, tenant_id, ticket_id)) "
+        "FROM iceberg.silver.ticket_current"
+    )
+    check("bronze.doc_asset 无重复 (source_id, asset_id)", dup_doc == "0", f"重复 {dup_doc} 行")
+    check("bronze.ticket_event 无重复 (source_id, event_id)", dup_evt == "0", f"重复 {dup_evt} 行")
+    check("silver.ticket_current 无重复工单", dup_sil == "0", f"重复 {dup_sil} 行")
+    # ⚠️ 这里必须数 (source_id, event_id) 而不是只数 event_id：
+    # event_id 由 (工单号, 事件类型, 发生时间) 派生，两个源喂同一批事件时**会算出相同的 id**
+    # —— 那是契约要的。只数 event_id 会把跨源的同号事件合成一个，得到 76 vs 81 这种
+    # 「bronze 比 raw 还多」的假警报（第一版就这么错的）。
+    raw_evt = scalar(
+        "SELECT count(*) FROM (SELECT DISTINCT source_id, event_id FROM iceberg.raw.ticket_event)"
+    )
+    bro_evt = scalar("SELECT count(*) FROM iceberg.bronze.ticket_event")
+    check("bronze.ticket_event 行数 == raw 的 distinct event_id 数（重复接入被吃掉了）",
+          raw_evt == bro_evt, f"raw distinct={raw_evt} / bronze={bro_evt}")
+
+    # ---------- ⑦ 调度记忆不落本地 ----------
+    print("\n⑦ 调度器的记忆不在本地")
+    now_sched = sched_db.stat().st_mtime_ns if sched_db.exists() else None
+    check("本地 schedules.db 的 mtime 一格没动（调度状态没往本地写）",
+          sched_db_mtime is None or now_sched == sched_db_mtime,
+          f"{now_sched} vs 开始时 {sched_db_mtime}"
+          + ("" if sched_db_mtime is None else "（这个文件存在是切换前的遗留空库，不代表退回 SQLite）"))
+    now_mtime = legacy.stat().st_mtime_ns if legacy.exists() else None
+    # 基线就没有本地 runs.db（干净的 checkout）→ 这条无事可证，按通过算，
+    # 否则新机器上跑 DoD 会凭空红一条。
+    check("旧 runs.db 的 mtime 一格没动（daemon 没往它里面写）",
+          legacy_mtime is None or now_mtime == legacy_mtime,
+          f"{now_mtime} vs 开始时 {legacy_mtime}")
+
+    failed = [r for r in results if not r[1]]
+    print("\n" + "=" * 62)
+    print(f"{len(results) - len(failed)}/{len(results)} 通过")
+    if failed:
+        print("未通过：")
+        for label, _, detail in failed:
+            print(f"  · {label}" + (f"\n    {detail}" if detail else ""))
+        return 4
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

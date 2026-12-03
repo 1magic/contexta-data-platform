@@ -8,9 +8,13 @@
 
     raw_seed_s3_apac  ┐
     raw_seed_s3_emea  ├─▶ bronze_doc_asset ─▶ silver_doc_object
-    raw_seed_verify   ┘        （契约 doc_asset）
+    raw_seed_verify   ┘        （契约 doc_asset）      ← 探针源，不进定时任务
 
-    raw_seed_ticket_apac ────▶ bronze_ticket_event        （契约 ticket_event，暂无 silver）
+    raw_seed_ticket_apac ┐
+                         ├─▶ bronze_ticket_event ─▶ silver_ticket_current
+    raw_seed_ticket_emea ┘        （契约 ticket_event）
+
+    每小时的 schedule 跑「除探针源之外的全部」，见文件末尾「定时」那节。
 
 上一版是**一个** `raw_doc_asset` 加上一个 `source` 配置项。能跑，但控制面上是瞎的：
 UI 里看到的是「同一个 asset 被物化了 12 次」，分不出哪个源跑过、哪天跑过；
@@ -71,11 +75,15 @@ from pathlib import Path
 from dagster import (
     AssetExecutionContext,
     AssetKey,
+    AssetSelection,
     Config,
+    DefaultScheduleStatus,
     Definitions,
     Failure,
     FilesystemIOManager,
+    ScheduleDefinition,
     asset,
+    define_asset_job,
 )
 
 HERE = Path(__file__).resolve()
@@ -94,11 +102,15 @@ os.environ.setdefault("DAGSTER_HOME", str(DAGSTER_HOME))
 # **找不到时它不报错，静默退回 SQLite run storage** —— 这正是最难发现的那类问题：
 # 配置明明写了 PG，实际还在写本地文件。所以这里自己补软链，任何入口
 # （run.py / verify / dagster dev）都拿到同一份配置，不依赖「你记得先 make dagster-home」。
-# 唯一真相仍是 orchestration/dagster.yaml，`.dagster/` 只放运行态。
-_DAGSTER_YAML = Path(__file__).resolve().parent / "dagster.yaml"
-_HOME_YAML = DAGSTER_HOME / "dagster.yaml"
-if _DAGSTER_YAML.exists() and not _HOME_YAML.exists():
-    _HOME_YAML.symlink_to(_DAGSTER_YAML)
+#
+# workspace.yaml 同理、后果更极端：daemon 找不到它就**不知道该加载什么代码**，
+# 于是正常心跳、正常退出、一个 tick 都不产生（不是报错，是静默无操作）。
+# 两份都是「唯一真相在 orchestration/，.dagster/ 只放运行态」。
+_SRC_DIR = Path(__file__).resolve().parent
+for _name in ("dagster.yaml", "workspace.yaml"):
+    _src, _link = _SRC_DIR / _name, DAGSTER_HOME / _name
+    if _src.exists() and not _link.exists():
+        _link.symlink_to(_src)
 
 # data-model 不是可安装的包（也没必要是）。把它的根塞进 sys.path 才能 import ingest。
 # 路径从本文件推，不依赖 pwd —— 跟 Makefile 用 MAKEFILE_LIST 而不是 CURDIR 是同一个道理。
@@ -114,10 +126,10 @@ SQLMESH_BIN = Path(sys.executable).parent / "sqlmesh"
 # 契约 → 下游模型。**这是编排层唯一需要知道业务的地方**：它要知道 restate 谁、
 # 以及下游该拿哪个模型的输出当证据。契约没登记在这里 = 有源声明了它但编排不知道怎么跑，
 # 下面 _contract_sources() 会当场报错（不静默跳过）。
-# silver 为 None 表示这个契约暂时只到 bronze —— 事件流的事实表要等 gold 那轮再定口径。
+# silver 为 None 表示这个契约暂时只到 bronze —— 现在两个契约都到底了。
 CONTRACTS: dict[str, dict[str, str | None]] = {
     "doc_asset": {"silver": "silver.doc_object"},
-    "ticket_event": {"silver": None},
+    "ticket_event": {"silver": "silver.ticket_current"},
 }
 
 
@@ -540,8 +552,80 @@ def silver_asset_name(contract: str) -> str | None:
 
 _ALL = [*RAW_ASSETS.values(), *BRONZE_ASSETS.values(), *SILVER_ASSETS.values()]
 
+
+# ------------------------------------------------------------------- 定时
+
+
+# 定时任务**不接**的源。seed_verify 是探针源：m4/m5/m6 往它的 root 里写测试对象，
+# 让定时任务每小时把测试数据当真数据接进来是错的 —— 控制面上也分不清人和机器。
+EXCLUDED_FROM_SCHEDULE = ("seed_verify",)
+
+# RAW_ASSETS 的键是**源 id**（seed_verify），不是 asset 名（raw_seed_verify）——
+# 第一版就是在这里写成了 f"raw_{s}" in RAW_ASSETS，条件恒假、名单恒空、减法失效，
+# 结果 daemon 把探针源也接进来了（日志里 raw_seed_verify 报 Failure 才发现）。
+_excluded_keys = [f"raw_{s}" for s in EXCLUDED_FROM_SCHEDULE if s in RAW_ASSETS]
+
+# 为什么是**一个** job 跑全部源，而不是每源一个 job：
+#   ① bronze 是一次扇入（一张表、多个上游）。按源拆 job 的话，同一小时内 bronze 会被
+#      restate N 次 —— bronze 是 FULL，每次都全量重算，纯浪费，还会在 Nessie 里堆一串
+#      内容相同的 commit。这和「按源拆 raw asset」不矛盾：raw 是身份，bronze 是表。
+#   ② 一个 job 一次 run = 一次 run 里所有 raw 都在场，bronze 的扇入能看见全部上游。
+#
+# 代价说清楚（不藏）：**任一源挂了，这次 run 的 bronze 与 silver 都不会跑**（Dagster 的
+# 下游语义）。也就是一个源的真实故障会挡住另一个源的下游更新。接受它的理由是：
+# 上游挂掉本来就该让人看见，而不是让 bronze 拿半份数据算出「看起来正常」的新表
+# （那正是这个文件开头说的「比直接报错更坏」）。真到「源多到互相不该牵连」那天，
+# 再拆成每源一个 job，那时代价换成 bronze 被算 N 次 —— 是个量的问题，不是对错问题。
+ingest_all_job = define_asset_job(
+    name="ingest_all",
+    selection=(
+        AssetSelection.all() - AssetSelection.keys(*_excluded_keys)
+        if _excluded_keys
+        else AssetSelection.all()
+    ),
+    description="全源接入 → 按契约扇入 bronze → silver。定时任务跑的就是这个 job。",
+)
+
+# 调度周期。**这是业务口径，不是技术参数**：文档源是外部资料库，小时级延迟可以接受；
+# 工单事件流跟着一起跑（4 个源共用一次 run，单次约 40 秒，间隔 3600 秒不会堆叠）。
+# 要改就改这里 —— 但先想清楚「多久必须看见上游的变化」，那才是这个数字的来源。
+#
+# 时区写死 Asia/Shanghai 而不是留默认的 UTC：整点调度下两者本来就是同一个时刻
+# （UTC+8 是整小时偏移，不会把 tick 挪到半点），但**以后要是改成「每天 02:00」**，
+# 不写时区就会在 UTC 02:00（北京时间上午十点）跑一次夜间批。写死是为了那天不出事。
+SCHEDULE_CRON = "0 * * * *"
+SCHEDULE_TIMEZONE = "Asia/Shanghai"
+
+# 覆盖入口：只给 DoD 用（m10 要在一分钟内看见一次 tick，不可能等到整点）。
+# 为什么敢留这个口子：不加它，唯一的替代是「让 DoD 断言 schedule 定义存在」——
+# 那等于拿配置证明配置，而上一轮 m9 已经证明过那种证据一文不值（配置写着 PG、
+# 实际退回 SQLite，照样是绿的）。
+# 风险也写在这儿：**它能静默改掉调度周期**。所以只在被设时打一条 stderr 警告，
+# 并且 m10 会另起一个不带的进程断言真实 cron 仍是整点 —— 默认值有独立证据。
+_CRON_OVERRIDE = os.environ.get("CONTEXTA_SCHEDULE_CRON_OVERRIDE")
+if _CRON_OVERRIDE:
+    SCHEDULE_CRON = _CRON_OVERRIDE
+    sys.stderr.write(
+        f"[warn] 调度周期被 CONTEXTA_SCHEDULE_CRON_OVERRIDE 覆盖为 {SCHEDULE_CRON!r}"
+        "（只该在 DoD 里出现）\n"
+    )
+
+# 默认 RUNNING：`dagster dev` / `dagster-daemon` 一起来就真的在跑，不用再记得去 UI 里按一下。
+# 「记得去按」这件事本身就是漏的一端 —— 起了一个不跑的调度器，和没起区别只在心理上。
+# 要停：`dagster schedule stop ingest_all_hourly`（或用 make schedule-off）。
+ingest_all_hourly = ScheduleDefinition(
+    name="ingest_all_hourly",
+    job=ingest_all_job,
+    cron_schedule=SCHEDULE_CRON,
+    execution_timezone=SCHEDULE_TIMEZONE,
+    default_status=DefaultScheduleStatus.RUNNING,
+    description="每小时整点：全源接入一次，然后按契约扇入 bronze 与 silver。",
+)
+
+
 defs = Definitions(
     assets=_ALL,
+    schedules=[ingest_all_hourly],
     # 默认 IO manager 把上游的 dict 落盘再交给下游。显式写出来是为了让它落在 DAGSTER_HOME 下，
     # 而不是每次跑完就没的临时目录。
     resources={"io_manager": FilesystemIOManager()},
