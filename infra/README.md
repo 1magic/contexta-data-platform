@@ -29,6 +29,7 @@
 | **silver 增量** | ✅ 成立 | `silver.doc_object` 一对象一行：口径对得上 bronze 最新态、upsert 只更新不追加、restate 不丢行 |
 | **编排** | ✅ 成立 | Dagster 把 raw → bronze → silver 串成依赖链：落了才触发、上游失败下游不跑、重跑不空转、传播只算一次 |
 | **Nessie 持久化** | ✅ 已修 | version store 换 JDBC（PG `nessie` 库）；`docker restart` 后 13 个引用 / 37 行 / 41 条 commit 全在，按 tag 仍能读回 18 行 |
+| **多源** | ✅ 成立 | 第二个源（欧非库）只加了一个 YAML：raw/bronze/silver 三层自动容纳、水位各走各的、缺省策略按源生效；跨源同内容不互相吃 |
 
 **入口和这份手册都在 `data-platform/infra/`。** 从工作区根用 `make -C data-platform/infra <目标>`，
 或先 `cd data-platform/infra`。命令一律写成短的 `make xxx`，下面省略 `-C` 前缀。
@@ -61,9 +62,10 @@ make seed           # 造 20 份假文档进 landing 桶（2 份故意坏的）
 make ingest         # 跑一次接入：make ingest [SRC=...] [BATCH=...] [FULL=1]
 make sources        # 注册表里有哪些源
 make verify-ingest  # DoD：门禁 / 幂等 / 锚点 / 提交式推进 / 失败可见 / 跨引擎
+make verify-multi   # DoD：多源共存 / 水位隔离 / 缺省按源 / 跨源同内容不互吃
 
 make plan           # SQLMesh 只出计划不落库：看它打算做什么
-make transform      # 重算 bronze（数据进了 raw 之后必须显式触发）
+make transform      # 重算 bronze（数据进了 raw 之后必须显式触发）；会连带重算 silver
 make verify-bronze  # DoD：稳定名字 / 口径 / 去重 / 无改动不重刷
 make verify-silver  # DoD：当前态 / 一对象一行 / upsert 只更新不追加 / 重建不丢行
 
@@ -168,6 +170,91 @@ fetch  →  gate  →  land  →  record
 半路 kill 留下的那条 `started` 就是线索 —— 没有它，你只知道"少数据了"，不知道少在哪一步。
 
 **加第二个源的成本 = 写一个 `data-model/sources/<id>.yaml`。** 结构、契约、代码都不用动。
+
+
+---
+
+## 第二个源：把「只改 YAML」这句话拿去验
+
+这句话放在文档里很体面，但它是个**可证伪的断言**，所以真做了一个源来验
+（`sources/seed_s3_emea.yaml`：欧非库，同契约、不同 prefix、`lang: en`、`pii: none`）。
+
+结论分三层，**前一层成立，后两层才是真相**：
+
+### 成立的部分（不用改代码）
+
+| 验证 | 结果 |
+|---|---|
+| 注册表认出新源 | `make sources` 直接列出来，含它自己的缺省策略 |
+| 接入跑通 | 20 取 → 18 过 → 18 落，四段式一行没改 |
+| 水位隔离 | `ops.ingest_state` 主键是 `(source_id, partition_key)`，接 B 时 A 的游标纹丝不动 |
+| raw 共存 | 同一张 `raw.doc_asset` 装三个源，`source_id` 区分，互不覆盖 |
+| 下游自动容纳 | `bronze` / `silver` 里直接出现新源，**一行 SQL 没改** |
+| 缺省按源生效 | emea 是 `en`，apac 是 `zh`，各按自己的 YAML |
+
+### 破点一：造数工具把第一个源的特征写死了
+
+`make_seed.upload()` 里原本是 `"lang": "zh"`、标题写死「亚太资料库」。
+结果欧非源造出来的文档叫「亚太资料库 第 01 号文档」，语言全是 `zh`。
+
+问题在于**这看起来像「defaults 没生效」**。真相是 gate 的取值顺序：
+
+```python
+lang = obj.meta.get("lang") or spec.defaults.get("lang")
+```
+
+对象元数据优先。造数工具往元数据里塞了 `zh`，defaults 永远轮不到。
+**是造数工具把自己的假设当成了源的事实**，不是配置链路坏了。
+
+修法是让 `label` / `lang` / `pii` 都从 `spec.defaults` 派生。改完还要反向验一次：
+重造 apac 的 20 份，`make ingest` 必须落 **0 行**（18 份全部指纹重复）——
+证明这次重构没有悄悄改掉老源的字节。
+
+### 破点二（真 bug）：bronze 跨源合并，一份文档会凭空消失
+
+`asset_id = doc_<sha256[:16]>` 是**内容指纹**，契约原话：「同一份文件重复接入必须得到同一个 id」。
+所以两个源提供同一份文件时，算出来的 `asset_id` **完全一样** —— 这符合契约。
+
+但 bronze 原来按 `PARTITION BY asset_id` 去重，等于**跨源合并**：
+
+```
+raw   : apac/xxx.pdf (doc_170eeb78…) + emea/xxx.pdf (doc_170eeb78…)   ← 2 行
+bronze: 只剩 emea 那一行                                              ← 1 行，apac 没了
+silver: 同样只剩 emea
+```
+
+后接入的源把先接入的顶掉，那份文档从 bronze 和 silver 里**凭空消失，且不报错**。
+单源时期永远碰不到；加第二个源以后，也只在「两个源恰好提供同一份文件」时发作——
+而真实环境里这太常见了（法务模板、标准合同、公共数据集，多个业务方各存一份）。
+
+修法：分区键改成 `(source_id, asset_id)` —— **每个源内部对内容去重，跨源各算各的**。
+`m6` 的 ④ 是这条的回归钉子，`m3` 的 ⑤ 则反过来验「同一批里同内容只落一行」。
+
+### 破点三：DoD 断言自己假设了单源
+
+`m3` 原来的口径是「bronze 行数 == raw 里 distinct `asset_id` 数」，去重样本是
+「两个源各塞一份同内容，断言 bronze 只剩一行」—— **这条断言本身在鼓励跨源合并**。
+它一直绿着，因为它在验的正是那个 bug。
+
+现在拆成两条互不重叠的：
+
+| 场景 | 谁验 | 期望 |
+|---|---|---|
+| 同一个源、同一批、两个路径、同内容 | `m3` ⑤ | raw 只落 1 行（land 批内幂等），bronze 1 行 |
+| 两个源、同内容 | `m6` ④ | raw 2 行、bronze 2 行、silver 2 个对象，**谁都不许吃谁** |
+
+顺带查出 `land.append()` 的批内幂等有漏：`seen` 是批前一次性算的，批内不更新，
+所以同一批里两个同内容对象会都落盘。是 `m2` 的「指纹数 == 行数」断言把它抓出来的
+（当时只有那条断言盯着这个维度）。
+
+### 所以准确的说法是
+
+> 加一个**同契约的源**，数据面只改 YAML；但**去重粒度和 DoD 口径必须已经按 (源, 内容) 想过**，
+> 否则新源进来会静默吃掉老源的数据。
+
+控制面还有一件事没做：`raw_doc_asset` 目前是**一个 asset**，源作为 config 传入。
+加源后 UI 里看到的是同一个 asset 的多次物化，分辨不出「哪个源跑过」。
+要按源看新鲜度 / 单独重跑某个源，得改成 Dagster 的分区或 asset factory —— 那是下一步。
 
 
 ---
@@ -459,7 +546,7 @@ DoD 脚本走的也是这条。所以「本地跑通了、换个入口就挂」�
 
 ---
 
-## 十一个坑（都踩过了，别再踩第二遍）
+## 十三个坑（都踩过了，别再踩第二遍）
 
 
 ### 坑 1：`Cannot obtain metadata` —— 真因在 Nessie，不在 Trino
@@ -618,6 +705,63 @@ materialization 条数，只能看自己写进 metadata 的 `skipped` 字段。
 当回归钉子：silver 的证据必须来自 `upstream_plan_output`，一旦有人加回第二次 restate，
 evidence 变成 `fallback_plan_*`，断言立刻红。
 
+### 坑 12：Trino 的 `DELETE` 会让 pyiceberg 读不动这张表
+
+用 Trino 删几行数据（`DELETE FROM iceberg.raw.doc_asset WHERE ...`）之后，
+接入作业直接炸在 land 阶段：
+
+```
+OSError: Not yet implemented: DecodeArrow of DictAccumulator for DeltaLengthByteArrayDecoder.
+```
+
+看起来像「Parquet 文件坏了」。**不是。** 51 个数据文件用 `pyarrow.parquet` 直读，
+一个不差全部成功。真正的调用栈指向 `_read_deletes`：
+
+```
+File "pyiceberg/io/pyarrow.py", line 1024, in _read_deletes
+    table = ds.Scanner.from_fragment(fragment=delete_fragment).to_table()
+```
+
+Trino 走的是 **merge-on-read**：`DELETE` 不重写数据文件，而是写**位置删除文件**。
+pyiceberg 0.10 + pyarrow 26 读这类 delete 文件时会撞上 pyarrow 的
+`DictAccumulator / DeltaLengthByteArray` 未实现。
+
+修法是让 Trino 把 delete 文件合并掉，不是改代码：
+
+```sql
+ALTER TABLE iceberg.raw.doc_asset EXECUTE optimize(file_size_threshold => '10MB');
+-- removed_delete_files_count = 3，之后 pyiceberg 立刻读得动
+```
+
+要点：**同一张 Iceberg 表被多引擎写，delete 文件是跨引擎的坑**。
+Trino / Spark 产生的 position delete，不代表 pyiceberg 读得了；
+平时全量 append 碰不到它，一旦有人 `DELETE` 过，接入链路就断。
+顺手记一条纪律：**本地验证环境里尽量别 `DELETE` 生产表**，要清理就重建。
+
+### 坑 13：`--restate-model` 不做模型 diff，改了 SQL 也静默沿用旧 snapshot
+
+改完 `bronze/doc_asset.sql` 跑 `make transform`（`--restate-model bronze.doc_asset`），
+它照常输出 `full refresh`，看起来跑得很好 —— **但结果还是旧 SQL 算出来的**。
+
+三个证据同时成立才算看清：
+
+1. 物理表名没变（SQLMesh 的物理表名带 snapshot 版本号，SQL 变了应该换名字）
+2. `sqlmesh render bronze.doc_asset` 显示的是**新** SQL（渲染只读文件，不碰 state）
+3. 跑一次**普通** `plan`（不带 `--restate-model`）才吐出 diff：`Directly Modified: bronze.doc_asset (Breaking)`
+
+也就是说：**带 `--restate-model` 的 plan 跳过了「文件 vs prod 环境」的对比**，
+只在现有 snapshot 上重算数据。改结构必须先用普通 plan 把变更落地。
+
+`make transform` 因此是两步：
+
+```makefile
+sqlmesh plan prod --auto-apply --no-prompts                          # 应用模型变更
+sqlmesh plan prod --auto-apply --no-prompts --restate-model bronze.doc_asset   # 强制重算
+```
+
+第一步没改动时就是一句 `No changes`，多花几秒；但少了它，「改了 SQL 没生效」
+会伪装成「改动没效果」，排查方向一开始就是错的。
+
 ---
 
 ## 目录
@@ -649,7 +793,8 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 └── data-model/        (git)
     ├── contracts/data/doc_asset.schema.json
     ├── sources/                      # 源注册表：加源只改这里
-    │   ├── seed_s3_apac.yaml         # 假数据源（20 份，含 2 份坏样本）
+    │   ├── seed_s3_apac.yaml         # 假数据源（20 份，含 2 份坏样本，lang=zh）
+    │   ├── seed_s3_emea.yaml         # 第二个源（同契约，lang=en / pii=none）—— 验「只改 YAML」
     │   └── seed_verify.yaml          # verify-ingest 专用源
     ├── ingest/                       # 接入作业
     │   ├── registry.py               # YAML → SourceSpec
@@ -674,7 +819,8 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     │   ├── m1_raw_tables.py          # DoD：raw 层四项
     │   ├── m2_ingest.py              # DoD：接入作业六条
     │   ├── m3_bronze.py              # DoD：薄切下游六条
-    │   └── m5_silver.py              # DoD：silver 五组（含重建安全回归）
+    │   ├── m5_silver.py              # DoD：silver 五组（含重建安全回归）
+    │   └── m6_multi_source.py        # DoD：多源六组（含跨源同内容不互吃的回归）
 ```
 
 ---
@@ -683,17 +829,21 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 
 候选（会按做完这一步的实际情况定，不提前排）：
 
-1. **bronze → silver**：第二张表，顺手把「增量」真正做起来
-   （bronze 现在是 FULL，每次全量重算；数据量上来必须换 `INCREMENTAL_BY_UNIQUE_KEY`）。
-   Trino 484 的物理表 `MERGE` 已实测可用，这条路上没有引擎障碍；
-2. **第二个契约 / 第二个源**：`raw_ticket_event` 之前先写契约（一次只写一个），
-   顺手验证「加源只改 YAML」这句话是真的；也让编排多一个源——现在只有一个，
-   还没有「多源并行」这个真实场景；
-3. **调度**：现在编排是「按需跑」（`make orchestrate` / UI 点按钮），没有定时。
+1. ~~**bronze → silver**~~ —— **已做（2026-12-03）**：`silver.doc_object` 用
+   `INCREMENTAL_BY_UNIQUE_KEY`，一对象一行；两个失败的「只读新行」方案记在 `silver` 那节；
+2. ~~**第二个源**~~ —— **已做（2026-12-03）**：欧非库只加了一个 YAML 就通了，
+   顺带查出 bronze 跨源合并的真 bug。见「第二个源：把『只改 YAML』这句话拿去验」；
+   **剩下的尾巴：控制面还是单 asset**（源作为 config 传入，UI 里分不出哪个源跑过），
+   要按源看新鲜度 / 单独重跑某个源，得换 Dagster 分区或 asset factory；
+3. **第二个契约**：`raw_ticket_event` 之前先写契约（一次只写一个）。
+   这考的是「加一张表」，和「加一个源」是两件事 —— 后者已经验完；
+4. **调度**：现在编排是「按需跑」（`make orchestrate` / UI 点按钮），没有定时。
    要定时就加 Dagster schedule，但先得回答「多久跑一次」——这是业务问题，不是技术问题；
-4. ~~**Nessie 的 version store 要持久化**~~ —— **已修（2026-12-03）**：换 JDBC version store，
+5. ~~**Nessie 的 version store 要持久化**~~ —— **已修（2026-12-03）**：换 JDBC version store，
    commit 图存进 PG 的 `nessie` 库（`objs` / `refs` 两张表）。实测 `docker restart nessie`
    之后引用、数据、commit 历史一条不少，`load_table(..., ref=<tag>)` 照样读得回旧版本。
    注意它解决的是「重启不丢」，**不是**「删了能恢复」——`make clean` 连 PG 卷一起删，照样归零；
-5. **tag 清理约定**：`release_*` 长期保留、`pre_rollback_*` 90 天、`seed_*.<batch>.*`
+6. **SQLMesh state 换 PG**：现在还是 duckdb，SQLMesh 每次启动都在警告它不推荐用于生产。
+   多源 + 多人以后，duckdb 的单文件并发会先出问题；
+7. **tag 清理约定**：`release_*` 长期保留、`pre_rollback_*` 90 天、`seed_*.<batch>.*`
    随批次过期。tag 会堆积，现在只有 main + 几个批次 tag，还来得及定规矩。

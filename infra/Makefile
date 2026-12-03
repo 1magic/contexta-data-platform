@@ -123,6 +123,11 @@ plan:            ## SQLMesh 只出计划不落库：看它打算做什么
 
 transform:       ## 重算 bronze（FULL 模型 + 外部表变了必须显式触发）；会连带重算 silver
 	@test -x $(SQLMESH) || (echo "先 make env"; exit 1)
+	@# 第 1 步：应用模型定义变更（改过 .sql 才需要，没改就是一句 No changes）
+	@cd $(TRANSFORMS) && $(SQLMESH) plan prod --auto-apply --no-prompts
+	@# 第 2 步：强制重算。EXTERNAL 表的内容变化 SQLMesh 看不见，只能显式 restate。
+	@# 两步缺一不可 —— 实测：带 --restate-model 的 plan **不做模型 diff**，
+	@# 所以改完 SQL 直接 restate 会静默沿用旧 snapshot，看起来跑了其实没生效。
 	@cd $(TRANSFORMS) && $(SQLMESH) plan prod --auto-apply --no-prompts \
 		--restate-model bronze.doc_asset
 
@@ -141,10 +146,13 @@ orchestrate:     ## 跑一次编排链（raw → bronze → silver）：make orc
 	@DAGSTER_HOME=$(PLATFORM)/.dagster $(PY) $(ORCHESTRATION)/run.py \
 		--source $(or $(SRC),seed_s3_apac) $(if $(FULL),--ignore-cursor,)
 
-verify-orchestration:  ## DoD：依赖真 / 落库即触发 / 失败不下传 / 空转被拦住
+verify-orchestration:  ## DoD：依赖真 / 落库即触发 / 失败不下传 / 空转被拦住 / 传播不重算
 	@$(PY) $(PLATFORM)/verify/m4_orchestration.py
 
-verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-orchestration  ## 六项 DoD 都跑
+verify-multi:    ## DoD：多源（共存不覆盖/水位隔离/缺省按源/跨源同内容不互吃/下游不改 SQL）
+	@$(PY) $(DATA_MODEL)/verify/m6_multi_source.py
+
+verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-orchestration verify-multi  ## 七项 DoD 都跑
 
 tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
 	@test -n "$(NAME)" || { echo "用法：make tag NAME=release_2026_12_03"; exit 1; }
