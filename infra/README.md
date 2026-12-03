@@ -31,6 +31,7 @@
 | **Nessie 持久化** | ✅ 已修 | version store 换 JDBC（PG `nessie` 库）；`docker restart` 后 13 个引用 / 37 行 / 41 条 commit 全在，按 tag 仍能读回 18 行 |
 | **多源** | ✅ 成立 | 第二个源（欧非库）只加了一个 YAML：raw/bronze/silver 三层自动容纳、水位各走各的、缺省策略按源生效；跨源同内容不互相吃 |
 | **第二张表** | ✅ 成立 | `ticket_event` 契约 + `raw.ticket_event` + `bronze.ticket_event`：门禁拦得住 3 类坏事件、**幂等键是业务键不是文件指纹**（重导出落 0 行）、旧表一行没动 |
+| **state 换 PG** | ✅ 成立 | 计算的记忆从 duckdb 文件搬到 PG 独立库 `sqlmesh`（`contexta_sqlmesh` 角色独占）：把 `.state/` 整个挪走仍认得 prod 是最新的、业务角色连不上 state 库、state 角色碰不到业务表；数据行数 224/224/215/35 一字未变 |
 
 **入口和这份手册都在 `data-platform/infra/`。** 从工作区根用 `make -C data-platform/infra <目标>`，
 或先 `cd data-platform/infra`。命令一律写成短的 `make xxx`，下面省略 `-C` 前缀。
@@ -65,6 +66,7 @@ make sources        # 注册表里有哪些源
 make verify-ingest  # DoD：门禁 / 幂等 / 锚点 / 提交式推进 / 失败可见 / 跨引擎
 make verify-multi   # DoD：多源共存 / 水位隔离 / 缺省按源 / 跨源同内容不互吃
 make verify-ticket  # DoD：加一张表（结构 / 门禁 / 业务键幂等 / bronze 对齐 / 旧表不动）
+make verify-state   # DoD：state 在 PG 独立库 / 跨进程记得住 / 双向权限边界 / 不混库
 
 make plan           # SQLMesh 只出计划不落库：看它打算做什么
 make transform      # 重算 bronze（数据进了 raw 之后必须显式触发）；会连带重算 silver
@@ -95,6 +97,10 @@ make verify         # 八项 DoD 一起跑（pg / raw / ingest / bronze / silver
 
 它**拿不到**：任何 DDL、任何 DELETE、`idx` 全部、迁移记账表 `mig.*`。
 `make verify-pg` 会逐条验证「越界真的写不进」，不是只验证「该写的写得进」——否则给多了权限也照样全绿。
+
+同一条边界还有一半：**SQLMesh 的 state 也不该被业务角色碰**（它是「计算的记忆」，
+被改了不会报错，只会静默不重跑）。所以 state 住在 PG 的独立库 `sqlmesh`，
+由 `contexta_sqlmesh` 独占 —— 两个角色的权限方向正好相反，`make verify-state` 两侧都量。
 
 ### 2. 迁移只增不改
 
@@ -432,8 +438,14 @@ sqlmesh__bronze.bronze__doc_asset__995983642  ← BASE TABLE，真正存数据
 > 反过来会得到一个必然失败的假断言。**数据进了 raw 而没人触发 transform，bronze 就是旧的。**
 
 **状态库 = 计算的记忆**（决定下次谁要重跑），和 Iceberg 的 snapshot（数据的记忆）不是一回事。
-现在放在本地 `transforms/.state/contexta.duckdb`，够单机跑通；多人协作 / 多 worker 时必须换 PG
-（那时 DDL 权归 data-platform，属于 G2 的事）。
+现在放 PG 的独立库 `sqlmesh`（`state` schema），由 `contexta_sqlmesh` 角色独占 ——
+库和角色都在 `conf/pg/pg-init.sql` 里建，`make up` 时幂等执行。
+
+为什么不放 duckdb 文件了（原来就是 `.state/contexta.duckdb`）：它是**单文件单进程**的。
+state 的本质是**共享记忆** —— CLI 跑一次 plan、编排层跑一次、以后还有 scheduler，
+三者必须看见同一份记忆；放文件里这件事只能靠「别同时跑」回避。
+换成 PG 之后还有一个立刻能测的性质：**把 `.state/` 整个挪走，SQLMesh 照样认得 prod 是最新的**
+（duckdb 时代这一步会直接报 `Environment 'prod' must exist`）。`verify-state` 第 ③ 组钉的就是它。
 
 ### 4. silver：从「内容版本」到「对象当前态」
 
@@ -489,7 +501,98 @@ restate 一律全表重建），**任何存在模型自己表里的「已处理�
 
 ---
 
+## state：从 duckdb 文件搬到 PG
+
+SQLMesh 的 state 是「**计算的记忆**」——决定下次谁要重跑。它和 Iceberg 的 snapshot
+（数据的记忆）是两份独立的东西，所以搬家的时候数据一行都没动，但「记忆」要从零重建。
+
+### 为什么非换不可
+
+duckdb 那个 `.state/contexta.duckdb` 是**单文件单进程**。它只能证明「一台机器、一个进程」跑得通，
+而 state 的本质是**共享记忆**：`make plan` 一次、编排层再 plan 一次、以后还有 scheduler，
+三者必须看见同一份记忆。放文件里这件事永远只能靠「别同时跑」来回避 —— 而「别同时跑」
+是纪律，不是结构。SQLMesh 每次启动都在警告 duckdb 不推荐用于生产，就是这个意思。
+
+### 换了什么（四个地方）
+
+| 改哪 | 改成什么 |
+|---|---|
+| `conf/pg/pg-init.sql` | 建 `sqlmesh` 库 + `contexta_sqlmesh` 角色；`REVOKE CONNECT ... FROM PUBLIC` |
+| `transforms/config.yaml` | `state_connection.type: postgres`，库 `sqlmesh`，`state_schema: state` |
+| `requirements-dev.txt` | 加 `psycopg2-binary`（理由见坑 17，不是重复依赖） |
+| `infra/.env` | `SQLMESH_DB_PASSWORD`；`make up` 时 pg-init 会把库里的密码同步成这个值 |
+
+那个 `REVOKE` 是关键：「业务角色读不到 state」如果靠「记得别 GRANT」，它就是没人去试而已。
+撤掉 PUBLIC 的 CONNECT 之后，`contexta_model` 连 `sqlmesh` 库是**数据库级拒绝**：
+
+```
+FATAL:  permission denied for database "sqlmesh"
+```
+
+反过来也要拦。这两个角色的权限方向是**相反**的，所以不能合成一个：
+
+| 角色 | 能 | 绝不能 |
+|---|---|---|
+| `contexta_model`（接入作业） | 写 `ops` / `gov` 三张表 | 改 state —— 改了等于让下游**静默不重跑** |
+| `contexta_sqlmesh`（state） | 在自己的库里建 schema / 建表（重建记忆的能力） | 碰业务表 —— 读、写、DDL 全拒 |
+
+`verify-state` 的第 ④⑤ 组把两侧都量了：只验「能写」等于没验，只验「拒绝」也不行 ——
+把权限收得太紧，将来真需要重建记忆时反而建不了，所以还反过来断言它**能**在自己库里建表。
+
+### 换的时候会丢什么
+
+记忆清零。三个模型全部当「从没跑过」重新 backfill 一遍：
+
+```
+bronze.doc_asset      [full refresh (224 rows)]
+bronze.ticket_event   [full refresh (35 rows)]
+silver.doc_object     [insert/update rows (215 rows)]
+```
+
+**数据侧一行没变**（224 / 224 / 215 / 35 与切换前逐一对齐）。这就是「state 和 catalog 是两份记忆」
+的实证：换掉记忆、不碰数据，结果必须收敛到同一处。要是 backfill 之后行数变了，
+说明模型本身不幂等 —— 那是模型的 bug，不是搬家的 bug。
+
+顺带复习坑 10：**全新 state 下直接 `--restate-model` 会报 `Environment 'prod' must exist`**。
+bootstrap 的顺序永远是：先一次**普通** `plan prod --auto-apply` 把环境建出来，再谈 restate。
+
+### 怎么证明真的换了（而不是只改了配置）
+
+改配置是最容易糊弄的一步。`verify-state` 的第 ③ 组用的是唯一一个**配置伪造不出来**的证据：
+
+```bash
+mv transforms/.state /tmp/xxx      # 本地 state 文件整个挪走
+sqlmesh plan prod --no-prompts     # → **No changes to plan: project files match the `prod` environment**
+```
+
+duckdb 时代这一步会硬错（`Environment 'prod' must exist`），因为记忆就在那个文件里。
+现在还认得，说明它读的是 PG。同时 duckdb 文件的 mtime 停在切换那一刻 —— 它真的不再被写。
+
+### 密码怎么走（这里有个「改壳不改芯」的坑）
+
+`config.yaml` 里写的是**开发默认值**，目的是让裸 `sqlmesh` 命令也能跑。生产覆盖靠环境变量，
+而 SQLMesh 认的名字是 `SQLMESH__` + 配置路径（双下划线分隔）：
+
+```
+SQLMESH__GATEWAYS__TRINO__STATE_CONNECTION__PASSWORD
+```
+
+注意 `trino` 是**网关名**，不是引擎名 —— 这一串跟着 config.yaml 里的 `gateways.trino` 走，改网关名就得改它。
+
+所以我们 `.env` 里那个友好的 `SQLMESH_DB_PASSWORD` **必须显式桥接过去**，否则会出现最难查的一种状态：
+改了 `.env`、pg-init 把库里的密码也改了、SQLMesh 还在用 config.yaml 里的默认值。
+桥接在 Makefile 的 `WITH_ENV` 里，一行 `export`，注释写了为什么不能删。
+
+（顺便记一个 shell 的坑：`WITH_ENV` 结尾必须是 `... || true;`，不能是 `:`。
+Makefile 里 `@$(WITH_ENV) $(PY) xxx` 是拼接成一行执行的，以 `:` 结尾会变成
+`: /path/python xxx` —— `:` 是内建命令、忽略所有参数，**整条命令被吞掉，而且不报错**。）
+
+
+---
+
 ## 编排层：Dagster 把整条链串起来
+
+
 
 ```
 raw_doc_asset  ──▶  bronze_doc_asset  ──▶  silver_doc_object
@@ -580,9 +683,9 @@ m4 的 ⑥ 专门测这条：兜底跑完必须**没有**重算任何数据。
 + `dagster-daemon`（schedule / sensor / 重试）+ PG 当 run storage，官方有镜像和 helm chart。
 **职责一字不改，只是从笔记本搬进集群。**
 
-搬家只改三处，全是配置级，不是重写：endpoint 从 `localhost` 换服务名；SQLMesh state 从
-duckdb 换 PG（SQLMesh 启动时自己就在警告 duckdb 不推荐用于生产）；Dagster run storage
-从本地 `.dagster/` 换 PG。
+搬家只改三处，全是配置级，不是重写：endpoint 从 `localhost` 换服务名；SQLMesh state
+从 duckdb 换 PG（**已经换了**，见「state：从 duckdb 文件搬到 PG」，不用等到上云）；
+Dagster run storage 从本地 `.dagster/` 换 PG。
 
 ### 这层是可以换掉的
 
@@ -671,7 +774,7 @@ DoD 脚本走的也是这条。所以「本地跑通了、换个入口就挂」�
 
 ---
 
-## 十六个坑（都踩过了，别再踩第二遍）
+## 十七个坑（都踩过了，别再踩第二遍）
 
 
 ### 坑 1：`Cannot obtain metadata` —— 真因在 Nessie，不在 Trino
@@ -755,7 +858,7 @@ ParamValidationError: Non ascii characters found in S3 metadata for key "title"
 顺带一条相反的：`Content-Type` 不受此限，但 `fs.pipe(..., metadata=...)` 的小写参数
 s3fs 会**静默吞掉**，必须用 `Metadata=` / `ContentType=` 这种大写形式才真正传到 S3。
 
-### 坑 7：duckdb 状态库的文件名不能叫 `sqlmesh.duckdb`
+### 坑 7：duckdb 状态库的文件名不能叫 `sqlmesh.duckdb`（duckdb 时代）
 
 ```
 _duckdb.BinderException: Binder Error: Ambiguous reference to catalog or schema "sqlmesh"
@@ -766,7 +869,11 @@ duckdb 用**文件主干**当 catalog 名，而 SQLMesh 的 state schema 也叫 
 于是它分不清 `sqlmesh` 指的是 catalog 还是 schema。报错位置还特别误导——
 出现在 migrate 的 rollback 分支里，看着像状态库迁移坏了。
 
-改文件名即可（现在是 `.state/contexta.duckdb`）。schema 名是 SQLMesh 定的，改不了。
+改文件名即可（当时叫 `.state/contexta.duckdb`）。schema 名是 SQLMesh 定的，改不了。
+
+> 已经换成 PG 了（见「state：从 duckdb 文件搬到 PG」），这条留作历史：
+> **同一个坑在 PG 上不会复现，但会以另一种形式回来** —— 库名和 schema 名重了的时候，
+> 限定名会变成 `sqlmesh.sqlmesh._versions`。所以我们显式写了 `state_schema: state`。
 
 ### 坑 8：Dagster 三个反直觉的默认，每一个都会让人误判
 
@@ -929,6 +1036,24 @@ PG 里违规记录只增不删。
 **断言不要数「这个 batch 有几条」，要数「这次这几个对象怎么样了」** ——
 `WHERE asset_ref = ANY(%s)` 才是精确的。`m4` 早就这么写了，`m7` 第一版又栽了一次。
 
+### 坑 17：SQLMesh 的 postgres 引擎要的是 psycopg**2**，不是项目里已经装好的 psycopg3
+
+```
+ConfigError: Failed to import the 'postgres' engine library. ... 
+Please ensure the required dependency is installed by running: `pip install "sqlmesh[postgres]"`
+```
+
+看着像「没装数据库驱动」，但项目里 `psycopg[binary]` 明明装了、接入作业一直跑得好好的。
+原因是**两个不同的驱动包**：我们自己的代码用 psycopg **3**，SQLMesh 的 postgres
+引擎适配器硬依赖 psycopg **2**（`sqlmesh[postgres]` extra 装的就是 `psycopg2`）。
+两个并存，不是重复依赖 —— `requirements-dev.txt` 里写了理由。
+
+两个细节会让排查跑偏：
+1. **报错发生在加载配置的时候**，不是连库的时候。`state_connection.type` 一改写，
+   任何 `sqlmesh` 命令（包括 `--help` 之外的一切）都会先炸这一步，
+   容易以为是自己 config.yaml 写错了；
+2. 报错文案说「检查 logs/ 目录」——那里没有更多信息，它只是个泛化的导入失败包装。
+
 ---
 
 ## 目录
@@ -943,6 +1068,7 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 │   │   ├── requirements-dev.txt    # 工作区共用依赖，按仓分组标注
 │   │   ├── docker-compose.yml      # postgres / minio / nessie / trino
 │   │   ├── conf/trino/iceberg.properties   # catalog.type=rest（不是 nessie）
+│   │   ├── conf/pg/pg-init.sql     # 组件私有库：nessie / sqlmesh 库 + contexta_sqlmesh 角色
 │   │   ├── migrate.py              # 迁移执行器（checksum 防改历史）
 │   │   └── migrations/
 │   │       ├── 0001_extensions.sql
@@ -956,7 +1082,8 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 │   └── verify/
 │       ├── probe_catalog.py        # G0 探针，退出码有语义
 │       ├── m1_pg_state.py          # DoD：结构 + 幂等 + 权限边界 + 锚点约束
-│       └── m4_orchestration.py     # DoD：按源拆 / 依赖真 / 落库即触发 / 失败不下传 / 扇入不串源
+│       ├── m4_orchestration.py     # DoD：按源拆 / 依赖真 / 落库即触发 / 失败不下传 / 扇入不串源
+│       └── m8_state_backend.py     # DoD：state 介质 / 跨进程记忆 / 双向权限边界 / 不混库
 └── data-model/        (git)
     ├── contracts/data/
     │   ├── doc_asset.schema.json    # 八件套：版本+ID+溯源+本体+完整性+PII+owner+时间
@@ -975,7 +1102,7 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     │   └── run.py                    # 编排 + 提交式推进
     ├── seeds/make_seed.py            # 造假数据源（按契约分发：文档 / 事件）
     ├── transforms/                   # SQLMesh 项目：raw → bronze → silver
-    │   ├── config.yaml               # Trino 网关 + duckdb 状态库
+    │   ├── config.yaml               # Trino 网关 + PG 状态库（sqlmesh 库 / state schema）
     │   ├── external_models.yaml      # 两张 raw 表的列声明（跨仓只传表 + 列）
     │   └── models/
     │       ├── bronze/doc_asset.sql     # FULL，一 asset 一行，按 ingested_at 取最新
@@ -1017,7 +1144,12 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
    commit 图存进 PG 的 `nessie` 库（`objs` / `refs` 两张表）。实测 `docker restart nessie`
    之后引用、数据、commit 历史一条不少，`load_table(..., ref=<tag>)` 照样读得回旧版本。
    注意它解决的是「重启不丢」，**不是**「删了能恢复」——`make clean` 连 PG 卷一起删，照样归零；
-6. **SQLMesh state 换 PG**：现在还是 duckdb，SQLMesh 每次启动都在警告它不推荐用于生产。
-   多源 + 多人以后，duckdb 的单文件并发会先出问题；
-7. **tag 清理约定**：`release_*` 长期保留、`pre_rollback_*` 90 天、`seed_*.<batch>.*`
+6. ~~**SQLMesh state 换 PG**~~ —— **已做（2026-12-03）**：搬到 PG 独立库 `sqlmesh`，
+   `contexta_sqlmesh` 角色独占，业务角色连不上、它也碰不到业务表。
+   见「state：从 duckdb 文件搬到 PG」。**没做的是并发本身**：现在只是「结构上允许并发」，
+   两个 plan 同时跑会怎么样还没测过（真跑起来 SQLMesh 会抢同一份 snapshot，那是它自己的锁问题，不是我们的）；
+7. **Dagster run storage 换 PG**：现在 run 历史在 `.dagster/` 本地文件里，和 state 是同一个毛病
+   —— 换机器就没了、也没法多进程看。它是控制面里最后一块还躺在本地的；
+8. **silver for ticket**：事件流 → 工单事实表。要先定「哪几种事件合成一条工单」，是业务口径；
+9. **tag 清理约定**：`release_*` 长期保留、`pre_rollback_*` 90 天、`seed_*.<batch>.*`
    随批次过期。tag 会堆积，现在只有 main + 几个批次 tag，还来得及定规矩。

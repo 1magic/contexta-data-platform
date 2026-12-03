@@ -54,11 +54,12 @@ services:
       "
     restart: "no"
 
-  # 一次性建 nessie 库，跑完就退出（restart: no），和 minio-init 对称。
+  # 一次性建「组件私有库」和它们的角色，跑完就退出（restart: no），和 minio-init 对称。
+  # 建什么、为什么这么建，全在 conf/pg/pg-init.sql 里（带注释）；这里只管跑它。
   #
-  # 为什么不用 /docker-entrypoint-initdb.d：initdb 目录下的脚本**只在数据卷为空的首次
-  # 初始化时执行一次**。本机 pg_data 卷早就初始化过了，脚本放进去永远不会跑 ——
-  # 属于「看着配了、实际静默失效」，比报错难查得多。一次性服务每次 up 都校验一遍，幂等。
+  # 脚本搬家过一次：原来是一条 psql -c 塞在 bash 里，加第二个库 + 角色 + GRANT 之后，
+  # YAML 折叠标量 / bash 引号 / SQL 引号三层套着，已经读不动也改不动了。
+  # 现在 SQL 归 .sql，compose 只负责把密码通过 psql 变量传进去。
   pg-init:
     image: pgvector/pgvector:pg16
     container_name: ctx-pg-init
@@ -67,11 +68,20 @@ services:
         condition: service_healthy
     environment:
       PGPASSWORD: ${PG_PASSWORD:-contexta_dev}
-    # 注意：这里必须是**一整行**。缩进更深 / 显式换行会让 YAML 折叠标量保留真实换行，
-    # bash 看到行首的 && 就直接 syntax error（第一次就是这么挂的）。
+      # 密码在这里出现，然后经 `-v pwd=...` 交给 psql，所以 pg-init.sql 可以进版本库。
+      SQLMESH_DB_PASSWORD: ${SQLMESH_DB_PASSWORD:-contexta_sqlmesh_dev}
+    volumes:
+      - ./conf/pg/pg-init.sql:/init/pg-init.sql:ro
+    # 两个细节都是被坑出来的：
+    # 1) 缩进必须一致 —— 更深 / 显式换行会让 YAML 折叠标量保留真实换行，
+    #    bash 看到行首的 && 就直接 syntax error（第一次就是这么挂的）。
+    # 2) $$ 是**故意**的：compose 会把 $$ 还原成 $，于是密码由**容器内**展开，
+    #    而不是 compose 在解析时就替换掉 —— 后者的副作用是 `docker compose config`
+    #    会把密码明文打出来。
     entrypoint: >
       /bin/bash -c "
-      ( psql -h postgres -U ${PG_USER:-contexta} -d postgres -tAc \"SELECT 1 FROM pg_database WHERE datname='nessie'\" | grep -q 1 && echo '[pg-init] nessie 库已存在' ) || ( psql -h postgres -U ${PG_USER:-contexta} -d postgres -c 'CREATE DATABASE nessie' && echo '[pg-init] nessie 库已创建' );
+      psql -v ON_ERROR_STOP=1 -v pwd=\"$$SQLMESH_DB_PASSWORD\" -h postgres -U ${PG_USER:-contexta} -d postgres -f /init/pg-init.sql &&
+      echo '[pg-init] nessie / sqlmesh 库 + contexta_sqlmesh 角色就绪'
       "
     restart: "no"
 

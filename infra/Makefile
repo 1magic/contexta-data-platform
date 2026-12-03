@@ -81,7 +81,14 @@ test:            ## 跑契约测试（1 正 N 反）
 	@test -x $(PY) || (echo "先 make env"; exit 1)
 	@$(PY) -m pytest $(DATA_MODEL)/tests -q
 
-WITH_ENV = set -a; [ -f $(ENV_FILE) ] && . $(ENV_FILE); set +a;
+WITH_ENV = set -a; [ -f $(ENV_FILE) ] && . $(ENV_FILE); set +a; \
+           { [ -n "$$SQLMESH_DB_PASSWORD" ] && export SQLMESH__GATEWAYS__TRINO__STATE_CONNECTION__PASSWORD="$$SQLMESH_DB_PASSWORD"; } || true;
+# 上面那一行不是装饰。SQLMesh 认的变量名是「SQLMESH__ + 配置路径」（双下划线分隔），
+# 所以 .env 里的 SQLMESH_DB_PASSWORD 不桥接过去的话**根本不会生效** ——
+# 改了 .env、pg-init 把库里的密码改了、SQLMesh 还在用 config.yaml 里的开发默认值，
+# 表现是登录失败（还算好的）或者你以为换过密码其实没换（更坏）。这就是「改壳不改芯」。
+# 注意结尾必须是 `... || true;` 而不是 `:` —— WITH_ENV 后面直接跟命令，
+# 以 `:` 结尾会变成 `: /path/to/python ...`，`:` 吞掉参数，命令压根不会跑。
 
 migrate: $(ENV_FILE)  ## PG 侧迁移（只有 data-platform 能跑 DDL）
 	@$(WITH_ENV) $(PY) $(INFRA)/migrate.py
@@ -119,17 +126,17 @@ verify-ingest:   ## DoD：接入作业六条（门禁/幂等/锚点/提交式推
 
 plan:            ## SQLMesh 只出计划不落库：看它打算做什么
 	@test -x $(SQLMESH) || (echo "先 make env"; exit 1)
-	@cd $(TRANSFORMS) && $(SQLMESH) plan prod --no-prompts --skip-backfill
+	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) plan prod --no-prompts --skip-backfill
 
 transform:       ## 重算 bronze（FULL 模型 + 外部表变了必须显式触发）；会连带重算下游
 	@test -x $(SQLMESH) || (echo "先 make env"; exit 1)
 	@# 第 1 步：应用模型定义变更（改过 .sql 才需要，没改就是一句 No changes）
-	@cd $(TRANSFORMS) && $(SQLMESH) plan prod --auto-apply --no-prompts
+	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) plan prod --auto-apply --no-prompts
 	@# 第 2 步：强制重算。EXTERNAL 表的内容变化 SQLMesh 看不见，只能显式 restate。
 	@# 两步缺一不可 —— 实测：带 --restate-model 的 plan **不做模型 diff**，
 	@# 所以改完 SQL 直接 restate 会静默沿用旧 snapshot，看起来跑了其实没生效。
 	@# 两张表都 restate：这是「手工兜底」入口，不该有「哦忘了它还有一张表」的余地。
-	@cd $(TRANSFORMS) && $(SQLMESH) plan prod --auto-apply --no-prompts \
+	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) plan prod --auto-apply --no-prompts \
 		--restate-model bronze.doc_asset --restate-model bronze.ticket_event
 
 verify-bronze:   ## DoD：薄切下游（稳定名字/口径对/去重真生效/无改动不重刷）
@@ -140,11 +147,12 @@ verify-silver:   ## DoD：silver 当前态（口径/一对象一行/upsert 不�
 
 dagster:         ## 起 Dagster UI：看 asset 图 / run 历史（默认 http://localhost:3000）
 	@test -x $(DAGSTER) || (echo "先 make env"; exit 1)
-	@cd $(ORCHESTRATION) && DAGSTER_HOME=$(PLATFORM)/.dagster $(DAGSTER) dev -f definitions.py
+	@$(WITH_ENV) cd $(ORCHESTRATION) && DAGSTER_HOME=$(PLATFORM)/.dagster $(DAGSTER) dev -f definitions.py
 
 orchestrate:     ## 跑一次编排链（raw → bronze → silver）：make orchestrate [SRC=seed_verify] [FULL=1]
 	@test -x $(PY) || (echo "先 make env"; exit 1)
-	@DAGSTER_HOME=$(PLATFORM)/.dagster $(PY) $(ORCHESTRATION)/run.py \
+	@# WITH_ENV 必须有：编排层调 SQLMesh 是 subprocess，state 密码从环境继承。
+	@$(WITH_ENV) DAGSTER_HOME=$(PLATFORM)/.dagster $(PY) $(ORCHESTRATION)/run.py \
 		--source $(or $(SRC),seed_s3_apac) $(if $(FULL),--ignore-cursor,)
 
 verify-orchestration:  ## DoD：依赖真 / 落库即触发 / 失败不下传 / 空转被拦住 / 传播不重算
@@ -156,7 +164,10 @@ verify-multi:    ## DoD：多源（共存不覆盖/水位隔离/缺省按源/跨
 verify-ticket:   ## DoD：加一张表（结构/门禁/业务键幂等/bronze 对齐/旧表不动）
 	@$(PY) $(DATA_MODEL)/verify/m7_ticket.py
 
-verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-orchestration verify-multi verify-ticket  ## 八项 DoD 都跑
+verify-state:    ## DoD：state 介质（在 PG 的独立库/跨进程记得住/双向权限边界/不混库）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m8_state_backend.py
+
+verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-orchestration verify-multi verify-ticket verify-state  ## 九项 DoD 都跑
 
 tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
 	@test -n "$(NAME)" || { echo "用法：make tag NAME=release_2026_12_03"; exit 1; }

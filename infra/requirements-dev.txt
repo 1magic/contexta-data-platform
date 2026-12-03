@@ -10,6 +10,13 @@
 # data-platform：infra/migrate.py 跑 DDL、verify/ 直连 PG 查结构
 # data-model：ingest/db.py 以受限角色写 ops / gov 三张表
 psycopg[binary]>=3.2
+# 上面那个是 psycopg **3**，下面这个是 psycopg2 —— 不是重复依赖，两个都得装：
+#   · 我们的代码用 psycopg3（psycopg.connect，带 autocommit / 管道等新 API）
+#   · SQLMesh 的 postgres 引擎适配器硬依赖 psycopg2（它的 extra 是 `sqlmesh[postgres]` → psycopg2），
+#     state_connection 换成 postgres 之后，缺了它会在**加载配置**时就报
+#     "Failed to import the 'postgres' engine library"，而不是等到连库的时候。
+#     报错文案给的修法就是 `pip install "sqlmesh[postgres]"`，装的就是这个。
+psycopg2-binary>=2.9
 
 # ── data-model（湖仓侧：写 Iceberg + 接入作业 + 契约测试） ─────────
 jsonschema>=4.21
