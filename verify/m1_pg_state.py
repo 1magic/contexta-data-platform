@@ -68,16 +68,33 @@ def allowed(c: psycopg.Connection, sql: str) -> tuple[bool, str]:
         return False, str(e).strip().splitlines()[0]
 
 
+def rejects(c: psycopg.Connection, sql: str, expect: str) -> tuple[bool, str]:
+    """执行一条「必须被约束拒绝」的语句。返回 (是否符合预期, 错误摘要)。
+
+    跟 denied() 分开：denied 认的是权限错误（permission denied / must be owner），
+    这里认的是约束错误（violates check constraint）。混在一起会把「约束坏了」
+    当成「权限没问题」放过。
+    """
+    try:
+        c.execute(sql)
+        return False, "居然写进去了（约束没生效？）"
+    except psycopg.Error as e:
+        msg = str(e).strip().splitlines()[0]
+        return (expect in msg.lower()), msg
+
+
 EXPECTED_TABLES = {
     ("ops", "ingest_state"): {
         "source_id", "partition_key", "cursor_updated_at", "cursor_id",
         "last_batch_id", "last_snapshot_id", "last_success_at",
         "consecutive_failures", "updated_at",
+        "last_ref", "last_commit_hash",
     },
     ("ops", "run_evidence"): {
         "run_id", "source_id", "batch_id", "stage", "status",
         "rows_read", "rows_landed", "rows_rejected", "snapshot_id",
         "started_at", "finished_at", "detail",
+        "nessie_ref", "nessie_commit_hash",
     },
     ("gov", "contract_violation"): {
         "id", "occurred_at", "source_id", "batch_id", "asset_ref",
@@ -121,6 +138,26 @@ def main() -> int:
             continue
         missing = sorted(want_cols - got)
         check(f"{schema}.{table} 列齐全", not missing, f"缺 {missing}" if missing else f"{len(got)} 列")
+
+    # 锚点列光「在」没用，约束得真拦得住 —— 否则「记了锚点」跟没记一样。
+    ok, err = rejects(
+        admin,
+        "INSERT INTO ops.ingest_state (source_id, last_commit_hash) VALUES ('verify-bad-hash', 'abc')",
+        "check constraint",
+    )
+    check("坏 commit hash 写不进（64 位 hex 约束）", ok, err)
+
+    ok, err = rejects(
+        admin,
+        "INSERT INTO ops.run_evidence (run_id, source_id, batch_id, stage, status, started_at, nessie_ref)"
+        " VALUES ('verify-bad-ref', 'verify-bad-ref', 'b', 'land', 'started', now(), '9digit_first')",
+        "check constraint",
+    )
+    check("坏引用名写不进（必须字母开头）", ok, err)
+
+    # 管理员兜底清理：约束真的坏了的时候，上面那两句会写进去，别留下来恶心下一次。
+    admin.execute("DELETE FROM ops.ingest_state WHERE source_id IN ('verify-bad-hash')")
+    admin.execute("DELETE FROM ops.run_evidence WHERE source_id = 'verify-bad-ref'")
     print()
 
     # ---------- ② 迁移幂等 ----------
