@@ -26,6 +26,7 @@
 | **版本锚点决策** | ✅ 落定 | 锚点 = `(ref, commit hash)` 二元组；A 案（接受 Nessie 语义）已落地，见下文第三条边界 |
 | **接入作业** | ✅ 成立 | 四段式（fetch→gate→land→record）跑通：门禁拦得住、重跑不重复、锚点读得回、失败不丢批 |
 | **G1 薄切下游** | ✅ 成立 | SQLMesh 从 `raw` 产出 `bronze`：Trino 读得到、去重真的生效、无改动不重刷 |
+| **silver 增量** | ✅ 成立 | `silver.doc_object` 一对象一行：口径对得上 bronze 最新态、upsert 只更新不追加、restate 不丢行 |
 | **编排** | ✅ 成立 | Dagster 把 raw → bronze 串成依赖链：落了才触发、上游失败下游不跑、重跑不空转 |
 | **Nessie 持久化** | ✅ 已修 | version store 换 JDBC（PG `nessie` 库）；`docker restart` 后 13 个引用 / 37 行 / 41 条 commit 全在，按 tag 仍能读回 18 行 |
 
@@ -64,6 +65,7 @@ make verify-ingest  # DoD：门禁 / 幂等 / 锚点 / 提交式推进 / 失败�
 make plan           # SQLMesh 只出计划不落库：看它打算做什么
 make transform      # 重算 bronze（数据进了 raw 之后必须显式触发）
 make verify-bronze  # DoD：稳定名字 / 口径 / 去重 / 无改动不重刷
+make verify-silver  # DoD：当前态 / 一对象一行 / upsert 只更新不追加 / 重建不丢行
 
 make orchestrate    # 跑一次编排链 raw → bronze（落盘即触发，不用再手动 transform）
 make dagster        # 起 Dagster UI（http://localhost:3000）：看 asset 图 / run 历史
@@ -269,6 +271,57 @@ sqlmesh__bronze.bronze__doc_asset__995983642  ← BASE TABLE，真正存数据
 现在放在本地 `transforms/.state/contexta.duckdb`，够单机跑通；多人协作 / 多 worker 时必须换 PG
 （那时 DDL 权归 data-platform，属于 G2 的事）。
 
+### 4. silver：从「内容版本」到「对象当前态」
+
+这一步最容易做错的地方，是没分清 bronze 和 silver 各自的主键是什么：
+
+| | bronze.doc_asset | silver.doc_object |
+|---|---|---|
+| 主键 | `asset_id` = `doc_` + `sha256[:16]` —— **内容指纹** | `(source_id, object_uri)` —— **业务对象** |
+| 回答 | 「有过哪些内容版本」 | 「现在有哪些文档、各自长什么样」 |
+| 形态 | append-only 流水，同对象可多行 | 一对象一行，改了内容就更新那行 |
+| 模型 | `FULL` | `INCREMENTAL_BY_UNIQUE_KEY` |
+
+同一个文档改了内容 → 新 `asset_id` → bronze 多一行；silver 里还是那一行，只是 `current_asset_id` 变了。
+`verify-silver` 的第 ④ 组就是造这个场景：同一个 S3 路径先写 v1 再覆盖成 v2，
+断言 bronze 攒到 2 个版本、silver 仍是 1 行、且那行的内容版本换成了新的。
+
+**为什么 silver 能上增量、bronze 不能**：bronze 的语义是「每个 asset_id 取最新一次接入」，
+跨全表——新来一批也得重扫全部历史才能确认自己是更新的那个。silver 是 upsert，
+新批次没碰到的对象原样不动（MERGE 规则三）。这里的收益不是「读得少」（结果集本来就小），
+而是**写变成 upsert**：表结构、主键、下游依赖都稳定。
+
+#### 「只读新行」试了两个方案，都不成立
+
+**方案一：时间窗口** `WHERE ingested_at BETWEEN @start_tstz AND @end_tstz` → 跑出 0 行。
+不在 SQL，在时钟：SQLMesh 的 interval 只推进到**已结束**的周期。今天进来的数据属于今天
+这个还没结束的 interval，plan 到不了，`sqlmesh run` 也拒绝（`No models are ready to run`，
+下次 `2026-12-04 08:00`）。结果是「当前态表」要等到第二天才看得见今天的数据。
+附带踩到：`@start_ts` / `@start_tstz` 渲染出来**都是 varchar**（26 / 32 字符），
+跟 `timestamp with time zone` 比较会被 Trino 拒；而且分隔符是**空格不是 T**
+（`'2026-12-02 23:59:59.999999+00:00'`），所以 `from_iso8601_timestamp()` 反而报 malformed。
+真要按窗口过滤，正确写法是 `CAST(@start_tstz AS TIMESTAMP WITH TIME ZONE)`。
+
+**方案二：自引用水位** `WHERE ingested_at > (SELECT max(current_ingested_at) FROM @this_model)`
+→ **会丢数据**。实测：表先有 34 行，新来 18 行，重跑之后表里只剩 18 行。
+根因是 backfill 时 `@this_model` 解析成**逻辑视图**，指向的还是**旧**物理表 ——
+水位读到旧表的 `06:31:58`，只捞出 18 行新数据，写进**新**的空物理表，旧的 34 行
+留在已经被切走的旧表里。
+教训：`INCREMENTAL_BY_UNIQUE_KEY` 非幂等（官方文档明说不支持 partial restatement，
+restate 一律全表重建），**任何存在模型自己表里的「已处理到哪儿」都会在重建时失效**。
+增量进度只能存在调度器的 state 里，不能存在数据表里。
+
+#### 所以：读全量，写入 upsert
+
+当前是「一对象一行」的投影，结果集和源表同量级，读全量没有性能问题，
+换来一个更要紧的性质：**幂等**。不管 snapshot 重建、restate、还是换区间重跑，
+结果永远等于「bronze 里每个对象的最新一行」。宁可多读，不能算错。
+
+**什么时候该加窗口**：等 bronze 涨到「全量扫一次要几分钟」的量级，再按调度周期加窗口，
+并接受「数据可见延迟一个周期」。那是容量问题、不是正确性问题——现在加只会换来一个会丢数据的隐患。
+
+`verify-silver` 的第 ⑤ 组是这条的**回归测试**：它 restate 之后断言行数没塌、
+逐对象内容版本仍对得上。谁要是哪天又把水位方案加回来，这组会红。
 
 ---
 
@@ -543,10 +596,12 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     │   ├── db.py                     # ④ 三张 ops/gov 表的写口（受限角色）
     │   └── run.py                    # 编排 + 提交式推进
     ├── seeds/make_seed.py            # 造假数据源
-    ├── transforms/                   # SQLMesh 项目：raw → bronze
+    ├── transforms/                   # SQLMesh 项目：raw → bronze → silver
     │   ├── config.yaml               # Trino 网关 + duckdb 状态库
     │   ├── external_models.yaml      # raw.doc_asset 的列声明（跨仓只传表 + 列）
-    │   └── models/bronze/doc_asset.sql   # 一 asset 一行，按 ingested_at 取最新
+    │   └── models/
+    │       ├── bronze/doc_asset.sql  # FULL，一 asset 一行，按 ingested_at 取最新
+    │       └── silver/doc_object.sql # 增量 upsert，一对象一行（业务键）
     ├── lakehouse/
     │   ├── catalog.py                # 唯一的 Iceberg 入口（含三个坑的规避 + ref 支持）
     │   ├── raw_tables.py             # raw 表定义（唯一真相）
@@ -555,7 +610,8 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     ├── verify/
     │   ├── m1_raw_tables.py          # DoD：raw 层四项
     │   ├── m2_ingest.py              # DoD：接入作业六条
-    │   └── m3_bronze.py              # DoD：薄切下游六条
+    │   ├── m3_bronze.py              # DoD：薄切下游六条
+    │   └── m5_silver.py              # DoD：silver 五组（含重建安全回归）
 ```
 
 ---

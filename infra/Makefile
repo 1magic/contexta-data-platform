@@ -129,6 +129,9 @@ transform:       ## 重算 bronze：make transform（FULL 模型 + 外部表变�
 verify-bronze:   ## DoD：薄切下游（稳定名字/口径对/去重真生效/无改动不重刷）
 	@$(PY) $(DATA_MODEL)/verify/m3_bronze.py
 
+verify-silver:   ## DoD：silver 当前态（口径/一对象一行/upsert 不追加/重建不丢）
+	@$(PY) $(DATA_MODEL)/verify/m5_silver.py
+
 dagster:         ## 起 Dagster UI：看 asset 图 / run 历史（默认 http://localhost:3000）
 	@test -x $(DAGSTER) || (echo "先 make env"; exit 1)
 	@cd $(ORCHESTRATION) && DAGSTER_HOME=$(PLATFORM)/.dagster $(DAGSTER) dev -f definitions.py
@@ -141,7 +144,7 @@ orchestrate:     ## 跑一次编排链（raw → bronze）：make orchestrate [S
 verify-orchestration:  ## DoD：依赖真 / 落库即触发 / 失败不下传 / 空转被拦住
 	@$(PY) $(PLATFORM)/verify/m4_orchestration.py
 
-verify: verify-pg verify-raw verify-ingest verify-bronze verify-orchestration  ## 五项 DoD 都跑
+verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-orchestration  ## 六项 DoD 都跑
 
 tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
 	@test -n "$(NAME)" || { echo "用法：make tag NAME=release_2026_12_03"; exit 1; }
