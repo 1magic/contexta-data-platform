@@ -17,6 +17,8 @@ CTX      := $(abspath $(PLATFORM)/..)
 DATA_MODEL ?= $(CTX)/data-model
 
 PY       := $(CTX)/.venv/bin/python
+SQLMESH  := $(CTX)/.venv/bin/sqlmesh
+TRANSFORMS := $(DATA_MODEL)/transforms
 COMPOSE  := $(INFRA)/docker-compose.yml
 ENV_FILE := $(INFRA)/.env
 REQ      := $(INFRA)/requirements-dev.txt
@@ -113,7 +115,19 @@ sources:         ## 列出注册表里的源
 verify-ingest:   ## DoD：接入作业六条（门禁/幂等/锚点/提交式推进/失败可见/跨引擎）
 	@cd $(DATA_MODEL) && $(PY) verify/m2_ingest.py
 
-verify: verify-pg verify-raw verify-ingest  ## 三项 DoD 都跑
+plan:            ## SQLMesh 只出计划不落库：看它打算做什么
+	@test -x $(SQLMESH) || (echo "先 make env"; exit 1)
+	@cd $(TRANSFORMS) && $(SQLMESH) plan prod --no-prompts --skip-backfill
+
+transform:       ## 重算 bronze：make transform（FULL 模型 + 外部表变了，必须显式触发）
+	@test -x $(SQLMESH) || (echo "先 make env"; exit 1)
+	@cd $(TRANSFORMS) && $(SQLMESH) plan prod --auto-apply --no-prompts \
+		--restate-model bronze.doc_asset
+
+verify-bronze:   ## DoD：薄切下游（稳定名字/口径对/去重真生效/无改动不重刷）
+	@$(PY) $(DATA_MODEL)/verify/m3_bronze.py
+
+verify: verify-pg verify-raw verify-ingest verify-bronze  ## 四项 DoD 都跑
 
 tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
 	@test -n "$(NAME)" || { echo "用法：make tag NAME=release_2026_12_03"; exit 1; }

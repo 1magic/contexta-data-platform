@@ -19,3 +19,6 @@ pyyaml>=6.0
 # 直接写 Iceberg。s3fs 留着是因为 pyiceberg 的 FileIO 选择会看它，
 # 缺了会在某些路径上退化成别的实现，行为不一致比多一个依赖更难查。
 pyiceberg[pyarrow,s3fs]>=0.9,<0.11
+# transform 层：SQLMesh 负责 bronze 及之后的表。带 [trino] 是因为它走 Trino 网关，
+# 不直连 Iceberg REST —— 平台只允许一个写入者（见 conf/trino/iceberg.properties）。
+sqlmesh[trino]>=0.236,<0.237

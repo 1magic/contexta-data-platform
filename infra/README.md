@@ -25,6 +25,7 @@
 | **PG 结构 + 权限边界** | ✅ 成立 | 迁移幂等；受限角色能写 3 张表、不能 DDL / DELETE / ALTER |
 | **版本锚点决策** | ✅ 落定 | 锚点 = `(ref, commit hash)` 二元组；A 案（接受 Nessie 语义）已落地，见下文第三条边界 |
 | **接入作业** | ✅ 成立 | 四段式（fetch→gate→land→record）跑通：门禁拦得住、重跑不重复、锚点读得回、失败不丢批 |
+| **G1 薄切下游** | ✅ 成立 | SQLMesh 从 `raw` 产出 `bronze`：Trino 读得到、去重真的生效、无改动不重刷 |
 
 **入口和这份手册都在 `data-platform/infra/`。** 从工作区根用 `make -C data-platform/infra <目标>`，
 或先 `cd data-platform/infra`。命令一律写成短的 `make xxx`，下面省略 `-C` 前缀。
@@ -57,6 +58,10 @@ make seed           # 造 20 份假文档进 landing 桶（2 份故意坏的）
 make ingest         # 跑一次接入：make ingest [SRC=...] [BATCH=...] [FULL=1]
 make sources        # 注册表里有哪些源
 make verify-ingest  # DoD：门禁 / 幂等 / 锚点 / 提交式推进 / 失败可见 / 跨引擎
+
+make plan           # SQLMesh 只出计划不落库：看它打算做什么
+make transform      # 重算 bronze（数据进了 raw 之后必须显式触发）
+make verify-bronze  # DoD：稳定名字 / 口径 / 去重 / 无改动不重刷
 
 make refs           # 有哪些 branch / tag
 make refs-log N=20  # 最近 20 个 commit（message 里能看出是哪张表被动了）
@@ -136,7 +141,57 @@ fetch  →  gate  →  land  →  record
 
 ---
 
-## 六个坑（都踩过了，别再踩第二遍）
+## transform 层：SQLMesh 在这里干什么
+
+```
+raw.doc_asset  ── SQLMesh (FULL) ──▶  bronze.doc_asset  ──▶  Trino / 下游读
+（接入作业写）                         （一 asset 一行）
+```
+
+bronze 只做两件事：把 append-only 的 raw 收成「一个 asset 一行」，把类型固化下来。
+不改名、不拼业务字段、不算指标——那是 silver 的事，改动频繁，不该污染这一层。
+去重按 `ingested_at` 取最新（不是 `source_updated_at`：源侧时间会迟到、补录、乱序）。
+
+三条硬约束，都是踩出来的：
+
+### 1. 引擎走 Trino 网关，不直连 Iceberg REST
+
+`infra/conf/trino/iceberg.properties` 里已经钉死「Trino 是全平台唯一的写入 gateway」。
+SQLMesh 如果绕过 Trino 直接写 Nessie，平台就出现了第二个写入者——回滚、权限、审计全要重做。
+所以宁可多一跳网络：`sqlmesh → Trino → Iceberg REST → Nessie`。
+
+### 2. bronze 对外是视图，物理表带版本号
+
+```
+bronze.doc_asset                              ← VIEW，下游只认这个名字
+sqlmesh__bronze.bronze__doc_asset__995983642  ← BASE TABLE，真正存数据
+```
+
+每次变更生成新的物理表 + 把视图指过去；回滚 = 把视图指回去，旧表还在。
+**推论：读 bronze 一律经 Trino / SQLMesh，不要用 pyiceberg 直连。**
+物理表名带着快照版本号，没人应该去猜它。
+
+### 3. FULL 模型不会自己重跑 —— 外部表的变化 SQLMesh 看不见
+
+`raw` 是 **EXTERNAL** 表：SQLMesh 只知道它长什么样（列定义），不知道它里面多了几行。
+所以 raw 进了新数据后跑 `sqlmesh plan --auto-apply`，会得到 `No changes to plan`，**一行都不刷**。
+
+这是设计，不是缺陷：它让「什么时候重算」变成显式决策，而不是赌它自动跑。
+现在的做法是 `make transform`（`--restate-model bronze.doc_asset` 强制重算）；
+将来交给编排层——**Dagster 的 asset 依赖**（raw 的 asset 完成 → 触发 bronze）。
+真正的自动化应该在编排层做，不该让模型自己轮询上游。
+
+> 这条也顺带解释了为什么 `verify-bronze` 第一步是先触发 transform、再对口径：
+> 反过来会得到一个必然失败的假断言。**数据进了 raw 而没人触发 transform，bronze 就是旧的。**
+
+**状态库 = 计算的记忆**（决定下次谁要重跑），和 Iceberg 的 snapshot（数据的记忆）不是一回事。
+现在放在本地 `transforms/.state/contexta.duckdb`，够单机跑通；多人协作 / 多 worker 时必须换 PG
+（那时 DDL 权归 data-platform，属于 G2 的事）。
+
+
+---
+
+## 七个坑（都踩过了，别再踩第二遍）
 
 ### 坑 1：`Cannot obtain metadata` —— 真因在 Nessie，不在 Trino
 
@@ -219,6 +274,19 @@ ParamValidationError: Non ascii characters found in S3 metadata for key "title"
 顺带一条相反的：`Content-Type` 不受此限，但 `fs.pipe(..., metadata=...)` 的小写参数
 s3fs 会**静默吞掉**，必须用 `Metadata=` / `ContentType=` 这种大写形式才真正传到 S3。
 
+### 坑 7：duckdb 状态库的文件名不能叫 `sqlmesh.duckdb`
+
+```
+_duckdb.BinderException: Binder Error: Ambiguous reference to catalog or schema "sqlmesh"
+- use a fully qualified path like "sqlmesh.sqlmesh"
+```
+
+duckdb 用**文件主干**当 catalog 名，而 SQLMesh 的 state schema 也叫 `sqlmesh`，
+于是它分不清 `sqlmesh` 指的是 catalog 还是 schema。报错位置还特别误导——
+出现在 migrate 的 rollback 分支里，看着像状态库迁移坏了。
+
+改文件名即可（现在是 `.state/contexta.duckdb`）。schema 名是 SQLMesh 定的，改不了。
+
 ---
 
 ## 目录
@@ -256,6 +324,10 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     │   ├── db.py                     # ④ 三张 ops/gov 表的写口（受限角色）
     │   └── run.py                    # 编排 + 提交式推进
     ├── seeds/make_seed.py            # 造假数据源
+    ├── transforms/                   # SQLMesh 项目：raw → bronze
+    │   ├── config.yaml               # Trino 网关 + duckdb 状态库
+    │   ├── external_models.yaml      # raw.doc_asset 的列声明（跨仓只传表 + 列）
+    │   └── models/bronze/doc_asset.sql   # 一 asset 一行，按 ingested_at 取最新
     ├── lakehouse/
     │   ├── catalog.py                # 唯一的 Iceberg 入口（含三个坑的规避 + ref 支持）
     │   ├── raw_tables.py             # raw 表定义（唯一真相）
@@ -263,7 +335,8 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     ├── tests/                        # 契约 1 正 5 反
     ├── verify/
     │   ├── m1_raw_tables.py          # DoD：raw 层四项
-    │   └── m2_ingest.py              # DoD：接入作业六条
+    │   ├── m2_ingest.py              # DoD：接入作业六条
+    │   └── m3_bronze.py              # DoD：薄切下游六条
 ```
 
 ---
@@ -272,9 +345,11 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 
 候选（会按做完这一步的实际情况定，不提前排）：
 
-1. **G1 的薄切下游**：SQLMesh 从 `raw.doc_asset` 产出一张 bronze 表，Trino 能查到 ——
-   这才是"端到端"，现在只是"进得来"；
-2. **第二个源 / 第二个契约**：`raw_ticket_event` 之前先写契约（一次只写一个），
-   顺手验证"加源只改 YAML"这句话是真的；
-3. **tag 清理约定**：`release_*` 长期保留、`pre_rollback_*` 90 天、`seed_*.<batch>.*`
+1. **编排**：把「raw 落盘 → 触发 transform」交给 Dagster，让 `make transform` 从手动步骤
+   变成 asset 依赖。现在这一步是手动显式触发的，上了量就会漏跑；
+2. **bronze → silver**：第二张表，顺手把「增量」这件事真正做起来
+   （现在的 bronze 是 FULL，每次全量重算；数据量上来必须换 `INCREMENTAL_BY_UNIQUE_KEY`）；
+3. **第二个契约 / 第二个源**：`raw_ticket_event` 之前先写契约（一次只写一个），
+   顺手验证「加源只改 YAML」这句话是真的；
+4. **tag 清理约定**：`release_*` 长期保留、`pre_rollback_*` 90 天、`seed_*.<batch>.*`
    随批次过期。tag 会堆积，现在只有 main + 几个批次 tag，还来得及定规矩。
