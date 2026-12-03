@@ -4,48 +4,54 @@
 所以数据进来后没人触发，bronze 就停在旧口径（见 infra/README 第三节）。
 在 Dagster 之前，这个触发是手工的 `make transform` —— 靠人记得，上量必漏。
 
-链就这么长，不多不少：
+## 拓扑：**按源一个 raw asset，按契约一个 bronze asset**
 
-    raw_doc_asset  ──▶  bronze_doc_asset  ──▶  silver_doc_object
-    四段式接入            SQLMesh plan           SQLMesh DAG 传播
-                          --restate-model        （不重复跑，只作证）
+    raw_seed_s3_apac  ┐
+    raw_seed_s3_emea  ├─▶ bronze_doc_asset ─▶ silver_doc_object
+    raw_seed_verify   ┘        （契约 doc_asset）
 
-**silver 不额外算一遍**，这点是实测定的，不是省事：
+    raw_seed_ticket_apac ────▶ bronze_ticket_event        （契约 ticket_event，暂无 silver）
 
-    $ sqlmesh plan prod --restate-model bronze.doc_asset
-    **Models needing backfill:**
-    * `bronze.doc_asset`: [full refresh]
-    * `silver.doc_object`: [2026-11-01 - 2026-12-02]      ← 自己就带上了
-    [1/1] bronze.doc_asset   [full refresh (80 rows)]
-    [1/1] silver.doc_object  [insert/update rows (78 rows)]
+上一版是**一个** `raw_doc_asset` 加上一个 `source` 配置项。能跑，但控制面上是瞎的：
+UI 里看到的是「同一个 asset 被物化了 12 次」，分不出哪个源跑过、哪天跑过；
+也不能「只重跑 emea」。配置项能表达参数，表达不了**身份** —— 源是个实体，不是参数。
 
-`--restate-model` 的语义是「重算这个模型**以及所有受影响的下游**」。所以一次 plan
-就把 silver 算完了。编排层要是再单独 restate 一次 silver，是纯粹的二次计算。
+所以改成工厂：`sources/*.yaml` 里每个源长一个 asset，名字就叫 `raw_<source_id>`。
+顺带三个好处（不是副作用，是选它的理由）：
+  ① 单个源可以单独 materialize / 单独重跑，互不牵连；
+  ② UI 的 asset 图直接就是「哪些源接进来了」的实况，加一个源，图上多一个节点；
+  ③ 上游落 0 行时只有**那条边**是空的，别的源该跑照跑。
 
-那 silver_doc_object 这个 asset 有什么用？三件：
-  ① 编排图里 silver 有位置 —— gold 将来要连它，不能在图里凭空长出一条边；
-  ② 作证传播真的发生了（证据取自 bronze 那次 plan 的输出，不额外查库）；
-  ③ 兜底 —— 若上游没报传播（SQLMesh 认为无需重算），自己跑一次普通 plan 让状态收敛。
+bronze 为什么按**契约**拆、不按源拆：bronze 是「一张表」，两个源写的是同一张表。
+按源拆会变成两个 asset 抢一张表的物化权，谁先跑谁覆盖 —— 那是 bug 不是设计。
 
-换句话说：**触发是数据面的 DAG 传播，编排层负责「确认它发生了」。**
-把它写成一个空壳 asset 才是错的 —— 空壳会让编排图说谎。所以它有真输出（传播行数）
-和真失败路径（plan 退出码非 0）。
+## 扇入（多个 raw → 一个 bronze）怎么拿上游的行数
 
-三个决定是刻意的：
+Dagster 的 asset 形参是**静态**的（`def bronze(raw_a, raw_b)`），源的数量是**配置**的
+（`sources/*.yaml` 加一个文件就多一个），两者对不上。三种可选做法，选第三种：
+
+  ① 给每个源写死一个形参 —— 加源就要改代码，把「加源只改 YAML」这条承诺废掉。
+  ② 用 `context.instance` 查上游最近一次 materialization 的 metadata —— **选这个**。
+  ③ 让 bronze 自己去查 PG 的证据表 —— 要猜「哪些源属于这次 run」，比 ② 更容易错。
+
+② 有一个必须做对的细节：`get_latest_materialization_event()` 给的是**全局最近一次**，
+不一定是本次 run 的。不按 run_id 过滤的话，「只选了 raw_emea 的 run」会读到上一次
+apac 物化留下的 rows_landed=2，于是 bronze 白跑一次全量重算 —— 而且看起来完全正常。
+所以下面 `_upstream_facts()` 里那句 `event.run_id != context.run_id` 不是防御性代码，是主逻辑。
+
+## 三个决定（沿用，未改）
 
 ① **Dagster 跑在宿主机，不进容器 —— 这是开发期取舍，不是架构决定。**
    早先这里写的理由是「代码全按 localhost 配，进容器要做两套 endpoint 解析」，**那条不成立**：
    catalog.py 早就留了 CONTEXTA_CATALOG_URI / S3_ENDPOINT 的环境变量口子，搬家改两个值就行。
    真实理由：改得勤（容器化把反馈从 2 秒变 2 分钟）、要吃两个仓的代码、没有要保护的运行时状态。
-   （判断标准：写「为什么这么做」时说得清「真要做代价是什么」才算数，说不清多半是没查。）
 
 ② **Dagster 不碰 Iceberg，只触发。** 它读 PG 的证据表、调 SQLMesh，自己不写一行数据。
    写入权仍在 data-model 手里，两仓定界不变。
 
 ③ **下游靠「本批落了几行」决定跑不跑，不靠猜。** 这个数字不从 ingest 的返回值拿
-   （`run()` 只回退出码），而是回查 `ops.run_evidence` —— 那张表本来就是「写给别的系统看的证据」，
-   编排层当它的第一个读者正合适。好处是：raw 没新数据时 bronze 一行都不动，
-   不是「跑了但没变化」。
+   （`run()` 只回退出码），而是回查 `ops.run_evidence`。好处是：raw 没新数据时
+   bronze 一行都不动，不是「跑了但没变化」。
 
 放在 data-platform 而不是 data-model：它是编排能力，跟 infra/Makefile 同类，不定义任何数据。
 """
@@ -64,6 +70,7 @@ from pathlib import Path
 
 from dagster import (
     AssetExecutionContext,
+    AssetKey,
     Config,
     Definitions,
     Failure,
@@ -88,11 +95,39 @@ os.environ.setdefault("DAGSTER_HOME", str(DAGSTER_HOME))
 if str(DATA_MODEL) not in sys.path:
     sys.path.insert(0, str(DATA_MODEL))
 
-from ingest import db, run as ingest_run  # noqa: E402
+from ingest import db, registry, run as ingest_run  # noqa: E402
 
 # SQLMesh 用同一个解释器启动，别去 PATH 里捞：Dagster 可能跑在别的 shell 环境里，
 # PATH 里那个 sqlmesh 未必是 .venv 里这个（版本不同 = state 不兼容 = 全量重建）。
 SQLMESH_BIN = Path(sys.executable).parent / "sqlmesh"
+
+# 契约 → 下游模型。**这是编排层唯一需要知道业务的地方**：它要知道 restate 谁、
+# 以及下游该拿哪个模型的输出当证据。契约没登记在这里 = 有源声明了它但编排不知道怎么跑，
+# 下面 _contract_sources() 会当场报错（不静默跳过）。
+# silver 为 None 表示这个契约暂时只到 bronze —— 事件流的事实表要等 gold 那轮再定口径。
+CONTRACTS: dict[str, dict[str, str | None]] = {
+    "doc_asset": {"silver": "silver.doc_object"},
+    "ticket_event": {"silver": None},
+}
+
+
+def _contract_sources() -> dict[str, list[str]]:
+    """契约 → 声明了这个契约的源列表。从注册表推，不是手写常量。
+
+    未知契约直接抛：注册表里有个源指向 CONTRACTS 里没有的契约时，
+    静默跳过等于「这个源的数据永远不会被 bronze 看见」—— 表是空的但没有任何报错。
+    """
+    out: dict[str, list[str]] = {}
+    for sid in registry.list_sources():
+        spec = registry.load(sid)
+        if spec.contract_name not in CONTRACTS:
+            raise RuntimeError(
+                f"源 {sid} 声明的契约 {spec.contract_name} 没在 orchestration/definitions.py 的 "
+                f"CONTRACTS 里登记 —— 编排不知道 restate 哪个模型、下游是谁。"
+                f"已知契约：{sorted(CONTRACTS)}"
+            )
+        out.setdefault(spec.contract_name, []).append(sid)
+    return out
 
 
 def _backfilled_rows(output: str, model: str) -> int | None:
@@ -108,7 +143,7 @@ def _backfilled_rows(output: str, model: str) -> int | None:
     所以「有这行」= 这个模型这次真的被算了，「行数」= 算了多少。
 
     脆弱性存在（SQLMesh 改输出格式就提不到），所以调用方必须把 None 当「不知道」
-    而不是「没跑」，并且有兜底路径 —— 见 silver_doc_object。
+    而不是「没跑」，并且有兜底路径 —— 见 silver asset。
     """
     pat = re.compile(
         rf"^\s*(?:\[\d+/\d+\]\s*)?{re.escape(model)}\s+\[[^\]]*?\((\d+)\s+rows?\)\]",
@@ -125,155 +160,303 @@ def _run_plan(context: AssetExecutionContext, extra: list[str]) -> tuple[int, st
     proc = subprocess.run(cmd, cwd=str(TRANSFORMS), capture_output=True, text=True)
     out = (proc.stdout or "") + (proc.stderr or "")
     # 只把尾部打进日志：数据量大时输出能到几百行，全打会把关键信息淹掉。
-    # 但**解析要用完整 out** —— 这次的教训就是 tail 会截断掉后半段的模型行。
+    # 但**解析要用完整 out** —— 教训是 tail 会截断掉后半段的模型行。
     for line in out[-1500:].splitlines():
         if line.strip():
             context.log.info(line)
     return proc.returncode, out
 
 
-class IngestConfig(Config):
-    """一次接入的入参。默认值就是本地能跑起来的那套（seed_s3_apac）。"""
+def _upstream_facts(context: AssetExecutionContext, keys: list[AssetKey]) -> dict[str, dict]:
+    """本次 run 里真的跑过、且落在这些 key 上的上游 metadata。**按 run_id 过滤**。
 
-    source: str = "seed_s3_apac"
-    batch_id: str = ""          # 空 = 按当前分钟生成，格式由契约钉死
+    不过滤的后果见文件头「扇入」那节：会读到上一次 run 的 rows_landed，
+    于是「这次什么都没接」被当成「这次接了 2 行」，bronze 白跑一次全量重算。
+    """
+    facts: dict[str, dict] = {}
+    for key in keys:
+        event = context.instance.get_latest_materialization_event(key)
+        if event is None or event.run_id != context.run_id:
+            continue
+        mat = event.asset_materialization
+        facts[key.to_user_string()] = (
+            {k: v.value for k, v in (mat.metadata or {}).items()} if mat else {}
+        )
+    return facts
+
+
+class IngestConfig(Config):
+    """一次接入的入参。
+
+    注意这里**没有 source** —— 源是 asset 身份（名字里带着），不是参数。
+    这正是这次改动的全部意义：能靠配置区分的东西，UI 和调度器都表达不了身份。
+    """
+
+    batch_id: str = ""           # 空 = 按当前分钟生成，格式由契约钉死
     ignore_cursor: bool = False  # True = 不看游标全量重扫（验证幂等时用）
     inject_failure: str = ""     # 只在验证里用：让某个阶段人为失败，检查下游不跑
 
 
-@asset(group_name="raw", compute_kind="python")
-def raw_doc_asset(context: AssetExecutionContext, config: IngestConfig) -> dict:
-    """一次接入：fetch → gate → land → record。
-
-    失败一律 raise Failure —— 这是「上游挂了下游不许跑」的实现方式。
-    别改成记一条日志就返回：Dagster 看到的是 success，bronze 会照跑，
-    结果是拿旧数据算出新表，比直接报错更坏。
-    """
-    # 先定批次号再传进去：run() 内部也会生成一次，两边不一致的话，
-    # 下面回查证据就查不到本次的记录（这是个很容易犯的错，所以显式传）。
-    bid = config.batch_id or ingest_run.default_batch_id()
-
-    context.log.info(f"接入开始：源 {config.source}，批次 {bid}")
-    try:
-        code = ingest_run.run(
-            config.source,
-            batch_id=bid,
-            ignore_cursor=config.ignore_cursor,
-            inject_failure=config.inject_failure or None,
-            quiet=True,  # 过程细节已在 ops.run_evidence 里，这里只要汇总
-        )
-    except Exception as e:  # noqa: BLE001 - 任何异常都必须是失败，不许静默
-        raise Failure(description=f"接入抛异常（源 {config.source}）：{type(e).__name__}: {e}") from e
-
-    if code != 0:
-        raise Failure(
-            description=f"接入失败（源 {config.source}，批次 {bid}），退出码 {code}。"
-            f"退出码含义见 data-model/ingest/run.py 头部。"
-        )
-
-    # 回查证据 —— 这是本 asset 唯一的输出来源，也是下游判断依据。
-    #
-    # 别只查 land：**零新对象时作业会在 fetch 之后正常返回**，只留一条 fetch=skipped 证据
-    # （见 ingest/run.py 的 `if not objects: return 0`）。只查 land 会把这个正常情况
-    # 误判成「证据链断了」——第一次跑就是这么炸的。
-    with db.connection() as conn:
-        rows = conn.execute(
-            """SELECT stage, status, rows_read, rows_landed, rows_rejected,
-                      nessie_ref, nessie_commit_hash
-                 FROM ops.run_evidence
-                WHERE source_id = %s AND batch_id = %s
-                ORDER BY started_at""",
-            (config.source, bid),
-        ).fetchall()
-
-    if not rows:
-        # 一条证据都没有：run() 连 fetch 都没记，说明它根本没进去。这是真异常。
-        raise Failure(description=f"批次 {bid} 没有任何运行证据（查 ops.run_evidence），证据链断了")
-
-    by_stage = {r[0]: r for r in rows}      # 同批次重跑时后面的覆盖前面的，取最新
-    land, gate = by_stage.get("land"), by_stage.get("gate")
-
-    if land is not None:
-        landed = land[3] or 0
-        ref, commit = land[5] or "", land[6] or ""
-    elif (by_stage.get("fetch") or (None, None, 0))[2] == 0:
-        # fetch 读到 0 个对象 → 正常提前结束，没有新数据。这不是失败，
-        # 但也不能让下游误以为「落了数据」：landed=0，bronze 会跳过。
-        landed, ref, commit = 0, "", ""
-        context.log.info("本批没有新对象（fetch 读到 0 个），水位未动，未写入任何数据")
-    else:
-        # fetch 读到了对象却没有 land 证据 → 中途断了（被 kill，或异常没落证据）。
-        raise Failure(
-            description=f"批次 {bid} 读到了对象但没有 land 证据，作业中途断裂（查 ops.run_evidence）"
-        )
-
-    rejected = (gate[4] or 0) if gate is not None else 0
-
-    context.add_output_metadata(
-        {
-            "source": config.source,
-            "batch_id": bid,
-            "rows_landed": landed,
-            "rows_rejected": rejected,
-            "nessie_ref": ref,
-            "nessie_commit_hash": (commit[:16] + "…") if commit else "",
-        }
-    )
-    context.log.info(f"接入完成：落 {landed} 行，拒 {rejected} 行，commit {commit[:12] or '(无)'}")
-
-    return {"source": config.source, "batch_id": bid, "rows_landed": landed, "commit_hash": commit}
-
-
-@asset(group_name="transform", compute_kind="sqlmesh")
-def bronze_doc_asset(context: AssetExecutionContext, raw_doc_asset: dict) -> dict:
-    """bronze 重算。**只在 raw 真落了新行时才跑。**
-
-    参数名 `raw_doc_asset` 就是依赖声明（Dagster 靠形参名连边），别改成 `raw`。
-
-    为什么要有「落 0 行就跳过」这个分支：重跑同一批是合法且常见的（重试、补跑、验证），
-    此时指纹去重让 rows_landed = 0。没有这个判断的话，每重试一次就全量重算一遍 bronze ——
-    数据量上来就是纯浪费，而且会让 Nessie 里堆一串内容完全相同的 commit。
-
-    注意 `--restate-model` 会**连带重算下游**（silver），不是只算 bronze 自己。
-    这不是副作用，是 SQLMesh 的语义：上游重建了，依赖它的下游必然失效。
-    所以这里顺手把 silver 处理的行数解析出来，交给下游 asset 当证据用。
-    """
-    landed = raw_doc_asset.get("rows_landed", 0)
-    if landed == 0:
-        context.log.info(
-            f"本批（{raw_doc_asset.get('batch_id')}）落 0 行 —— 全是重复对象或没有新对象，跳过重算。"
-        )
-        context.add_output_metadata({"skipped": True, "reason": "上游 rows_landed = 0"})
-        # 跳过也要返回完整结构：下游靠 `skipped` 判断，缺字段会静默当成 False。
-        return {"skipped": True, "silver_rows_updated": None, "batch_id": raw_doc_asset.get("batch_id", "")}
-
-    code, out = _run_plan(context, ["--restate-model", "bronze.doc_asset"])
-    silver_rows = _backfilled_rows(out, "silver.doc_object")
-
-    if code != 0:
-        raise Failure(description=f"SQLMesh plan 失败（退出码 {code}）：\n{out[-1500:]}")
-
-    context.add_output_metadata(
-        {
-            "skipped": False,
-            "upstream_rows_landed": landed,
-            "upstream_batch": raw_doc_asset.get("batch_id", ""),
-            # 元数据里 None 不好看也不好读，换成能自解释的字符串
-            "downstream_silver_rows": silver_rows if silver_rows is not None else "未在输出中出现",
-        }
-    )
-    if silver_rows is not None:
-        context.log.info(f"传播已发生：silver.doc_object 本次处理 {silver_rows} 行（SQLMesh DAG 自动带下去的）")
-
+def _meta(event_md: dict) -> dict:
+    """把 evidence 里那几个用不上的字段摘掉，metadata 只留人能读的。"""
     return {
-        "skipped": False,
-        "silver_rows_updated": silver_rows,
-        "batch_id": raw_doc_asset.get("batch_id", ""),
+        "batch_id": event_md.get("batch_id", ""),
+        "rows_landed": event_md.get("rows_landed", 0),
+        "rows_rejected": event_md.get("rows_rejected", 0),
     }
 
 
-@asset(group_name="transform", compute_kind="sqlmesh")
-def silver_doc_object(context: AssetExecutionContext, bronze_doc_asset: dict) -> dict:
+
+# --------------------------------------------------------------------- raw（按源）
+
+
+def _make_raw_asset(source_id: str, contract: str):
+    """一个源 = 一个 asset。失败一律 raise Failure，理由见函数体。"""
+
+    @asset(name=f"raw_{source_id}", group_name="raw", compute_kind="python")
+    def _raw(context: AssetExecutionContext, config: IngestConfig) -> dict:
+        """一次接入：fetch → gate → land → record。
+
+        失败一律 raise Failure —— 这是「上游挂了下游不许跑」的实现方式。
+        别改成记一条日志就返回：Dagster 看到的是 success，bronze 会照跑，
+        结果是拿旧数据算出新表，比直接报错更坏。
+        """
+        # 先定批次号再传进去：run() 内部也会生成一次，两边不一致的话，
+        # 下面回查证据就查不到本次的记录（这是个很容易犯的错，所以显式传）。
+        bid = config.batch_id or ingest_run.default_batch_id()
+
+        context.log.info(f"接入开始：源 {source_id}（契约 {contract}），批次 {bid}")
+        try:
+            code = ingest_run.run(
+                source_id,
+                batch_id=bid,
+                ignore_cursor=config.ignore_cursor,
+                inject_failure=config.inject_failure or None,
+                quiet=True,  # 过程细节已在 ops.run_evidence 里，这里只要汇总
+            )
+        except Exception as e:  # noqa: BLE001 - 任何异常都必须是失败，不许静默
+            raise Failure(description=f"接入抛异常（源 {source_id}）：{type(e).__name__}: {e}") from e
+
+        if code != 0:
+            raise Failure(
+                description=f"接入失败（源 {source_id}，批次 {bid}），退出码 {code}。"
+                f"退出码含义见 data-model/ingest/run.py 头部。"
+            )
+
+        # 回查证据 —— 这是本 asset 唯一的输出来源，也是下游判断依据。
+        #
+        # 别只查 land：**零新对象时作业会在 fetch 之后正常返回**，只留一条 fetch=skipped 证据
+        # （见 ingest/run.py 的 `if not objects: return 0`）。只查 land 会把这个正常情况
+        # 误判成「证据链断了」——第一版就是这么炸的。
+        with db.connection() as conn:
+            rows = conn.execute(
+                """SELECT stage, status, rows_read, rows_landed, rows_rejected,
+                          nessie_ref, nessie_commit_hash
+                     FROM ops.run_evidence
+                    WHERE source_id = %s AND batch_id = %s
+                    ORDER BY started_at""",
+                (source_id, bid),
+            ).fetchall()
+
+        if not rows:
+            # 一条证据都没有：run() 连 fetch 都没记，说明它根本没进去。这是真异常。
+            raise Failure(description=f"批次 {bid} 没有任何运行证据（查 ops.run_evidence），证据链断了")
+
+        by_stage = {r[0]: r for r in rows}      # 同批次重跑时后面的覆盖前面的，取最新
+        land, gate = by_stage.get("land"), by_stage.get("gate")
+
+        if land is not None:
+            landed = land[3] or 0
+            ref, commit = land[5] or "", land[6] or ""
+        elif (by_stage.get("fetch") or (None, None, 0))[2] == 0:
+            # fetch 读到 0 个对象 → 正常提前结束，没有新数据。这不是失败，
+            # 但也不能让下游误以为「落了数据」：landed=0，bronze 会跳过。
+            landed, ref, commit = 0, "", ""
+            context.log.info("本批没有新对象（fetch 读到 0 个），水位未动，未写入任何数据")
+        else:
+            # fetch 读到了对象却没有 land 证据 → 中途断了（被 kill，或异常没落证据）。
+            raise Failure(
+                description=f"批次 {bid} 读到了对象但没有 land 证据，作业中途断裂（查 ops.run_evidence）"
+            )
+
+        rejected = (gate[4] or 0) if gate is not None else 0
+
+        context.add_output_metadata(
+            {
+                "source_id": source_id,
+                "contract": contract,
+                "batch_id": bid,
+                "rows_landed": landed,
+                "rows_rejected": rejected,
+                "nessie_ref": ref,
+                "nessie_commit_hash": (commit[:16] + "…") if commit else "",
+            }
+        )
+        context.log.info(f"接入完成：落 {landed} 行，拒 {rejected} 行，commit {commit[:12] or '(无)'}")
+
+        return {
+            "source_id": source_id,
+            "contract": contract,
+            "batch_id": bid,
+            "rows_landed": landed,
+            "commit_hash": commit,
+        }
+
+    return _raw
+
+
+# ------------------------------------------------------------- transform（按契约）
+
+
+def _make_bronze_asset(contract: str, sources: list[str], silver_model: str | None):
+    """一个契约 = 一个 bronze asset（一张表），上游是本契约下所有源的 raw asset。"""
+    upstream = [AssetKey(f"raw_{s}") for s in sources]
+    model = f"bronze.{contract}"
+
+    @asset(name=f"bronze_{contract}", group_name="transform", compute_kind="sqlmesh", deps=upstream)
+    def _bronze(context: AssetExecutionContext) -> dict:
+        """bronze 重算。**只在本次 run 的某个上游真落了新行时才跑。**
+
+        为什么要有「落 0 行就跳过」这个分支：重跑同一批是合法且常见的（重试、补跑、验证），
+        此时幂等键去重让 rows_landed = 0。没有这个判断的话，每重试一次就全量重算一遍 bronze ——
+        数据量上来就是纯浪费，而且会让 Nessie 里堆一串内容完全相同的 commit。
+
+        注意 `--restate-model` 会**连带重算下游**（silver），不是只算 bronze 自己。
+        这不是副作用，是 SQLMesh 的语义：上游重建了，依赖它的下游必然失效。
+        所以这里顺手把下游处理的行数解析出来，交给下游 asset 当证据用。
+        """
+        facts = _upstream_facts(context, upstream)
+        if not facts:
+            # 一个上游都没在本 run 里跑过（比如单独 materialize bronze）。
+            # 这种情况下**不猜**：既不知道有没有新数据，也不该默默全量重算。
+            context.log.warning("本次 run 没有任何上游 raw 被物化 —— 跳过重算，也不猜数据新旧。")
+            context.add_output_metadata({"skipped": True, "reason": "本 run 无上游物化"})
+            return {"skipped": True, "contract": contract, "batch_id": "", "silver_rows_updated": None}
+
+        landed_by_source = {k: int(v.get("rows_landed") or 0) for k, v in facts.items()}
+        total = sum(landed_by_source.values())
+        batches = sorted({v.get("batch_id", "") for v in facts.values() if v.get("batch_id")})
+        batch_id = ",".join(batches)
+
+        if total == 0:
+            context.log.info(
+                f"本批（{batch_id}）所有上游都落 0 行 —— 全是重复对象或没有新对象，跳过重算。"
+            )
+            context.add_output_metadata(
+                {"skipped": True, "reason": "上游 rows_landed 全为 0", "by_source": landed_by_source}
+            )
+            # 跳过也要返回完整结构：下游靠 `skipped` 判断，缺字段会静默当成 False。
+            return {
+                "skipped": True,
+                "contract": contract,
+                "batch_id": batch_id,
+                "silver_rows_updated": None,
+            }
+
+        code, out = _run_plan(context, ["--restate-model", model])
+        silver_rows = _backfilled_rows(out, silver_model) if silver_model else None
+
+        if code != 0:
+            raise Failure(description=f"SQLMesh plan 失败（退出码 {code}）：\n{out[-1500:]}")
+
+        context.add_output_metadata(
+            {
+                "skipped": False,
+                "contract": contract,
+                "upstream_rows_landed": total,
+                "landed_by_source": landed_by_source,
+                "upstream_batch": batch_id,
+                # 元数据里 None 不好看也不好读，换成能自解释的字符串
+                "downstream_silver_rows": (
+                    silver_rows if silver_rows is not None
+                    else (silver_model or "（本契约无 silver）")
+                ),
+            }
+        )
+        if silver_rows is not None:
+            context.log.info(f"传播已发生：{silver_model} 本次处理 {silver_rows} 行（SQLMesh DAG 自动带下去的）")
+
+        return {
+            "skipped": False,
+            "contract": contract,
+            "batch_id": batch_id,
+            "silver_rows_updated": silver_rows,
+            "landed_by_source": landed_by_source,
+        }
+
+    return _bronze
+
+
+def _silver_decide(context, upstream: dict | None, silver_model: str) -> tuple[dict, dict]:
+    """silver 的判定本身**抽成纯函数**，asset 只是它的壳。返回 (结果, 要写进 metadata 的字典)。
+
+    两个理由：
+
+    ① **可测**。兜底分支（上游没报传播行数）平时永远不触发，只有在 SQLMesh 改输出格式
+       或它认为无需重算时才走。没测过的防御代码等于没有 —— 而走 asset 去测它，需要伪造
+       一整个 run 的 metadata，太贵。抽成函数之后，DoD 可以直接喂一个「没证据的上游」进来。
+
+    ② **不绑死 context 的输出通道**。Dagster 的 `add_output_metadata` 只在真有 run
+       的时候可用；函数被直接调用时（DoD 走这条路）会抛
+       `DagsterInvalidPropertyError: add_output_metadata is not set on the context`。
+       第一版就是这么翻的车 —— 判定逻辑里顺手写了 metadata，结果逻辑对了、测试跑不了。
+       现在函数只**返回** metadata，谁有 run 谁来贴。
+
+    什么时候该 Failure：plan 退出码非 0（说明 state 或引擎出问题了）。
+    数据对不对不归这里管 —— 那是 m5_silver.py 的活，编排层不重复做数据质量断言。
+    """
+    # 上游没在本 run 跑过 = 一个字都不知道，按跳过处理（理由是「不知道」，不是「没数据」）
+    if upstream is None:
+        context.log.warning(f"本 run 没有 {silver_model} 的上游物化 —— 不猜，跳过。")
+        return (
+            {"skipped": True, "evidence": "none", "propagated_rows": None},
+            {"skipped": True, "reason": "上游未在本 run 物化"},
+        )
+
+    if upstream.get("skipped"):
+        context.log.info("上游 bronze 被跳过（上游落 0 行），silver 无需对齐。")
+        return (
+            {"skipped": True, "evidence": "none", "propagated_rows": None},
+            {"skipped": True, "reason": "上游 bronze skipped"},
+        )
+
+    propagated = upstream.get("downstream_silver_rows")
+    if isinstance(propagated, int):
+        return (
+            {"skipped": False, "evidence": "upstream_plan_output", "propagated_rows": propagated},
+            {
+                "skipped": False,
+                "evidence": "upstream_plan_output",
+                "propagated_rows": propagated,
+                "upstream_batch": upstream.get("upstream_batch", ""),
+            },
+        )
+
+    # 兜底路径：上游没给出可解析的证据，自己跑一次普通 plan 让状态收敛。
+    context.log.warning(
+        f"上游 bronze 的 plan 输出里没提到 {silver_model}（可能是 SQLMesh 改了输出格式）"
+        "—— 跑一次普通 plan 兜底核对，幂等。"
+    )
+    code, out = _run_plan(context, [])
+    if code != 0:
+        raise Failure(description=f"silver 兜底 plan 失败（退出码 {code}）：\n{out[-1500:]}")
+
+    rows = _backfilled_rows(out, silver_model)
+    up_to_date = "No changes to plan" in out or "No differences" in out
+    return (
+        {"skipped": False, "evidence": "fallback_plan", "propagated_rows": rows},
+        {
+            "skipped": False,
+            "evidence": "fallback_plan_up_to_date" if rows is None else "fallback_plan_backfilled",
+            "propagated_rows": rows if rows is not None else "无需重算",
+            "note": "上游未报传播行数，走兜底；结果若是 No changes 说明之前那次已经把 silver 算到位了"
+            if up_to_date
+            else "",
+        },
+    )
+
+
+def _make_silver_asset(contract: str, bronze_asset_name: str, silver_model: str):
     """silver 对齐：确认 bronze 的变更真的传下来了。
 
     这个 asset 的定位是**作证 + 兜底**，不是「再算一遍」。理由见文件头：restate bronze
@@ -286,54 +469,69 @@ def silver_doc_object(context: AssetExecutionContext, bronze_doc_asset: dict) ->
       普通 plan 不带 --restate-model，幂等：已经对齐就输出 `No changes to plan`，
       确实有漂移才会补算。**不会**因为「怕它没跑」就无条件全表重建 —— 那会把
       「silver 本来就已经对了」和「silver 真错了」混成同一件事，让真正的问题显不出来。
-
-    什么时候该让它 Failure：plan 退出码非 0（说明 state 或引擎出问题了）。
-    数据对不对不归这里管 —— 那是 m5_silver.py 的活，编排层不重复做数据质量断言。
     """
-    if bronze_doc_asset.get("skipped"):
-        context.log.info("上游 bronze 被跳过（raw 落 0 行），silver 无需对齐。")
-        context.add_output_metadata({"skipped": True, "reason": "上游 bronze skipped"})
-        return {"skipped": True, "evidence": "none", "propagated_rows": None}
+    name = silver_model.replace(".", "_")
 
-    propagated = bronze_doc_asset.get("silver_rows_updated")
-    if propagated is not None:
-        context.add_output_metadata(
-            {
-                "skipped": False,
-                "evidence": "upstream_plan_output",
-                "propagated_rows": propagated,
-                "upstream_batch": bronze_doc_asset.get("batch_id", ""),
-            }
-        )
-        return {"skipped": False, "evidence": "upstream_plan_output", "propagated_rows": propagated}
+    @asset(name=name, group_name="transform", compute_kind="sqlmesh",
+           deps=[AssetKey(bronze_asset_name)])
+    def _silver(context: AssetExecutionContext) -> dict:
+        facts = _upstream_facts(context, [AssetKey(bronze_asset_name)])
+        result, metadata = _silver_decide(context, facts.get(bronze_asset_name), silver_model)
+        context.add_output_metadata(metadata)
+        return result
 
-    # 兜底路径：上游没给出可解析的证据，自己跑一次普通 plan 让状态收敛。
-    context.log.warning(
-        "上游 bronze 的 plan 输出里没提到 silver.doc_object（可能是 SQLMesh 改了输出格式）"
-        "—— 跑一次普通 plan 兜底核对，幂等。"
-    )
-    code, out = _run_plan(context, [])
-    if code != 0:
-        raise Failure(description=f"silver 兜底 plan 失败（退出码 {code}）：\n{out[-1500:]}")
-
-    rows = _backfilled_rows(out, "silver.doc_object")
-    up_to_date = "No changes to plan" in out or "No differences" in out
-    context.add_output_metadata(
-        {
-            "skipped": False,
-            "evidence": "fallback_plan_up_to_date" if rows is None else "fallback_plan_backfilled",
-            "propagated_rows": rows if rows is not None else "无需重算",
-            "note": "上游未报传播行数，走兜底；结果若是 No changes 说明 M5 那次已经把 silver 算到位了"
-            if up_to_date
-            else "",
-        }
-    )
-    return {"skipped": False, "evidence": "fallback_plan", "propagated_rows": rows}
+    return _silver
 
 
+# ------------------------------------------------------------------------ 装配
+
+_SOURCES_BY_CONTRACT = _contract_sources()
+
+RAW_ASSETS = {sid: _make_raw_asset(sid, registry.load(sid).contract_name) for sid in registry.list_sources()}
+BRONZE_ASSETS = {
+    contract: _make_bronze_asset(contract, sources, CONTRACTS[contract]["silver"])
+    for contract, sources in _SOURCES_BY_CONTRACT.items()
+}
+SILVER_ASSETS = {
+    contract: _make_silver_asset(contract, f"bronze_{contract}", CONTRACTS[contract]["silver"])
+    for contract in _SOURCES_BY_CONTRACT
+    if CONTRACTS[contract]["silver"]
+}
+
+
+def chain_for(source_id: str) -> list:
+    """某个源这一条链的 asset 列表：raw → bronze → (silver)。
+
+    给 run.py 和 DoD 用。**按源选，不按契约选** —— 一次运行只接一个源，
+    所以链条上只需要那个源的 raw 和它契约的 bronze；同契约的其它源不在这次 run 里，
+    bronze 的扇入会自己认出「只有这一条边有数据」。
+    """
+    if source_id not in RAW_ASSETS:
+        raise KeyError(f"没有这个源的 asset：{source_id}；已知：{sorted(RAW_ASSETS)}")
+    contract = registry.load(source_id).contract_name
+    chain = [RAW_ASSETS[source_id], BRONZE_ASSETS[contract]]
+    if contract in SILVER_ASSETS:
+        chain.append(SILVER_ASSETS[contract])
+    return chain
+
+
+def raw_asset_name(source_id: str) -> str:
+    return f"raw_{source_id}"
+
+
+def bronze_asset_name(contract: str) -> str:
+    return f"bronze_{contract}"
+
+
+def silver_asset_name(contract: str) -> str | None:
+    model = CONTRACTS[contract]["silver"]
+    return model.replace(".", "_") if model else None
+
+
+_ALL = [*RAW_ASSETS.values(), *BRONZE_ASSETS.values(), *SILVER_ASSETS.values()]
 
 defs = Definitions(
-    assets=[raw_doc_asset, bronze_doc_asset, silver_doc_object],
+    assets=_ALL,
     # 默认 IO manager 把上游的 dict 落盘再交给下游。显式写出来是为了让它落在 DAGSTER_HOME 下，
     # 而不是每次跑完就没的临时目录。
     resources={"io_manager": FilesystemIOManager()},

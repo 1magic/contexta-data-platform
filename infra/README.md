@@ -27,9 +27,10 @@
 | **接入作业** | ✅ 成立 | 四段式（fetch→gate→land→record）跑通：门禁拦得住、重跑不重复、锚点读得回、失败不丢批 |
 | **G1 薄切下游** | ✅ 成立 | SQLMesh 从 `raw` 产出 `bronze`：Trino 读得到、去重真的生效、无改动不重刷 |
 | **silver 增量** | ✅ 成立 | `silver.doc_object` 一对象一行：口径对得上 bronze 最新态、upsert 只更新不追加、restate 不丢行 |
-| **编排** | ✅ 成立 | Dagster 把 raw → bronze → silver 串成依赖链：落了才触发、上游失败下游不跑、重跑不空转、传播只算一次 |
+| **编排** | ✅ 成立 | Dagster 把 raw → bronze → silver 串成依赖链：落了才触发、上游失败下游不跑、重跑不空转、传播只算一次。**每个源一条自己的链**（`raw_<source>`），可单独重跑 |
 | **Nessie 持久化** | ✅ 已修 | version store 换 JDBC（PG `nessie` 库）；`docker restart` 后 13 个引用 / 37 行 / 41 条 commit 全在，按 tag 仍能读回 18 行 |
 | **多源** | ✅ 成立 | 第二个源（欧非库）只加了一个 YAML：raw/bronze/silver 三层自动容纳、水位各走各的、缺省策略按源生效；跨源同内容不互相吃 |
+| **第二张表** | ✅ 成立 | `ticket_event` 契约 + `raw.ticket_event` + `bronze.ticket_event`：门禁拦得住 3 类坏事件、**幂等键是业务键不是文件指纹**（重导出落 0 行）、旧表一行没动 |
 
 **入口和这份手册都在 `data-platform/infra/`。** 从工作区根用 `make -C data-platform/infra <目标>`，
 或先 `cd data-platform/infra`。命令一律写成短的 `make xxx`，下面省略 `-C` 前缀。
@@ -63,6 +64,7 @@ make ingest         # 跑一次接入：make ingest [SRC=...] [BATCH=...] [FULL=
 make sources        # 注册表里有哪些源
 make verify-ingest  # DoD：门禁 / 幂等 / 锚点 / 提交式推进 / 失败可见 / 跨引擎
 make verify-multi   # DoD：多源共存 / 水位隔离 / 缺省按源 / 跨源同内容不互吃
+make verify-ticket  # DoD：加一张表（结构 / 门禁 / 业务键幂等 / bronze 对齐 / 旧表不动）
 
 make plan           # SQLMesh 只出计划不落库：看它打算做什么
 make transform      # 重算 bronze（数据进了 raw 之后必须显式触发）；会连带重算 silver
@@ -77,6 +79,8 @@ make refs           # 有哪些 branch / tag
 make refs-log N=20  # 最近 20 个 commit（message 里能看出是哪张表被动了）
 make tag NAME=xxx   # 打 tag —— 回滚前、发版时、想回看某一点时
 make rollback HASH=xxx YES=1   # ⚠️ 分支级回退，该分支上所有表一起回去
+
+make verify         # 八项 DoD 一起跑（pg / raw / ingest / bronze / silver / 编排 / 多源 / 加表）
 ```
 
 ---
@@ -252,10 +256,80 @@ silver: 同样只剩 emea
 > 加一个**同契约的源**，数据面只改 YAML；但**去重粒度和 DoD 口径必须已经按 (源, 内容) 想过**，
 > 否则新源进来会静默吃掉老源的数据。
 
-控制面还有一件事没做：`raw_doc_asset` 目前是**一个 asset**，源作为 config 传入。
-加源后 UI 里看到的是同一个 asset 的多次物化，分辨不出「哪个源跑过」。
-要按源看新鲜度 / 单独重跑某个源，得改成 Dagster 的分区或 asset factory —— 那是下一步。
+控制面那件事**已经做了（2026-12-03）**：每个源现在是自己的一个 asset（`raw_<source_id>`），
+详见「编排层」那节的「按源拆 asset」。
 
+---
+
+## 第二张表：把「加一张表」拆开看
+
+第二个**契约**（`ticket_event`）加完了。它存在的意义不是「多一个业务表」，而是把
+**「加一个源」和「加一张表」彻底分开** —— 前者只改 YAML，后者一定要动代码。
+
+```
+                       加一个源          加一张表
+契约（json schema）        ✗               ✔ 新写
+raw 表定义（结构+幂等键）   ✗               ✔ 新写
+报文翻译器（契约→行）       ✗               ✔ 新写
+SQLMesh 模型               ✗               ✔ 新写
+源 YAML                    ✔ 新写           ✔ 新写
+```
+
+### 四处改动，一处都不能省
+
+`lakehouse/raw_tables.py` 原来写着「写契约 + 加一条 `RAW_TABLES` 记录，**不需要改任何逻辑代码**」。
+那句话是**错的**，加第二张表时原形毕露：
+
+| 当时的样子 | 为什么必须改 |
+|---|---|
+| `land.py` 里 `TABLE = "doc_asset"` 硬编码 | 它是「唯一写湖仓的地方」，却写死了目标表 |
+| `land._to_arrow()` 一行行手写 `r["object"]["uri"]` | 报文拍平规则和表结构绑在一起，换表就废 |
+| `gate.build_record()` 只认文档元数据 | 事件本体在正文 JSON 里，得读对象内容 |
+| `fetch` 只返回元数据、不返回字节 | 文档表不用读正文，事件表非读不可 |
+
+改完之后 land 一行业务字段都不认识了，它只做四件事：取表定义 → 翻译 → 判重 → append。
+但那句「零代码」的承诺**没有**也不可能成立 —— 最小成本是「一条表记录 + 一个翻译器」。
+真话应该这么写：
+
+> 加一张表 = 契约 + 一条 `RAW_TABLES` 记录 + 一个 `rows.FLATTENERS` 函数 + 一个源 YAML，
+> 外加一个 SQLMesh 模型。**不用改 run / land / Dagster 的主流程** —— 改的是数据，不是流程。
+
+### 两张表在三个地方是**故意相反**的
+
+加表时最容易犯的错，是照着第一张表抄。这三处抄了就出事：
+
+| | `raw.doc_asset` | `raw.ticket_event` |
+|---|---|---|
+| **幂等键** | `(source_id, object_sha256)` 内容指纹 | `(source_id, event_id)` 业务键 |
+| **分区轴** | `days(ingested_at)` 接入时间 | `days(occurred_at)` 事件时间 |
+| **要不要读正文** | 不用（元数据够） | 要（事件本体在 JSON 里） |
+
+**幂等键**这一条最贵。「同一份文件重复接入必须得到同一个 id」对文档成立，对事件是**反的**：
+上游重新导出同一批事件（换缩进、多一个信封字段），字节变了、sha 变了，但事件没变。
+拿 sha 判重 → 同一事件落两行 → 按天对账重复计数，**而且完全静默**。
+所以 `event_id` 由 `(ticket_id, event_type, occurred_at)` 派生，且**不采信**上游自带的 id
+（那不可复算）。`m7` ②③ 就是拿「重导出」这件事把它钉住的。
+
+**分区轴**这一条反直觉但重要：文档源的时间会迟到、补录、乱序，接入时间才是单调的；
+事件流要按天对账，迟到事件必须落进**它本来属于的那一天**，否则「12 月 2 日的 KPI」
+会因为上游补录被改写两次。分区是数据归属，不是物理写入顺序。
+
+### 这张表证明了什么
+
+- `raw.ticket_event` / `bronze.ticket_event` 建起来且口径对（`m7` ①④）
+- 3 类坏事件各自拦在正确字段：缺 `tenant_id` / `event_type` 不在白名单 / **正文不是 JSON**
+  （最后一条验的是「坏一条不炸一批」——翻译失败判违规，不中断整批）
+- 重导出同一批事件 → 落 0 行、重复跳过 5 行（`m7` ③）
+- **旧表一行没动**：`raw.doc_asset` / `bronze.doc_asset` 行数前后一致（`m7` ⑤）
+- Trino 读得到（`m7` ⑥）
+
+最后那条不是客套：这次把 `land` 从 80 行硬编码改成契约驱动，**改的正是文档表那条路**。
+没有这条断言，改坏了要等下一个 DoD 才发作。
+
+> 没做的部分说清楚：`ticket_event` 只到 bronze，**没有 silver**。
+> 事件流的事实表是「按 ticket 主键 upsert 的当前态」，口径要用哪几个事件类型合成一条工单，
+> 是业务决策 —— 那是 gold/指标那轮的事，不该在这一步顺手定。`definitions.py` 的
+> `CONTRACTS` 里 `ticket_event: {"silver": None}` 就是把这个「暂时没有」写成显式配置。
 
 ---
 
@@ -264,6 +338,9 @@ silver: 同样只剩 emea
 ```
 raw.doc_asset  ── SQLMesh (FULL) ──▶  bronze.doc_asset  ──▶  Trino / 下游读
 （接入作业写）                         （一 asset 一行）
+
+raw.ticket_event ── SQLMesh (FULL) ──▶  bronze.ticket_event ──▶  Trino / 下游读
+（同上；一 event 一行，按 (源, event_id) 收重复接入）
 ```
 
 bronze 只做两件事：把 append-only 的 raw 收成「一个 asset 一行」，把类型固化下来。
@@ -516,6 +593,54 @@ duckdb 换 PG（SQLMesh 启动时自己就在警告 duckdb 不推荐用于生产
 反过来，什么时候**可以不要编排器**：如果永远手动 `make orchestrate`。一旦要定时、失败重试、
 「上游没数据下游别跑」这类语义，就得有一个。
 
+### 按源拆 asset：源是**身份**，不是参数
+
+第一版是「一个 `raw_doc_asset` + 一个 `source` 配置项」。能跑，但控制面是瞎的：
+UI 里看到的是同一个 asset 被物化了 N 次，分不出哪个源跑过、哪天跑过，也不能「只重跑 emea」。
+
+现在每个源长一个 asset，名字就叫 `raw_<source_id>`：
+
+```
+raw_seed_s3_apac  ┐
+raw_seed_s3_emea  ├─▶ bronze_doc_asset ─▶ silver_doc_object      （契约 doc_asset）
+raw_seed_verify   ┘
+raw_seed_ticket_apac ─▶ bronze_ticket_event                        （契约 ticket_event）
+```
+
+两个决定：
+
+- **raw 按源拆**（源是实体，配置项表达不了身份）；
+- **bronze 按契约拆**（bronze 是「一张表」，两个源写的是同一张表 —— 按源拆会变成两个 asset
+  抢一张表的物化权，谁先跑谁覆盖，那是 bug 不是设计）。
+
+那么 `sources/*.yaml` 加一个文件，Dagster 里就自动多一个节点：asset 是工厂生成
+（`_make_raw_asset(source_id)`），源清单从注册表读。**加源仍然只改 YAML。**
+
+#### 扇入的坑：`get_latest_materialization_event()` 给的是**全局**最近一次
+
+Dagster 的 asset 形参是静态的（`def bronze(raw_a, raw_b)`），源的数量是配置的，两者对不上。
+可选的三种做法里选了「`deps` + 从 instance 查上游 metadata」，最省又最直接：
+
+| 做法 | 问题 |
+|---|---|
+| 每个源写死一个形参 | 加源要改代码，「只改 YAML」当场作废 |
+| `context.instance` 查上游 metadata | ✔ 选它 |
+| bronze 自己去查 PG 证据表 | 要猜「哪些源属于这次 run」，更容易错 |
+
+坑在于**必须按 `run_id` 过滤**：`get_latest_materialization_event()` 返回的是全局最近一次，
+不一定是本次 run 的。不过滤的后果：只选了 `raw_seed_verify` 的 run 会读到上一次 apac 留下的
+`rows_landed=2`，于是 bronze 白跑一次全量重算 —— 不报错，结果也不一定错，只是每次都白算。
+
+`m4` ⑦ 就是钉这条的：bronze 的 `by_source` 里只许出现**本次跑过的那一个源**。
+（这条断言还有一个好处：④「重跑不空转」之所以能过，靠的就是它没被污染。）
+
+#### 顺带一条：判定逻辑要抽成纯函数
+
+`_silver_decide(context, upstream, model)` 返回 `(结果, metadata)`，**自己贴 metadata 的是
+asset 壳**。原因很实际：Dagster 的 `add_output_metadata` 只在真有 run 的时候可用，
+函数被直接调用时（DoD 走这条路）会抛 `add_output_metadata is not set on the context`。
+第一版就是把 metadata 写在判定逻辑里，逻辑对了、测试跑不了 —— 最后只能测「跑得起来」的假分支。
+
 ### 「落 0 行」有两种，必须分开判
 
 | 现象 | 证据长什么样 | 含义 |
@@ -546,7 +671,7 @@ DoD 脚本走的也是这条。所以「本地跑通了、换个入口就挂」�
 
 ---
 
-## 十三个坑（都踩过了，别再踩第二遍）
+## 十六个坑（都踩过了，别再踩第二遍）
 
 
 ### 坑 1：`Cannot obtain metadata` —— 真因在 Nessie，不在 Trino
@@ -764,6 +889,48 @@ sqlmesh plan prod --auto-apply --no-prompts --restate-model bronze.doc_asset   #
 
 ---
 
+### 坑 14：`s3fs.open(obj.key)` 报 `[Errno 22] Bad Request` —— key 里没有桶名
+
+读事件正文时写了 `client().open(obj.key, "rb")`，MinIO 回一个
+`OSError: [Errno 22] Bad Request`，报错信息**完全不提桶名**，看着像权限或网络问题。
+
+真因：`fetch.discover()` 里 `key = path.split("/", 1)[1]` 已经把桶剥掉了，
+（`path` 是从 `fs.find()` 来的 `bucket/prefix/...`），所以 `key = seed_ticket_apac/evt_01.json`。
+拿它去 open，等于请求一个叫 `seed_ticket_apac` 的桶 —— 不存在。
+
+用 `obj.uri.removeprefix("s3://")` 才是 `bucket/key`。
+教训：**同一个对象有两个路径表示（key / uri），选错不报错的地方（比如 `_sha256_of` 用的是带桶的路径）
+会让你以为「这条路是通的」。**
+
+---
+
+### 坑 15：`add_output_metadata` 在「直接调用 asset 函数」时不可用
+
+想把兜底分支测掉，DoD 直接调 `silver_doc_object(build_asset_context(), {...})`，
+结果炸在 `DagsterInvalidPropertyError: The add_output_metadata method is not set on the
+context when an asset or op is directly invoked`。
+
+这不是版本问题，是设计：metadata 属于「一次 run 的产出」，没有 run 就没有地方贴。
+
+修法不是 `try/except` 吞掉，而是**把判定逻辑和它有 run 的壳拆开**：
+`_silver_decide(context, upstream, model) -> (结果, metadata)`，壳负责 `add_output_metadata`。
+判定逻辑从此可测 —— 而它恰恰是平时永远跑不到、最需要测的那一段。
+
+---
+
+### 坑 16：`batch_id` 只到分钟，同一分钟跑两遍，按 batch 数的断言就翻倍
+
+`m7` 断言「3 类坏事件各拦 1 条」，用
+`WHERE source_id=... AND batch_id=... GROUP BY failed_field` 数出来却是 **3**。
+不是门禁失灵，是同一分钟内跑了三轮验证，每轮的坏对象路径不同（`<tag>/bad_*.json`），
+PG 里违规记录只增不删。
+
+结论和上一轮「批次号同分钟撞车」是同一件事的另一面：
+**断言不要数「这个 batch 有几条」，要数「这次这几个对象怎么样了」** ——
+`WHERE asset_ref = ANY(%s)` 才是精确的。`m4` 早就这么写了，`m7` 第一版又栽了一次。
+
+---
+
 ## 目录
 
 ```
@@ -784,43 +951,49 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 │   │       ├── 0004_roles.sql      # 受限角色 contexta_model
 │   │       └── 0005_nessie_anchor.sql  # 锚点列 last_ref/last_commit_hash + 约束
 │   ├── orchestration/              # 编排层：Dagster asset 定义
-│   │   ├── definitions.py          # raw_doc_asset → bronze_doc_asset → silver_doc_object
-│   │   └── run.py                  # 命令行跑一次（比 dagster CLI 快两个数量级）
+│   │   ├── definitions.py          # 每源一个 raw_<source>；按契约扇入 bronze；silver 作证
+│   │   └── run.py                  # 命令行跑一次某源的链（比 dagster CLI 快两个数量级）
 │   └── verify/
 │       ├── probe_catalog.py        # G0 探针，退出码有语义
 │       ├── m1_pg_state.py          # DoD：结构 + 幂等 + 权限边界 + 锚点约束
-│       └── m4_orchestration.py     # DoD：依赖真 / 落库即触发 / 失败不下传 / 空转不拦住 / 传播不重算
+│       └── m4_orchestration.py     # DoD：按源拆 / 依赖真 / 落库即触发 / 失败不下传 / 扇入不串源
 └── data-model/        (git)
-    ├── contracts/data/doc_asset.schema.json
+    ├── contracts/data/
+    │   ├── doc_asset.schema.json    # 八件套：版本+ID+溯源+本体+完整性+PII+owner+时间
+    │   └── ticket_event.schema.json # 事件：幂等键是业务键（ticket_id/type/occurred_at）
     ├── sources/                      # 源注册表：加源只改这里
     │   ├── seed_s3_apac.yaml         # 假数据源（20 份，含 2 份坏样本，lang=zh）
     │   ├── seed_s3_emea.yaml         # 第二个源（同契约，lang=en / pii=none）—— 验「只改 YAML」
+    │   ├── seed_ticket_apac.yaml     # 第三个源，**换契约** —— 验「加一张表」
     │   └── seed_verify.yaml          # verify-ingest 专用源
     ├── ingest/                       # 接入作业
     │   ├── registry.py               # YAML → SourceSpec
-    │   ├── fetch.py                  # ① 取清单（元数据 + 自己算 sha256）
-    │   ├── gate.py                   # ② 过契约（jsonschema）
-    │   ├── land.py                   # ③ 落湖仓（一批一次 append + 打 tag）
+    │   ├── fetch.py                  # ① 取清单（元数据 + 自己算 sha256；需要正文才读）
+    │   ├── gate.py                   # ② 过契约（按契约分发报文翻译器）
+    │   ├── land.py                   # ③ 落湖仓（契约驱动的幂等键 + 一批一次 append + 打 tag）
     │   ├── db.py                     # ④ 三张 ops/gov 表的写口（受限角色）
     │   └── run.py                    # 编排 + 提交式推进
-    ├── seeds/make_seed.py            # 造假数据源
+    ├── seeds/make_seed.py            # 造假数据源（按契约分发：文档 / 事件）
     ├── transforms/                   # SQLMesh 项目：raw → bronze → silver
     │   ├── config.yaml               # Trino 网关 + duckdb 状态库
-    │   ├── external_models.yaml      # raw.doc_asset 的列声明（跨仓只传表 + 列）
+    │   ├── external_models.yaml      # 两张 raw 表的列声明（跨仓只传表 + 列）
     │   └── models/
-    │       ├── bronze/doc_asset.sql  # FULL，一 asset 一行，按 ingested_at 取最新
-    │       └── silver/doc_object.sql # 增量 upsert，一对象一行（业务键）
+    │       ├── bronze/doc_asset.sql     # FULL，一 asset 一行，按 ingested_at 取最新
+    │       ├── bronze/ticket_event.sql  # FULL，一 event 一行，按 (源, event_id) 收重复接入
+    │       └── silver/doc_object.sql    # 增量 upsert，一对象一行（业务键）
     ├── lakehouse/
     │   ├── catalog.py                # 唯一的 Iceberg 入口（含三个坑的规避 + ref 支持）
-    │   ├── raw_tables.py             # raw 表定义（唯一真相）
+    │   ├── raw_tables.py             # raw 表定义（唯一真相：结构 + 分区 + 幂等键）
+    │   ├── rows.py                   # 契约报文 → raw 行（拍平 + 幂等键取值 + Arrow 组装）
     │   └── refs.py                   # tag / log / rollback —— 回看与回退只从这走
-    ├── tests/                        # 契约 1 正 5 反
+    ├── tests/                        # 契约测试：doc_asset 1 正 6 反 / ticket_event 1 正 5 反
     ├── verify/
-    │   ├── m1_raw_tables.py          # DoD：raw 层四项
+    │   ├── m1_raw_tables.py          # DoD：raw 层四项（结构断言遍历所有表）
     │   ├── m2_ingest.py              # DoD：接入作业六条
     │   ├── m3_bronze.py              # DoD：薄切下游六条
     │   ├── m5_silver.py              # DoD：silver 五组（含重建安全回归）
-    │   └── m6_multi_source.py        # DoD：多源六组（含跨源同内容不互吃的回归）
+    │   ├── m6_multi_source.py        # DoD：多源六组（含跨源同内容不互吃的回归）
+    │   └── m7_ticket.py              # DoD：加一张表六条（含「重导出不重复入库」）
 ```
 
 ---
@@ -833,10 +1006,11 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
    `INCREMENTAL_BY_UNIQUE_KEY`，一对象一行；两个失败的「只读新行」方案记在 `silver` 那节；
 2. ~~**第二个源**~~ —— **已做（2026-12-03）**：欧非库只加了一个 YAML 就通了，
    顺带查出 bronze 跨源合并的真 bug。见「第二个源：把『只改 YAML』这句话拿去验」；
-   **剩下的尾巴：控制面还是单 asset**（源作为 config 传入，UI 里分不出哪个源跑过），
-   要按源看新鲜度 / 单独重跑某个源，得换 Dagster 分区或 asset factory；
-3. **第二个契约**：`raw_ticket_event` 之前先写契约（一次只写一个）。
-   这考的是「加一张表」，和「加一个源」是两件事 —— 后者已经验完；
+   ~~**剩下的尾巴：控制面还是单 asset**~~ —— **也已做（2026-12-03）**：每源一个 `raw_<source>`
+   asset，扇入按契约，见「编排层 · 按源拆 asset」；
+3. ~~**第二个契约**~~ —— **已做（2026-12-03）**：`ticket_event` 从契约一路到 `bronze.ticket_event`。
+   见「第二张表：把『加一张表』拆开看」。**没做的是它的 silver**（事件流 → 工单事实表），
+   那要先定「哪几种事件合成一条工单」，是业务口径；
 4. **调度**：现在编排是「按需跑」（`make orchestrate` / UI 点按钮），没有定时。
    要定时就加 Dagster schedule，但先得回答「多久跑一次」——这是业务问题，不是技术问题；
 5. ~~**Nessie 的 version store 要持久化**~~ —— **已修（2026-12-03）**：换 JDBC version store，

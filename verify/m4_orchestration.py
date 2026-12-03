@@ -1,13 +1,21 @@
 """M4 DoD：Dagster 编排。
 
-要证的不是「Dagster 能跑起来」——那只能证明 import 没错。真正要证的是六件事：
+要证的不是「Dagster 能跑起来」——那只能证明 import 没错。真正要证的是七件事：
 
-  ① 依赖真的成立：raw → bronze → silver 是一条链，不是三个并列 job；
+  ① 依赖真的成立：raw → bronze →（silver）是一条链，不是几个并列 job；
+     并且**每个源有自己的一条起点**（不是一个 raw asset 加一个 source 配置项）；
   ② 上游落了新行 → bronze **自动**重算（这是引入编排的全部理由）；
   ③ 上游失败 → 下游**压根没进**（不是"跑了但报错"）；
   ④ raw 没新数据 → 全链跳过，且 Nessie 不新增 commit（不空转）；
   ⑤ bronze 的重算把 silver 带下去了，且**没有第二次计算**（不重复跑）；
-  ⑥ 上游没给证据时的兜底分支：能收敛、且**不会**变成无条件重算。
+  ⑥ 上游没给证据时的兜底分支：能收敛、且**不会**变成无条件重算；
+  ⑦ 扇入只认「本 run 跑过的源」—— 别的源上一次跑剩下的行数不许混进来。
+
+第 ⑦ 条是这次「按源拆 asset」新增的、也是最容易错的一条。多个 raw asset 扇入到同一个
+bronze 之后，bronze 得去 instance 里查每个上游的 metadata。`get_latest_materialization_event()`
+给的是**全局最近一次**：不按 run_id 过滤，就会读到别的源上一次的 rows_landed。
+表现是「这次明明没新数据，bronze 却全量重算了一遍」—— 不报错、结果也不一定错，
+只是每次都白算，而且 Nessie 里堆一串内容相同的 commit。所以这里要显式钉住它。
 
 第 ⑤ 条是加 silver 时最要紧的一条。`--restate-model bronze.doc_asset` 会连带重算
 所有下游，所以 silver 的处理行数应该出现在 **bronze 那一次** plan 的输出里。
@@ -16,11 +24,10 @@
 一个坑先说在前面：**跳过的 asset 也会产生 materialization**（函数正常 return 了）。
 所以「跑没跑」不能数 materialization 条数，只能看写进 metadata 的 `skipped` 字段。
 第一版就是这么判断错的 —— 跳过被当成跑了，断言永远是绿的，等于没测。
-加了 silver 之后这个坑更深：三级链上会有三条 materialization，全跳和全跑长得一样。
 
 另一个坑：上游落 0 行有两种成因，必须分开判：
   · fetch 读到 0 个对象 → 作业在 fetch 后正常返回，只有一条 fetch 证据；
-  · fetch 读到对象但全部指纹重复 → 有 land 证据，rows_landed = 0。
+  · fetch 读到对象但全部幂等键重复 → 有 land 证据，rows_landed = 0。
 两者对下游都是「别重算」，但对排障是完全不同的事，所以断言时分开测。
 """
 
@@ -46,12 +53,15 @@ logging.getLogger("dagster").setLevel(logging.WARNING)
 
 import definitions as orc  # noqa: E402
 from dagster import FilesystemIOManager, build_asset_context, materialize  # noqa: E402
-from ingest import db  # noqa: E402
+from ingest import db, registry  # noqa: E402
 from ingest.registry import load as load_spec  # noqa: E402
 from lakehouse.catalog import current_commit  # noqa: E402
 from seeds import make_seed  # noqa: E402
 
 SOURCE = "seed_verify"
+RAW_NODE = f"raw_{SOURCE}"
+BRONZE_NODE = "bronze_doc_asset"
+SILVER_NODE = "silver_doc_object"
 results: list[tuple[str, bool, str]] = []
 
 
@@ -62,15 +72,18 @@ def check(label: str, ok: bool, detail: str = "") -> bool:
 
 
 def run_graph(source: str, **cfg):
-    """跑一遍 raw → bronze → silver 全链路。返回 Dagster 的 result。
+    """跑一遍该源自己的链（raw → bronze → silver）。返回 Dagster 的 result。
+
+    注意选的是 `chain_for(source)`，不是「三个写死的 asset」——链的长短现在由契约决定
+    （ticket_event 目前没有 silver，链就短一节）。DoD 跟着链走，不跟着假设走。
 
     `raise_on_error=False` 是必须的：默认 True 会在 step 失败时直接抛异常，
     拿不到 result，也就没法断言「失败了」和「下游没进」——而这两条正是本 DoD 的核心。
     """
     return materialize(
-        [orc.raw_doc_asset, orc.bronze_doc_asset, orc.silver_doc_object],
+        orc.chain_for(source),
         resources={"io_manager": FilesystemIOManager()},
-        run_config={"ops": {"raw_doc_asset": {"config": {"source": source, **cfg}}}},
+        run_config={"ops": {orc.raw_asset_name(source): {"config": cfg}}},
         raise_on_error=False,
     )
 
@@ -88,7 +101,6 @@ def main() -> int:
 
     # 批号**必须合规**：契约把 ingest_batch_id 钉成 `batch_YYYYMMDDTHHMMZ`，
     # 自造一个 `batch_orch_xxx` 会被门禁当违规拒掉——好对象一起被拒，看起来很吓人。
-    # （第一次写这个 DoD 就这么翻的车，所以这里顺手把规则写死。）
     now = datetime.now(timezone.utc)
 
     def bid(offset_min: int = 0) -> str:
@@ -98,22 +110,46 @@ def main() -> int:
     batch_fail = bid(1)     # ③ 单独一个，别和上面搅在一起
 
     # ---------- ① 结构与依赖 ----------
-    print("① 结构：三个 asset，且 raw → bronze → silver 是一条链")
+    print("① 结构：每个源一个 raw asset，每个契约一个 bronze asset，源 → bronze → silver 成链")
     keys = sorted(k.to_user_string() for k in orc.defs.resolve_all_asset_keys())
+    sources = registry.list_sources()
+    want_raw = sorted(f"raw_{s}" for s in sources)
     check(
-        "Definitions 里有且只有这三个 asset",
-        keys == ["bronze_doc_asset", "raw_doc_asset", "silver_doc_object"],
+        "raw asset 数 == 源数，且每个源一个（不是共用一个 raw_doc_asset）",
+        sorted(k for k in keys if k.startswith("raw_")) == want_raw,
+        f"实际 {sorted(k for k in keys if k.startswith('raw_'))} / 期望 {want_raw}",
+    )
+    check(
+        "老的 raw_doc_asset 已经不存在（源不再是配置项）",
+        "raw_doc_asset" not in keys,
         f"实际 {keys}",
     )
 
-    # 直接看 assets definition 的上游集合，不去碰 JobDefinition 内部的 dependency_structure
-    # （那个 API 在 1.13 里已经改名，用它只会给自己埋一个升级时才会炸的雷）。
-    bronze_up = {k.to_user_string() for k in orc.bronze_doc_asset.dependency_keys}
-    silver_up = {k.to_user_string() for k in orc.silver_doc_object.dependency_keys}
-    raw_up = {k.to_user_string() for k in orc.raw_doc_asset.dependency_keys}
-    check("依赖边 raw → bronze 存在（不是两个并列 job）", bronze_up == {"raw_doc_asset"}, f"bronze 上游 = {bronze_up}")
-    check("依赖边 bronze → silver 存在", silver_up == {"bronze_doc_asset"}, f"silver 上游 = {silver_up}")
-    check("raw 没有上游（它是链头）", raw_up == set(), f"raw 上游 = {raw_up}")
+    bronze_up = {k.to_user_string() for k in orc.BRONZE_ASSETS["doc_asset"].dependency_keys}
+    # 扇入集合要比的是「本契约下的源」，不是「全部源」—— ticket_event 的源不该出现在这里，
+    # 它属于另一个 bronze。（第一版比的就是全部源，于是这条永远红。）
+    doc_sources = {f"raw_{s}" for s in orc._SOURCES_BY_CONTRACT["doc_asset"]}
+    check(
+        "bronze_doc_asset 扇入了本契约的**所有**源（少一个源就会漏触发）",
+        bronze_up == doc_sources,
+        f"bronze 上游 = {sorted(bronze_up)} / 期望 = {sorted(doc_sources)}",
+    )
+    check(
+        "bronze 的上游里没有别的契约的源（ticket 的源不许挂到 doc 的 bronze 上）",
+        not (bronze_up & {f"raw_{s}" for s in orc._SOURCES_BY_CONTRACT["ticket_event"]}),
+        f"实际 {sorted(bronze_up)}",
+    )
+    silver_up = {k.to_user_string() for k in orc.SILVER_ASSETS["doc_asset"].dependency_keys}
+    check("依赖边 bronze → silver 存在", silver_up == {BRONZE_NODE}, f"silver 上游 = {silver_up}")
+    check("raw 没有上游（它是链头）", not orc.RAW_ASSETS[SOURCE].dependency_keys,
+          f"raw 上游 = {orc.RAW_ASSETS[SOURCE].dependency_keys}")
+
+    # 链长由契约决定：doc_asset 有 silver，ticket_event 目前没有。
+    check(
+        "doc_asset 的链是三节，ticket_event 的链是两节（链长跟着契约走）",
+        len(orc.chain_for("seed_s3_apac")) == 3 and len(orc.chain_for("seed_ticket_apac")) == 2,
+        f"apac={len(orc.chain_for('seed_s3_apac'))} ticket={len(orc.chain_for('seed_ticket_apac'))}",
+    )
 
     # ---------- ② 有数据 → 自动重算 ----------
     print("\n② 上游落了新行 → bronze 自动重算")
@@ -123,7 +159,6 @@ def main() -> int:
 
     # 造完立刻把清理挂到 atexit：这个脚本中途抛一次异常，残留对象就会留在 landing 桶里，
     # 然后**别的** DoD 因为「目录里多了几个不认识的 key」而红 —— 排查时会怀疑到别的模块头上。
-    # 实测就是这么坑了一次：m2 三条断言全红，真凶是这里留下 4 个对象。
     _cleanup = functools.partial(make_seed.delete, spec, keys_uploaded)
     atexit.register(_cleanup)
 
@@ -135,10 +170,15 @@ def main() -> int:
         make_seed.delete(spec, keys_uploaded)
         return 5
 
-    raw_md, bronze_md = meta(r, "raw_doc_asset"), meta(r, "bronze_doc_asset")
-    silver_md = meta(r, "silver_doc_object")
+    raw_md, bronze_md = meta(r, RAW_NODE), meta(r, BRONZE_NODE)
+    silver_md = meta(r, SILVER_NODE)
     check("raw 产出了 materialization 且带 metadata", raw_md is not None, str(raw_md))
     check("raw 落了 2 行（2 个好对象）", (raw_md or {}).get("rows_landed") == 2, f"实际 {raw_md}")
+    check(
+        "raw 的 metadata 里带着源和契约（UI 上能看出是哪个源、走的哪套契约）",
+        (raw_md or {}).get("source_id") == SOURCE and (raw_md or {}).get("contract") == "doc_asset",
+        f"实际 {raw_md}",
+    )
 
     # 别断言 rows_rejected == 2：这里用的是 ignore_cursor=True，历史留下的坏对象会一起被重扫，
     # 计数是累计值（第一次写就是这样翻的车）。要精确，就查违规表里的 asset_ref ——
@@ -173,25 +213,25 @@ def main() -> int:
     check("整条链失败（success=False）", r_fail.success is False, f"实际 {r_fail.success}")
     check(
         "bronze 完全没有 materialization（不是跑了才报错，是没进）",
-        meta(r_fail, "bronze_doc_asset") is None,
+        meta(r_fail, BRONZE_NODE) is None,
         "如果这里有 materialization，说明失败没被拦住 —— 下游会拿旧数据算出新表",
     )
     check(
         "silver 也没有 materialization（三级链上不许漏传失败）",
-        meta(r_fail, "silver_doc_object") is None,
+        meta(r_fail, SILVER_NODE) is None,
         "silver 是链尾，它要是跑了，就会拿旧 bronze 算出「看起来新」的当前态",
     )
 
     # ---------- ④ 没新数据 → 跳过且不空转 ----------
-    print("\n④ 同一批重跑（全部指纹重复）→ 全链跳过、Nessie 不新增 commit")
+    print("\n④ 同一批重跑（全部幂等键重复）→ 全链跳过、Nessie 不新增 commit")
     commit_before_retry = current_commit()
     r_retry = run_graph(SOURCE, batch_id=batch_ok, ignore_cursor=True)
 
-    raw_retry = meta(r_retry, "raw_doc_asset")
-    bronze_retry = meta(r_retry, "bronze_doc_asset")
-    silver_retry = meta(r_retry, "silver_doc_object")
+    raw_retry = meta(r_retry, RAW_NODE)
+    bronze_retry = meta(r_retry, BRONZE_NODE)
+    silver_retry = meta(r_retry, SILVER_NODE)
     check("重跑成功", r_retry.success, "")
-    check("raw 落 0 行（指纹去重生效）", (raw_retry or {}).get("rows_landed") == 0, f"实际 {raw_retry}")
+    check("raw 落 0 行（幂等键去重生效）", (raw_retry or {}).get("rows_landed") == 0, f"实际 {raw_retry}")
     check(
         "bronze 被跳过（skipped=True）",
         (bronze_retry or {}).get("skipped") is True,
@@ -206,6 +246,21 @@ def main() -> int:
         "Nessie main 没有新增 commit —— 没白跑",
         current_commit() == commit_before_retry,
         f"{commit_before_retry[:10]}… 保持不变",
+    )
+
+    # ---------- ⑦ 扇入只认本 run 的源（这次的回归重点） ----------
+    print("\n⑦ 扇入只认本 run 跑过的源（别的源的历史行数不许混进来）")
+    by_source = (bronze_retry or {}).get("by_source")
+    check(
+        "bronze 的 by_source 里**只有**本源一条",
+        isinstance(by_source, dict) and set(by_source) == {RAW_NODE},
+        f"实际 {by_source}。若出现别的源，说明 run_id 过滤失效 —— "
+        f"bronze 会读到上一次 apac 跑剩的 rows_landed，于是每次重跑都白算全量。",
+    )
+    check(
+        "别的源的 raw asset 在这次 run 里没有被物化",
+        all(meta(r_retry, f"raw_{s}") is None for s in sources if s != SOURCE),
+        f"被物化的 raw：{[k for k in keys if k.startswith('raw_') and meta(r_retry, k)]}",
     )
 
     # ---------- ⑤ 传播：一次计算，两级产出 ----------
@@ -238,10 +293,12 @@ def main() -> int:
     print("\n⑥ 兜底：上游没给传播证据时，silver 自己收敛且幂等")
     # 这条分支平时不触发（正常路径上游一定报行数），正因如此才必须单独测 ——
     # 没测过的防御代码等于没有：真到 SQLMesh 改输出格式那天，它可能是错的。
-    # 直接调 asset 函数喂一个「没证据」的上游返回值，不跑整条链。
-    fallback = orc.silver_doc_object(
+    # 判定逻辑已经抽成纯函数 _silver_decide()，所以这里直接喂一个「没证据的上游」，
+    # 不用伪造整个 run 的 metadata。
+    fallback, fallback_md = orc._silver_decide(
         build_asset_context(),
-        {"skipped": False, "silver_rows_updated": None, "batch_id": "n/a"},
+        {"skipped": False, "downstream_silver_rows": None, "upstream_batch": "n/a"},
+        "silver.doc_object",
     )
     check(
         "兜底路径被识别成 fallback_plan",
@@ -253,7 +310,7 @@ def main() -> int:
     check(
         "兜底跑完没有重算任何数据（幂等，No changes）",
         fallback.get("propagated_rows") is None,
-        f"实际 {fallback}",
+        f"实际 {fallback}（metadata: {fallback_md}）",
     )
 
     # ---------- 清理与结论 ----------
@@ -266,7 +323,7 @@ def main() -> int:
     if failed:
         print(f"未通过 {len(failed)} 项：{[r[0] for r in failed]}")
         return 4
-    print("编排成立：依赖真、落库即触发、失败不下传、空转被拦住、传播一次不重算。")
+    print("编排成立：按源拆、依赖真、落库即触发、失败不下传、空转被拦住、传播一次不重算。")
     return 0
 
 
