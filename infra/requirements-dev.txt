@@ -1,0 +1,21 @@
+# 工作区共用的开发环境（不是任一仓的运行时依赖）
+#
+# 为什么一个文件装了两侧的东西：.venv 只有一个，建在工作区根，两个仓的代码跑在同一个
+# 解释器里。拆成两份 requirements 只会让 psycopg 被声明两次，却换不来真正的独立
+# —— 假独立比共享更危险。
+#
+# 唯一的「分离出口」：哪天两个仓真的各自独立开发，下面每组都已是完整可独立安装的单元。
+
+# ── 两侧都用 ───────────────────────────────────────────────────────
+# data-platform：infra/migrate.py 跑 DDL、verify/ 直连 PG 查结构
+# data-model：ingest/db.py 以受限角色写 ops / gov 三张表
+psycopg[binary]>=3.2
+
+# ── data-model（湖仓侧：写 Iceberg + 接入作业 + 契约测试） ─────────
+jsonschema>=4.21
+pytest>=8.0
+# 源注册表：sources/*.yaml —— 加一个源只改 YAML，不改代码
+pyyaml>=6.0
+# 直接写 Iceberg。s3fs 留着是因为 pyiceberg 的 FileIO 选择会看它，
+# 缺了会在某些路径上退化成别的实现，行为不一致比多一个依赖更难查。
+pyiceberg[pyarrow,s3fs]>=0.9,<0.11

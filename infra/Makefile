@@ -1,0 +1,142 @@
+SHELL := /bin/bash
+
+# ── 路径推导 ────────────────────────────────────────────────────────────
+# 本文件住在 data-platform/infra/，用自身位置往上推三层，不依赖调用时的 pwd：
+#   INFRA    = data-platform/infra        （compose / 迁移 / 依赖清单都在这层）
+#   PLATFORM = data-platform              （仓根）
+#   CTX      = 工作区根                    （.venv 在这，两个仓共用同一个解释器）
+# 用 MAKEFILE_LIST 而不是 CURDIR，是因为 make -C 和 make -f 都会让 CURDIR 变，而它不会。
+INFRA    := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+PLATFORM := $(abspath $(INFRA)/..)
+CTX      := $(abspath $(PLATFORM)/..)
+
+# data-model 是**另一个仓**。它出现在路径里是「编排」，不是「依赖」：
+# 两个仓的代码互不 import，也没有共享配置文件；只有这份 Makefile 需要同时看见两边，
+# 才能一条命令跑完端到端。单独 checkout data-platform 时，data-model 相关目标不可用
+# （其余目标全部正常）。真到要分开的那天，把这个变量指到别处即可。
+DATA_MODEL ?= $(CTX)/data-model
+
+PY       := $(CTX)/.venv/bin/python
+COMPOSE  := $(INFRA)/docker-compose.yml
+ENV_FILE := $(INFRA)/.env
+REQ      := $(INFRA)/requirements-dev.txt
+
+.DEFAULT_GOAL := help
+
+help:            ## 打印可用命令
+	@echo "Contexta · 起步三步（在 data-platform/infra 下运行，或 make -C data-platform/infra <目标>）"
+	@echo "  1) make env     建 python 环境（一次）"
+	@echo "  2) make up      起 postgres / minio / nessie / trino"
+	@echo "  3) make probe   验 Trino × Nessie 能不能建 view"
+	@echo ""
+	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | sed 's/:.*## /\t— /' | sed 's/^/  /'
+
+where:           ## 打印推导出来的路径（路径类问题先看这个）
+	@echo "INFRA      = $(INFRA)"
+	@echo "PLATFORM   = $(PLATFORM)"
+	@echo "CTX        = $(CTX)"
+	@printf 'DATA_MODEL = %s %s\n' "$(DATA_MODEL)" \
+		"$$([ -d '$(DATA_MODEL)' ] && echo '(存在)' || echo '(不存在 —— 这个仓没 checkout)')"
+	@printf 'PY         = %s %s\n' "$(PY)" \
+		"$$([ -x '$(PY)' ] && echo '(就绪)' || echo '(缺，先 make env)')"
+
+env:             ## 建 .venv 并装两侧依赖（.venv 在工作区根，两个仓共用）
+	@test -d $(CTX)/.venv || python3 -m venv $(CTX)/.venv
+	@$(CTX)/.venv/bin/pip -q install -U pip
+	@$(CTX)/.venv/bin/pip -q install -r $(REQ)
+	@echo ".venv 就绪：$(CTX)/.venv"
+
+$(ENV_FILE):
+	@cp $(INFRA)/.env.example $@ && echo "已生成 infra/.env（默认值都是开发用，别带进发布）"
+
+up: $(ENV_FILE)  ## 起四个容器
+	docker compose -f $(COMPOSE) --env-file $(ENV_FILE) up -d
+	@echo ""
+	@echo "等 trino 起来大约 30–60 秒，用 make health 看"
+
+ps:              ## 看容器状态
+	@docker compose -f $(COMPOSE) --env-file $(ENV_FILE) ps
+
+health:          ## 四项连通性检查
+	@echo "[1/4] 容器状态"
+	@docker compose -f $(COMPOSE) --env-file $(ENV_FILE) ps --format 'table {{.Name}}\t{{.Status}}'
+	@echo ""
+	@echo "[2/4] Nessie /api/v1/config"
+	@curl -sf http://localhost:19120/api/v1/config >/dev/null && echo "  OK" || echo "  FAIL（nessie 没起来）"
+	@echo "[3/4] MinIO 桶"
+	@docker compose -f $(COMPOSE) --env-file $(ENV_FILE) run --rm --entrypoint sh minio-init -c \
+		"mc alias set local http://minio:9000 minioadmin minioadmin >/dev/null && mc ls local" 2>/dev/null || echo "  FAIL"
+	@echo "[4/4] Trino SELECT 1"
+	@docker compose -f $(COMPOSE) --env-file $(ENV_FILE) exec -T trino trino --execute 'SELECT 1' 2>&1 | tail -1
+
+probe:           ## P0 探针：CREATE SCHEMA / TABLE / VIEW / 读回
+	@test -x $(PY) || (echo "先 make env"; exit 1)
+	@$(PY) $(PLATFORM)/verify/probe_catalog.py
+
+test:            ## 跑契约测试（1 正 N 反）
+	@test -x $(PY) || (echo "先 make env"; exit 1)
+	@$(PY) -m pytest $(DATA_MODEL)/tests -q
+
+WITH_ENV = set -a; [ -f $(ENV_FILE) ] && . $(ENV_FILE); set +a;
+
+migrate: $(ENV_FILE)  ## PG 侧迁移（只有 data-platform 能跑 DDL）
+	@$(WITH_ENV) $(PY) $(INFRA)/migrate.py
+
+migrate-status: $(ENV_FILE)  ## 看迁移状态，不执行
+	@$(WITH_ENV) $(PY) $(INFRA)/migrate.py --status
+
+raw:             ## 建 raw 表（data-model，幂等）
+	@test -x $(PY) || (echo "先 make env"; exit 1)
+	@cd $(DATA_MODEL) && $(PY) -m lakehouse.raw_tables ensure
+
+raw-list:        ## 打出 raw 表定义
+	@cd $(DATA_MODEL) && $(PY) -m lakehouse.raw_tables list
+
+verify-pg: $(ENV_FILE)   ## DoD：结构在 + 迁移幂等 + 权限边界
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m1_pg_state.py
+
+verify-raw:      ## DoD：raw 层结构对/写得进/锚点是(ref,hash)/Trino 读得到
+	@cd $(DATA_MODEL) && $(PY) verify/m1_raw_tables.py
+
+seed:            ## 造 20 份假文档进 landing 桶（2 份故意坏的）
+	@test -x $(PY) || (echo "先 make env"; exit 1)
+	@cd $(DATA_MODEL) && $(PY) -m seeds.make_seed --source $${SRC:-seed_s3_apac}
+
+ingest:          ## 跑一次接入：make ingest SRC=seed_s3_apac [BATCH=batch_...] [FULL=1]
+	@test -x $(PY) || (echo "先 make env"; exit 1)
+	@cd $(DATA_MODEL) && $(PY) -m ingest.run --source $(or $(SRC),seed_s3_apac) \
+		$(if $(BATCH),--batch-id $(BATCH),) $(if $(FULL),--ignore-cursor,)
+
+sources:         ## 列出注册表里的源
+	@cd $(DATA_MODEL) && $(PY) -m ingest.registry list
+
+verify-ingest:   ## DoD：接入作业六条（门禁/幂等/锚点/提交式推进/失败可见/跨引擎）
+	@cd $(DATA_MODEL) && $(PY) verify/m2_ingest.py
+
+verify: verify-pg verify-raw verify-ingest  ## 三项 DoD 都跑
+
+tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
+	@test -n "$(NAME)" || { echo "用法：make tag NAME=release_2026_12_03"; exit 1; }
+	@cd $(DATA_MODEL) && $(PY) -m lakehouse.refs tag $(NAME)
+
+refs:            ## 列出所有 branch / tag
+	@cd $(DATA_MODEL) && $(PY) -m lakehouse.refs list
+
+refs-log:        ## 看 commit log：make refs-log 或 make refs-log N=20
+	@cd $(DATA_MODEL) && $(PY) -m lakehouse.refs log -n $(or $(N),10)
+
+rollback:        ## ⚠️ 分支级回退（该分支全表生效）：make rollback HASH=<hash> YES=1
+	@test -n "$(HASH)" || { echo "用法：make rollback HASH=<commit hash> [BRANCH=main] YES=1"; exit 1; }
+	@cd $(DATA_MODEL) && $(PY) -m lakehouse.refs rollback $(or $(BRANCH),main) $(HASH) $(if $(YES),-y,)
+
+refs-delete:     ## 删引用：make refs-delete KIND=tag NAME=old_tag
+	@cd $(DATA_MODEL) && $(PY) -m lakehouse.refs delete $(KIND) $(NAME)
+
+logs:            ## 跟一个服务的日志：make logs s=nessie
+	docker compose -f $(COMPOSE) --env-file $(ENV_FILE) logs -f --tail=100 $(s)
+
+down:            ## 停容器（保留数据卷）
+	docker compose -f $(COMPOSE) --env-file $(ENV_FILE) down
+
+clean:           ## 停容器 + 删数据卷（⚠️ 数据全没）
+	docker compose -f $(COMPOSE) --env-file $(ENV_FILE) down -v
