@@ -69,6 +69,7 @@ make verify-multi   # DoD：多源共存 / 水位隔离 / 缺省按源 / 跨源�
 make verify-ticket  # DoD：加一张表（结构 / 门禁 / 业务键幂等 / bronze 对齐 / 旧表不动）
 make verify-state   # DoD：state 在 PG 独立库 / 跨进程记得住 / 双向权限边界 / 不混库
 make verify-run-storage  # DoD：run 在 PG / CLI 的 run 进库 / 本地 SQLite 已退休 / 四向权限
+make race-probe     # 取证（不是 DoD）：多个 plan 同时跑会怎样；跑在 state 克隆库上，不碰真库
 
 make plan           # SQLMesh 只出计划不落库：看它打算做什么
 make transform      # 重算 bronze（数据进了 raw 之后必须显式触发）；会连带重算 silver
@@ -856,12 +857,31 @@ SQLite 时代这一步等于清空历史。现在还列得出来，说明读的�
 就能把「权限没给」试成「权限给错了」。补齐的是迁移 `0006_revoke_public_connect.sql`，
 显式 GRANT 的那一个角色（`contexta_model`，见 0004）不受影响。
 
-### 没解决的：并发
+### 并发：量过了，结论是「一部分人报错，不是静默坏掉」
 
-现在只是「结构上支持多进程」，**两个 plan / 两个 run 同时跑会怎么样没测过**。
-SQLMesh 那边 `push_snapshots` 的源码注释自己写着「先删全部再插全部，加锁会更安全」，
-全包 advisory lock 为 0 处 —— 那是它的锁问题，不是我们配置能修的。要等真上 scheduler
-再谈，届时先量后改。
+state 和 run storage 都不在本地之后，「能不能并发」从纪律问题变成了可测问题。
+所以做了一次取证（`make race-probe`，**不进 `make verify`** —— 它断的不是「必须成立」，是「实际会怎样」）。
+
+隔离方式是克隆一份 state 库（`CREATE DATABASE ... TEMPLATE`），真正的 `sqlmesh` 库一个字节没动。
+三个场景：
+
+| 场景 | 结果 |
+|---|---|
+| 两个 plan 同时跑，项目**没有改动** | 都成功，`No changes to plan`。没有改动就没有 snapshot 写入，这条路根本没碰共享写 |
+| 两个 plan 同时建**同一个新环境** | 1 成 1 败：`UniqueViolation ... "_environments_pkey"  Key (name)=(race_dev) already exists`。`_environments` 是纯 INSERT，没有 upsert |
+| 4 个 plan 同时把**同一份改动** apply 到同一环境 | 1 成 3 败：`UniqueViolation ... "_snapshots_pkey"  Key (name, identifier)=(...) already exists`。这正是 `push_snapshots` 那段「先删全部、再插全部」的地方 |
+
+失败的是**事务回滚**，不是半截写入：跑完立刻复查，prod 和那个环境都还报 `No changes`，
+snapshot 一条没少（5 → 7，只多不少）。所以当务之急不是加锁，是**别让两个人跑同一份改动**——
+现在这套（一个人、按需跑）本来就是安全的形态，「谁成功」不确定才是它真实的样子。
+
+没测到的，说清楚：只在同一台机器、同一份 state、几乎同时启动、同一个环境下测过 N=2 / N=4。
+**没有**构造「A 先读到一组旧快照、很久之后才 push」那种窗口 —— 那才是
+`push_snapshots` 注释里真正担心的场景，要构造它得往 SQLMesh 里插睡眠。等真要上 scheduler 再说。
+
+> 顺带一个发现：SQLMesh 的日志文件名只精确到**秒**（`logs/sqlmesh_<ts>.log`），
+> 两个进程同秒启动会指向同一个文件。正常环境里两个进程同时 append 只是乱，不会出错；
+> 取证脚本因此给每个进程分了一个 `--log-file-dir`，把实验噪声分出去。
 
 ---
 
@@ -1244,7 +1264,8 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 │       ├── m1_pg_state.py          # DoD：结构 + 幂等 + 权限边界 + 锚点约束
 │       ├── m4_orchestration.py     # DoD：按源拆 / 依赖真 / 落库即触发 / 失败不下传 / 扇入不串源
 │       ├── m8_state_backend.py     # DoD：state 介质 / 跨进程记忆 / 双向权限边界 / 不混库
-│       └── m9_run_storage.py       # DoD：run storage 介质 / 进库 / 本地记忆退休 / 四向权限
+│       ├── m9_run_storage.py       # DoD：run storage 介质 / 进库 / 本地记忆退休 / 四向权限
+│       └── race_probe.py           # 不是 DoD：并发取证（多个 plan 同时跑会怎样）
 └── data-model/        (git)
     ├── contracts/data/
     │   ├── doc_asset.schema.json    # 八件套：版本+ID+溯源+本体+完整性+PII+owner+时间
@@ -1311,8 +1332,8 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
    两个 plan 同时跑会怎么样还没测过（真跑起来 SQLMesh 会抢同一份 snapshot，那是它自己的锁问题，不是我们的）；
 7. ~~**Dagster run storage 换 PG**~~ —— **已做（2026-12-03）**：搬到 PG 独立库 `dagster`，
    `contexta_dagster` 角色独占，CLI 与 UI 共用一份 run 记忆。见
-   「控制面：run storage 从 SQLite 搬到 PG」。**没做的是并发**（两个 run 同时跑会怎样没测过，
-   但上 daemon 的两个前提——run storage 与 state 都不在本地——现在都齐了）；
+   「控制面：run storage 从 SQLite 搬到 PG」。上 daemon 的两个前提（run storage 与 state
+   都不在本地）现在都齐了；**并发量过了**，见「并发：量过了」，结论是一部分人报错、不是静默坏掉；
 8. **silver for ticket**：事件流 → 工单事实表。要先定「哪几种事件合成一条工单」，是业务口径；
 9. **tag 清理约定**：`release_*` 长期保留、`pre_rollback_*` 90 天、`seed_*.<batch>.*`
    随批次过期。tag 会堆积，现在只有 main + 几个批次 tag，还来得及定规矩。

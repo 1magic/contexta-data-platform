@@ -182,6 +182,9 @@ verify-state:    ## DoD：state 介质（在 PG 的独立库/跨进程记得住/
 verify-run-storage:  ## DoD：run storage 在 PG / CLI 的 run 进库 / 本地 SQLite 已退休 / 四向权限
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m9_run_storage.py
 
+race-probe:      ## 取证（不是 DoD）：多个 plan 同时跑会怎样；跑在 state 克隆库上，不碰真库
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/race_probe.py
+
 verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-orchestration verify-multi verify-ticket verify-state verify-run-storage  ## 十项 DoD 都跑
 
 tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
