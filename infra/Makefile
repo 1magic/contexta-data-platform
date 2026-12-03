@@ -96,6 +96,9 @@ migrate: $(ENV_FILE)  ## PG 侧迁移（只有 data-platform 能跑 DDL）
 migrate-status: $(ENV_FILE)  ## 看迁移状态，不执行
 	@$(WITH_ENV) $(PY) $(INFRA)/migrate.py --status
 
+migrate-digest:  ## 打迁移文件的模板哈希（checksum 口径：渲染前；不连库）
+	@$(PY) $(INFRA)/migrate.py --digest
+
 raw:             ## 建 raw 表（data-model，幂等）
 	@test -x $(PY) || (echo "先 make env"; exit 1)
 	@cd $(DATA_MODEL) && $(PY) -m lakehouse.raw_tables ensure

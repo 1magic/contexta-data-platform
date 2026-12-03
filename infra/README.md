@@ -107,6 +107,9 @@ make verify         # 八项 DoD 一起跑（pg / raw / ingest / bronze / silver
 `data-platform/infra/migrate.py` 会比对**已应用迁移文件的 checksum**。改历史迁移直接报错退出（码 6）。
 理由很实在：改了历史迁移，别人的库和你的库就悄悄长得不一样了。
 
+checksum 算在**模板原文**上（不是执行前渲染出来的 SQL）——否则密码一进哈希，
+轮换密码就会伪装成「有人改了历史迁移」。见坑 18。
+
 ### 3. 版本锚点 = `(ref, commit hash)` 二元组，不是 Iceberg snapshot
 
 **Nessie 的 Iceberg REST catalog 只返回当前快照**，表历史存在 Nessie 自己的 commit log 里。
@@ -774,7 +777,7 @@ DoD 脚本走的也是这条。所以「本地跑通了、换个入口就挂」�
 
 ---
 
-## 十七个坑（都踩过了，别再踩第二遍）
+## 十八个坑（都踩过了，别再踩第二遍）
 
 
 ### 坑 1：`Cannot obtain metadata` —— 真因在 Nessie，不在 Trino
@@ -1053,6 +1056,27 @@ Please ensure the required dependency is installed by running: `pip install "sql
    任何 `sqlmesh` 命令（包括 `--help` 之外的一切）都会先炸这一步，
    容易以为是自己 config.yaml 写错了；
 2. 报错文案说「检查 logs/ 目录」——那里没有更多信息，它只是个泛化的导入失败包装。
+
+### 坑 18：checksum 算在「渲染后的 SQL」上，等于把密码算进了文件指纹
+
+迁移文件里密码是占位符 `__MODEL_PASSWORD__`，执行前用环境变量替换。原本的 checksum
+是对**替换之后**的整段 SQL 算的 —— 于是轮换 `MODEL_DB_PASSWORD` 之后：
+
+```
+[FATAL] 已应用的迁移被改动过 —— 别人的库和你的库已经不一样了。
+  0004_roles.sql：已应用版本 f5be5fbbb340 ≠ 当前文件 11bad277feef
+```
+
+一个字节都没人改，只换了密码。这条报错最坏的地方不是「误报」，而是**指向错误的排查方向**：
+它让你去查「谁动了历史迁移」，实际该查的是「谁改了环境变量」。
+
+正确口径：checksum 算**模板原文**，渲染只用于执行。理由 —— checksum 要回答的问题是
+「产出这份 DDL 的文件还是当初那份吗」，密码是编译期输入，不是文件的一部分。
+
+历史记录（旧口径写的）用 `老哈希 == sha(render(模板, 当前密码))` 认领后自动重写，
+`make migrate-status` 会打印 `[UPGRADE]`；认领不了（密码在应用之后轮换过、无法自证）
+才报 drift，并按 `--digest` 给的值手工重记。`m1` 现在钉两条断言：
+记录值 == 模板哈希、换密码后 migrate 仍绿。
 
 ---
 

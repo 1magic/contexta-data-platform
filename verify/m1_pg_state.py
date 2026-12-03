@@ -4,7 +4,7 @@
 所以要机器可判，判四件事：
 
   ① 结构在        ops / gov / idx 三个 schema，三张运行记录表，列齐全
-  ② 迁移可重跑    再跑一次 migrate，已应用数不变（幂等）
+  ② 迁移可重跑    再跑一次 migrate，已应用数不变（幂等）；checksum 是模板口径、不含密码
   ③ 生产者写得进  受限角色能写 ops.ingest_state / ops.run_evidence / gov.contract_violation
   ④ 越界写不进    受限角色不能 DDL、不能 DELETE、看不见 mig 记账表
 
@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 import sys
@@ -160,8 +161,8 @@ def main() -> int:
     admin.execute("DELETE FROM ops.run_evidence WHERE source_id = 'verify-bad-ref'")
     print()
 
-    # ---------- ② 迁移幂等 ----------
-    print("② 迁移幂等（再跑一次 migrate）")
+    # ---------- ② 迁移幂等 + checksum 口径 ----------
+    print("② 迁移幂等（再跑一次 migrate）+ checksum 口径")
     before = admin.execute("SELECT count(*) FROM mig.schema_migration").fetchone()[0]
     proc = subprocess.run(
         [sys.executable, str(MIGRATE)],
@@ -173,6 +174,37 @@ def main() -> int:
         "migrate 重跑不重复应用",
         proc.returncode == 0 and before == after,
         f"已应用 {before} → {after}；输出：{tail[-1] if tail else '(空)'}",
+    )
+
+    # checksum 必须算在**模板原文**上。这条断言的存在理由：口径曾经是「渲染后的 SQL」，
+    # 于是密码一进哈希，轮换密码就伪装成「有人改了历史迁移」，报错文案和真实原因完全错位。
+    # 断言写法故意自己算一遍（不 import migrate），否则「用被测对象算、再用它自己判」永远绿。
+    recorded = dict(
+        admin.execute("SELECT version, checksum FROM mig.schema_migration").fetchall()
+    )
+    mismatched: list[str] = []
+    for path in sorted((PLATFORM / "infra" / "migrations").glob("*.sql")):
+        want = hashlib.sha256(path.read_text(encoding="utf-8").encode()).hexdigest()
+        got = recorded.get(path.stem)
+        if got != want:
+            mismatched.append(f"{path.name}: 记录 {str(got)[:12]} ≠ 模板 {want[:12]}")
+    check(
+        "记账 checksum == 迁移文件的模板哈希（口径：渲染前）",
+        not mismatched,
+        "; ".join(mismatched) if mismatched else f"{len(recorded)} 个文件逐一核对",
+    )
+
+    # 光「算对了」不够：得证明这个口径**不认识密码**。换一个完全不同的密码，
+    # 只要文件没动，migrate 就必须照样绿 —— 这正是当初误报的场景。
+    probe = subprocess.run(
+        [sys.executable, str(MIGRATE), "--status"],
+        capture_output=True, text=True,
+        env={**os.environ, "MODEL_DB_PASSWORD": "verify-rotated-pw-不参与哈希"},
+    )
+    check(
+        "换掉 MODEL_DB_PASSWORD 后 migrate 仍绿（密码不进 checksum）",
+        probe.returncode == 0,
+        f"退出码 {probe.returncode}；输出：{(probe.stdout + probe.stderr).strip().splitlines()[:2]}",
     )
     print()
 
