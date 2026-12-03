@@ -34,3 +34,6 @@ sqlmesh[trino]>=0.236,<0.237
 # 而现在只有 1 个模型，收益不够抵掉版本耦合的成本。手写两个 asset 更可控。
 dagster>=1.13,<1.14
 dagster-webserver>=1.13,<1.14
+# Dagster 的 run storage 适配器。0.29.x 配对 dagster 1.13.x —— 这两个包**版本号不同步**，
+# 统一钉 dagster 版本会装到不匹配的适配器（Dagster 自己会打版本不兼容警告，但只在运行时报）。
+dagster-postgres>=0.29,<0.30

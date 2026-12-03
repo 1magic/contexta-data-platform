@@ -27,7 +27,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import definitions as orc  # noqa: E402
-from dagster import FilesystemIOManager, materialize  # noqa: E402
+from dagster import DagsterInstance, FilesystemIOManager, materialize  # noqa: E402
 
 
 def main(argv: list[str]) -> int:
@@ -47,40 +47,55 @@ def main(argv: list[str]) -> int:
     raw_node = orc.raw_asset_name(args.source)
     print(f"源 {args.source} → 链上 {len(chain)} 个 asset：{[a.key.to_user_string() for a in chain]}")
 
-    result = materialize(
-        chain,
-        resources={"io_manager": FilesystemIOManager()},
-        run_config={
-            "ops": {
-                raw_node: {
-                    "config": {
-                        "batch_id": args.batch_id,
-                        "ignore_cursor": args.ignore_cursor,
-                        "inject_failure": args.inject_failure,
+    # instance 必须显式传：不传的话 materialize() 自己造一个**临时实例**（临时目录），
+    # 跑完就没了 —— 这条命令跑了半年，UI 里一次都看不到。实测才发现：日志里写的是
+    # `__ephemeral_asset_job__`，落盘路径在 /var/folders/...。
+    # 换成持久实例之后，CLI 的 run 和 UI 的 run 进同一份 run storage（现在是 PG）。
+    # `DagsterInstance.get()` 返回的是**进程级单例**，它自己起了后台线程（run 的心跳 / 事件
+    # 提交 / telemetry）。单例没 dispose 之前不会退出，脚本跑完就挂在那儿 —— run 在 PG 里
+    # 明明已经 success，进程却不结束。所以要 try/finally 兜住，异常路径也照样收摊。
+    instance = DagsterInstance.get()
+    print(f"run storage：{type(instance.run_storage).__module__}.{type(instance.run_storage).__name__}")
+
+    try:
+        result = materialize(
+            chain,
+            instance=instance,
+            resources={"io_manager": FilesystemIOManager()},
+            run_config={
+                "ops": {
+                    raw_node: {
+                        "config": {
+                            "batch_id": args.batch_id,
+                            "ignore_cursor": args.ignore_cursor,
+                            "inject_failure": args.inject_failure,
+                        }
                     }
                 }
-            }
-        },
-        # 默认 True 会直接抛异常，看不到「哪一步成的、哪一步没跑」。这里要的是完整报告。
-        raise_on_error=False,
-    )
+            },
+            # 默认 True 会直接抛异常，看不到「哪一步成的、哪一步没跑」。这里要的是完整报告。
+            raise_on_error=False,
+        )
 
-    print("=" * 62)
-    for asset_def in chain:
-        node = asset_def.key.to_user_string()
-        mats = result.asset_materializations_for_node(node)
-        if not mats:
-            print(f"  {node:22} 未执行")
-            continue
-        md = {k: v.value for k, v in mats[-1].metadata.items() if k != "path"}
-        print(f"  {node:22} {md}")
+        print("=" * 62)
+        for asset_def in chain:
+            node = asset_def.key.to_user_string()
+            mats = result.asset_materializations_for_node(node)
+            if not mats:
+                print(f"  {node:22} 未执行")
+                continue
+            md = {k: v.value for k, v in mats[-1].metadata.items() if k != "path"}
+            print(f"  {node:22} {md}")
 
-    print("=" * 62)
-    if not result.success:
-        print("编排链失败 —— 下游没有被执行，原因见上面的日志")
-        return 5
-    print("编排链完成")
-    return 0
+        print("=" * 62)
+        if not result.success:
+            print("编排链失败 —— 下游没有被执行，原因见上面的日志")
+            return 5
+        print("编排链完成")
+        return 0
+    finally:
+        # 先落 run 的收尾事件再关连接，顺序不能反。
+        instance.dispose()
 
 
 if __name__ == "__main__":

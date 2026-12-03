@@ -21,6 +21,8 @@ SQLMESH  := $(CTX)/.venv/bin/sqlmesh
 DAGSTER  := $(CTX)/.venv/bin/dagster
 TRANSFORMS := $(DATA_MODEL)/transforms
 ORCHESTRATION := $(PLATFORM)/orchestration
+# 本地运行态（compute log / 旧 SQLite 残留），配置本体在 orchestration/dagster.yaml
+DAGSTER_HOME := $(PLATFORM)/.dagster
 COMPOSE  := $(INFRA)/docker-compose.yml
 ENV_FILE := $(INFRA)/.env
 REQ      := $(INFRA)/requirements-dev.txt
@@ -148,14 +150,21 @@ verify-bronze:   ## DoD：薄切下游（稳定名字/口径对/去重真生效/
 verify-silver:   ## DoD：silver 当前态（口径/一对象一行/upsert 不追加/重建不丢）
 	@$(PY) $(DATA_MODEL)/verify/m5_silver.py
 
-dagster:         ## 起 Dagster UI：看 asset 图 / run 历史（默认 http://localhost:3000）
-	@test -x $(DAGSTER) || (echo "先 make env"; exit 1)
-	@$(WITH_ENV) cd $(ORCHESTRATION) && DAGSTER_HOME=$(PLATFORM)/.dagster $(DAGSTER) dev -f definitions.py
+dagster-home:    ## 准备 DAGSTER_HOME：把 dagster.yaml 软链进去（幂等，不覆盖本地运行态）
+	@mkdir -p $(DAGSTER_HOME)
+	@ln -sfn $(ORCHESTRATION)/dagster.yaml $(DAGSTER_HOME)/dagster.yaml
+	@echo "DAGSTER_HOME=$(DAGSTER_HOME) → $(ORCHESTRATION)/dagster.yaml"
 
-orchestrate:     ## 跑一次编排链（raw → bronze → silver）：make orchestrate [SRC=seed_verify] [FULL=1]
+dagster: dagster-home  ## 起 Dagster UI：看 asset 图 / run 历史（默认 http://localhost:3000）
+	@test -x $(DAGSTER) || (echo "先 make env"; exit 1)
+	@$(WITH_ENV) cd $(ORCHESTRATION) && DAGSTER_HOME=$(DAGSTER_HOME) $(DAGSTER) dev -f definitions.py
+
+orchestrate: dagster-home  ## 跑一次编排链（raw → bronze → silver）：make orchestrate [SRC=seed_verify] [FULL=1]
 	@test -x $(PY) || (echo "先 make env"; exit 1)
 	@# WITH_ENV 必须有：编排层调 SQLMesh 是 subprocess，state 密码从环境继承。
-	@$(WITH_ENV) DAGSTER_HOME=$(PLATFORM)/.dagster $(PY) $(ORCHESTRATION)/run.py \
+	@# DAGSTER_HOME 里没有 dagster.yaml 的话 Dagster 会静默退回 SQLite run storage，
+	@# 所以依赖 dagster-home，而不是靠"我记得那个目录还在"。
+	@$(WITH_ENV) DAGSTER_HOME=$(DAGSTER_HOME) $(PY) $(ORCHESTRATION)/run.py \
 		--source $(or $(SRC),seed_s3_apac) $(if $(FULL),--ignore-cursor,)
 
 verify-orchestration:  ## DoD：依赖真 / 落库即触发 / 失败不下传 / 空转被拦住 / 传播不重算
@@ -170,7 +179,10 @@ verify-ticket:   ## DoD：加一张表（结构/门禁/业务键幂等/bronze �
 verify-state:    ## DoD：state 介质（在 PG 的独立库/跨进程记得住/双向权限边界/不混库）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m8_state_backend.py
 
-verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-orchestration verify-multi verify-ticket verify-state  ## 九项 DoD 都跑
+verify-run-storage:  ## DoD：run storage 在 PG / CLI 的 run 进库 / 本地 SQLite 已退休 / 四向权限
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m9_run_storage.py
+
+verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-orchestration verify-multi verify-ticket verify-state verify-run-storage  ## 十项 DoD 都跑
 
 tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
 	@test -n "$(NAME)" || { echo "用法：make tag NAME=release_2026_12_03"; exit 1; }

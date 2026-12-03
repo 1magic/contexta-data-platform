@@ -90,6 +90,16 @@ DAGSTER_HOME = PLATFORM / ".dagster"
 DAGSTER_HOME.mkdir(parents=True, exist_ok=True)
 os.environ.setdefault("DAGSTER_HOME", str(DAGSTER_HOME))
 
+# system config 必须落在 DAGSTER_HOME 里，Dagster 只去那儿读 dagster.yaml。
+# **找不到时它不报错，静默退回 SQLite run storage** —— 这正是最难发现的那类问题：
+# 配置明明写了 PG，实际还在写本地文件。所以这里自己补软链，任何入口
+# （run.py / verify / dagster dev）都拿到同一份配置，不依赖「你记得先 make dagster-home」。
+# 唯一真相仍是 orchestration/dagster.yaml，`.dagster/` 只放运行态。
+_DAGSTER_YAML = Path(__file__).resolve().parent / "dagster.yaml"
+_HOME_YAML = DAGSTER_HOME / "dagster.yaml"
+if _DAGSTER_YAML.exists() and not _HOME_YAML.exists():
+    _HOME_YAML.symlink_to(_DAGSTER_YAML)
+
 # data-model 不是可安装的包（也没必要是）。把它的根塞进 sys.path 才能 import ingest。
 # 路径从本文件推，不依赖 pwd —— 跟 Makefile 用 MAKEFILE_LIST 而不是 CURDIR 是同一个道理。
 if str(DATA_MODEL) not in sys.path:

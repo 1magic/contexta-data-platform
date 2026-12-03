@@ -61,3 +61,27 @@ ALTER ROLE contexta_sqlmesh WITH LOGIN PASSWORD :'pwd';
 -- 除此之外什么都没给：这个角色在 contexta 库上零权限（连 USAGE 都没有），
 -- 这一条由 DoD（m8）反向验证，不靠自觉。
 GRANT CONNECT, CREATE ON DATABASE sqlmesh TO contexta_sqlmesh;
+
+
+-- ── 4. Dagster 的 run storage 库 ─────────────────────────────────────────────
+-- 「控制面的记忆」：哪个 run 跑过、什么时候、结果如何、daemon 心跳。
+-- 之前是 .dagster/history/runs.db（SQLite）：单进程能用，`dagster-webserver` +
+-- `dagster-daemon` 两个进程同时打开同一个 SQLite 会锁争用甚至损坏文件。
+-- 上 daemon 之前必须先换掉，这不是优化，是前置条件。
+--
+-- 和 sqlmesh 库一样给**独立库**：控制面的记忆整份可以丢（丢了只是看不到历史 run，
+-- 数据面不受影响），DROP DATABASE 比在业务库里删一堆表干净。
+--
+-- 角色先建，库的 OWNER 直接给它：PG 15 起 public schema 归 pg_database_owner，
+-- 只有库 owner 能在里面建表。用「建库 + 事后 GRANT public schema」也能通，
+-- 但那需要 \c 切库、多一步、而且 GRANT 漏了就变成启动时才报错。
+SELECT 'CREATE ROLE contexta_dagster LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE'
+ WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'contexta_dagster')\gexec
+
+ALTER ROLE contexta_dagster WITH LOGIN PASSWORD :'dag_pwd';
+
+SELECT 'CREATE DATABASE dagster OWNER contexta_dagster'
+ WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'dagster')\gexec
+
+REVOKE CONNECT ON DATABASE dagster FROM PUBLIC;
+GRANT CONNECT ON DATABASE dagster TO contexta_dagster;

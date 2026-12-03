@@ -70,6 +70,7 @@ services:
       PGPASSWORD: ${PG_PASSWORD:-contexta_dev}
       # 密码在这里出现，然后经 `-v pwd=...` 交给 psql，所以 pg-init.sql 可以进版本库。
       SQLMESH_DB_PASSWORD: ${SQLMESH_DB_PASSWORD:-contexta_sqlmesh_dev}
+      DAGSTER_DB_PASSWORD: ${DAGSTER_DB_PASSWORD:-contexta_dagster_dev}
     volumes:
       - ./conf/pg/pg-init.sql:/init/pg-init.sql:ro
     # 两个细节都是被坑出来的：
@@ -80,8 +81,8 @@ services:
     #    会把密码明文打出来。
     entrypoint: >
       /bin/bash -c "
-      psql -v ON_ERROR_STOP=1 -v pwd=\"$$SQLMESH_DB_PASSWORD\" -h postgres -U ${PG_USER:-contexta} -d postgres -f /init/pg-init.sql &&
-      echo '[pg-init] nessie / sqlmesh 库 + contexta_sqlmesh 角色就绪'
+      psql -v ON_ERROR_STOP=1 -v pwd=\"$$SQLMESH_DB_PASSWORD\" -v dag_pwd=\"$$DAGSTER_DB_PASSWORD\" -h postgres -U ${PG_USER:-contexta} -d postgres -f /init/pg-init.sql &&
+      echo '[pg-init] nessie / sqlmesh / dagster 库 + contexta_sqlmesh / contexta_dagster 角色就绪'
       "
     restart: "no"
 

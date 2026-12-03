@@ -32,6 +32,7 @@
 | **多源** | ✅ 成立 | 第二个源（欧非库）只加了一个 YAML：raw/bronze/silver 三层自动容纳、水位各走各的、缺省策略按源生效；跨源同内容不互相吃 |
 | **第二张表** | ✅ 成立 | `ticket_event` 契约 + `raw.ticket_event` + `bronze.ticket_event`：门禁拦得住 3 类坏事件、**幂等键是业务键不是文件指纹**（重导出落 0 行）、旧表一行没动 |
 | **state 换 PG** | ✅ 成立 | 计算的记忆从 duckdb 文件搬到 PG 独立库 `sqlmesh`（`contexta_sqlmesh` 角色独占）：把 `.state/` 整个挪走仍认得 prod 是最新的、业务角色连不上 state 库、state 角色碰不到业务表；数据行数 224/224/215/35 一字未变 |
+| **run storage 换 PG** | ✅ 成立 | 控制面的记忆从 `.dagster/history/runs.db` 搬到 PG 独立库 `dagster`（`contexta_dagster` 角色独占）：CLI 跑的 run 真的进库、`history/` 整个挪走仍列得出历史、四向权限互斥、本地 SQLite 不再被写。顺带修了两个真 bug，见「控制面：run storage 从 SQLite 搬到 PG」 |
 
 **入口和这份手册都在 `data-platform/infra/`。** 从工作区根用 `make -C data-platform/infra <目标>`，
 或先 `cd data-platform/infra`。命令一律写成短的 `make xxx`，下面省略 `-C` 前缀。
@@ -67,6 +68,7 @@ make verify-ingest  # DoD：门禁 / 幂等 / 锚点 / 提交式推进 / 失败�
 make verify-multi   # DoD：多源共存 / 水位隔离 / 缺省按源 / 跨源同内容不互吃
 make verify-ticket  # DoD：加一张表（结构 / 门禁 / 业务键幂等 / bronze 对齐 / 旧表不动）
 make verify-state   # DoD：state 在 PG 独立库 / 跨进程记得住 / 双向权限边界 / 不混库
+make verify-run-storage  # DoD：run 在 PG / CLI 的 run 进库 / 本地 SQLite 已退休 / 四向权限
 
 make plan           # SQLMesh 只出计划不落库：看它打算做什么
 make transform      # 重算 bronze（数据进了 raw 之后必须显式触发）；会连带重算 silver
@@ -82,7 +84,7 @@ make refs-log N=20  # 最近 20 个 commit（message 里能看出是哪张表被
 make tag NAME=xxx   # 打 tag —— 回滚前、发版时、想回看某一点时
 make rollback HASH=xxx YES=1   # ⚠️ 分支级回退，该分支上所有表一起回去
 
-make verify         # 八项 DoD 一起跑（pg / raw / ingest / bronze / silver / 编排 / 多源 / 加表）
+make verify         # 十项 DoD 一起跑（pg / raw / ingest / bronze / silver / 编排 / 多源 / 加表 / state / run storage）
 ```
 
 ---
@@ -777,7 +779,93 @@ DoD 脚本走的也是这条。所以「本地跑通了、换个入口就挂」�
 
 ---
 
-## 十八个坑（都踩过了，别再踩第二遍）
+## 控制面：run storage 从 SQLite 搬到 PG
+
+编排层自己也有记忆：**哪个 run 跑过、什么时候、结果如何、每个 step 的日志索引、
+daemon 心跳**。它不在 SQLMesh 的 state 里，也不在 Iceberg 的 snapshot 里 —— 它在
+`DAGSTER_HOME`（本仓的 `data-platform/.dagster/`）下面：
+
+```
+.dagster/
+├── history/runs.db        # run + event_logs + daemon_heartbeats（SQLite）
+├── schedules/schedules.db # 调度状态（SQLite）
+└── storage/<run_id>/compute_logs/  # 每个 step 的原始 stdout/stderr 文件
+```
+
+这是**控制面最后一块本地态**。和 duckdb 那个 state 是同一个毛病，但更隐蔽：
+`dagster dev` 单进程跑得好好的，一旦上 `dagster-webserver` + `dagster-daemon` 两进程
+（要定时调度就一定要上），两个进程同时打开同一个 SQLite 会锁争用，最坏是文件损坏。
+
+### 换了什么（五个地方）
+
+| 改哪 | 改成什么 |
+|---|---|
+| `conf/pg/pg-init.sql` 第 4 节 | 建 `dagster` 库 + `contexta_dagster` 角色；角色直接当库 owner |
+| `orchestration/dagster.yaml` | `storage.postgres.postgres_db`，密码走 `{env: DAGSTER_DB_PASSWORD}` |
+| `requirements-dev.txt` | 加 `dagster-postgres`（run storage 的驱动，和核心包分开发布） |
+| `infra/Makefile` | `DAGSTER_HOME` 指向 `.dagster/`，`dagster-home` 把 dagster.yaml 软链进去 |
+| `.env` / `.env.example` | `DAGSTER_DB_PASSWORD` |
+
+**角色直接当库 owner**，不是「建库再 GRANT public schema」。PG 15 起 `public` schema
+归 `pg_database_owner`，只有库 owner 能在里面建表；先建库再补 GRANT 也能通，但那需要
+`\c` 切库、多一步、而且**漏了 GRANT 就变成运行时才报错**。少一步就少一个坑。
+
+同一个道理，`dagster.yaml` 里也**不写死连接串**：`DAGSTER_HOME` 必须存在且有这个文件，
+Dagster 才会用它；文件不在就静默退回 SQLite run storage —— 又是「看着配了、实际没生效」。
+所以 `orchestrate` 依赖 `dagster-home` 这个目标，而不是靠「我记得那个目录还在」。
+
+### 顺手挖出两个真 bug
+
+**① `materialize()` 不传 instance = 临时实例。** 这条命令跑了很久，「UI 里看不到任何 run」
+一直以为是 `dagster dev` 没刷新。真因是 `materialize()` 默认自己造一个临时实例：
+pipeline 名叫 `__ephemeral_asset_job__`，落盘在 `/var/folders/...`，跑完就删。
+现在显式传 `DagsterInstance.get()`，CLI 的 run 和 UI 的 run 进**同一份** run storage。
+
+> 顺带说清一个容易反过来认错的地方：job 名一直是 `__ephemeral_asset_job__`，**它不代表实例是临时的**。
+> 判断「进没进 PG」只能查库，不能看名字。
+
+**② 单例不 dispose，进程不退出。** `DagsterInstance.get()` 是进程级单例，自己起了后台线程。
+换完之后 run 在 PG 里明明已经 success，脚本却挂在那儿不结束 —— 用 `python run.py | cat`
+看输出的话，连 EOF 都等不到。`finally: instance.dispose()` 之后 4 秒收工。
+
+（这个坑还有第二层，记在坑 20：**不要用管道读它的输出**。这次 DoD 脚本就是被这一层卡住的。）
+
+### 怎么证明真的换了
+
+`verify-run-storage`（m9）五组，其中第 ③ 组是唯一**配置伪造不出来**的证据：
+
+```bash
+mv .dagster/history /tmp/xxx     # 本地 SQLite 整个挪走
+python -c '...DagsterInstance.get().get_runs()'   # → 13 个 run 照样列得出来
+```
+
+SQLite 时代这一步等于清空历史。现在还列得出来，说明读的是 PG。同时
+`history/runs.db` 的 mtime 停在切换那一刻 —— 它真的不再被写。
+
+第 ④ 组量**四向**权限，不是两向：
+
+| 从 \ 到 | `contexta`（业务） | `sqlmesh`（state） | `dagster`（控制面） |
+|---|---|---|---|
+| `contexta_model` | ✅ 三张表 | ❌ 连不上 | ❌ 连不上 |
+| `contexta_sqlmesh` | ❌ 连不上 | ✅ 自己的库 | ❌ 连不上 |
+| `contexta_dagster` | ❌ 连不上 | ❌ 连不上 | ✅ 建表 |
+
+**这张表第一版是红的**，而且红在最没想到的格子上：`contexta_dagster` 能连进业务库。
+原因是 PG 默认把 CONNECT 授予 PUBLIC —— 之前只在 `sqlmesh` 库上 revoke 过，业务库这一侧
+一直是开的。「连得上但没表权限」被当成过边界，其实不是：连进去就能读 `pg_catalog`、
+就能把「权限没给」试成「权限给错了」。补齐的是迁移 `0006_revoke_public_connect.sql`，
+显式 GRANT 的那一个角色（`contexta_model`，见 0004）不受影响。
+
+### 没解决的：并发
+
+现在只是「结构上支持多进程」，**两个 plan / 两个 run 同时跑会怎么样没测过**。
+SQLMesh 那边 `push_snapshots` 的源码注释自己写着「先删全部再插全部，加锁会更安全」，
+全包 advisory lock 为 0 处 —— 那是它的锁问题，不是我们配置能修的。要等真上 scheduler
+再谈，届时先量后改。
+
+---
+
+## 二十个坑（都踩过了，别再踩第二遍）
 
 
 ### 坑 1：`Cannot obtain metadata` —— 真因在 Nessie，不在 Trino
@@ -1078,6 +1166,52 @@ Please ensure the required dependency is installed by running: `pip install "sql
 才报 drift，并按 `--digest` 给的值手工重记。`m1` 现在钉两条断言：
 记录值 == 模板哈希、换密码后 migrate 仍绿。
 
+### 坑 19：`DagsterInstance.get()` 是单例，不 `dispose()` 进程不退出
+
+用 Python API 跑编排（`orchestration/run.py`），run 在 PG 里已经 success、日志也打完了，
+**进程就是不结束**，`make orchestrate` 一直挂着。
+
+原因不是「跑得慢」，是 `DagsterInstance.get()` 返回的是**进程级单例**，它自己带着后台线程
+（心跳 / 事件提交 / telemetry）。脚本的 `main()` 返回了，这些线程没关，解释器就不退出。
+`dispose()` 会依次收掉 storage、run coordinator、launcher、compute log manager、secrets loader。
+
+```python
+try:
+    result = materialize(...)
+finally:
+    instance.dispose()   # 异常路径也要收摊，所以是 finally 不是末尾一行
+```
+
+**判断方法**：`ps` 看不到活跃工作、PG 里 run 已经终态、CPU 也不动 —— 那就不是「在跑」，
+是「没退出」。看 `run.py` 的日志末尾有没有打出结论，比看进程在不在准。
+
+### 坑 20：用管道读子进程的输出，会被 Dagster 的 compute log `tail` 挂住
+
+DoD 脚本里最自然的写法：
+
+```python
+proc = subprocess.run([sys.executable, "run.py", ...], capture_output=True, text=True)
+```
+
+`run.py` 已经退出了，这一行**永远不返回**。
+
+链条是这样的：Dagster 的 `capture_logs()` 调 `mirror_stream_to_file(sys.stdout, ...)`，
+后者 `Popen(["tail", "-F", "-c", "+0", <compute log>], stdout=sys.stdout)` —— 它起一个
+**tail 子进程**，把 tail 的输出接在**当前进程的 stdout** 上。父进程退出后，只要有一个
+tail 还握着那个管道的写端，`communicate()` 就在等「所有写端关闭」，等不到 EOF。
+
+落文件没有这个问题 —— 文件写完就写完，进程退出即返回：
+
+```python
+with open(log_path, "w") as out:
+    proc = subprocess.run([...], stdout=out, stderr=subprocess.STDOUT, timeout=240)
+```
+
+m9 的 `run_pipeline()` 就是按这个写的，注释里写了为什么不能用 `capture_output`。
+**顺带一个诊断经验**：这个坑的表现是「子进程早就跑完了、父脚本一动不动」，
+和坑 19 长得几乎一样 —— 区别是坑 19 里 run.py 自己就不退出，这里 run.py 退了、
+**读它的人**不返回。
+
 ---
 
 ## 目录
@@ -1092,22 +1226,25 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 │   │   ├── requirements-dev.txt    # 工作区共用依赖，按仓分组标注
 │   │   ├── docker-compose.yml      # postgres / minio / nessie / trino
 │   │   ├── conf/trino/iceberg.properties   # catalog.type=rest（不是 nessie）
-│   │   ├── conf/pg/pg-init.sql     # 组件私有库：nessie / sqlmesh 库 + contexta_sqlmesh 角色
+│   │   ├── conf/pg/pg-init.sql     # 组件私有库：nessie / sqlmesh / dagster 库 + 两个专属角色
 │   │   ├── migrate.py              # 迁移执行器（checksum 防改历史）
 │   │   └── migrations/
 │   │       ├── 0001_extensions.sql
 │   │       ├── 0002_schemas.sql
 │   │       ├── 0003_ops_state.sql  # ingest_state / run_evidence / contract_violation
 │   │       ├── 0004_roles.sql      # 受限角色 contexta_model
-│   │       └── 0005_nessie_anchor.sql  # 锚点列 last_ref/last_commit_hash + 约束
+│   │       ├── 0005_nessie_anchor.sql  # 锚点列 last_ref/last_commit_hash + 约束
+│   │       └── 0006_revoke_public_connect.sql  # 业务库对 PUBLIC 关掉 CONNECT（边界补齐）
 │   ├── orchestration/              # 编排层：Dagster asset 定义
+│   │   ├── dagster.yaml            # DAGSTER_HOME 的唯一一份配置：run storage = PG
 │   │   ├── definitions.py          # 每源一个 raw_<source>；按契约扇入 bronze；silver 作证
 │   │   └── run.py                  # 命令行跑一次某源的链（比 dagster CLI 快两个数量级）
 │   └── verify/
 │       ├── probe_catalog.py        # G0 探针，退出码有语义
 │       ├── m1_pg_state.py          # DoD：结构 + 幂等 + 权限边界 + 锚点约束
 │       ├── m4_orchestration.py     # DoD：按源拆 / 依赖真 / 落库即触发 / 失败不下传 / 扇入不串源
-│       └── m8_state_backend.py     # DoD：state 介质 / 跨进程记忆 / 双向权限边界 / 不混库
+│       ├── m8_state_backend.py     # DoD：state 介质 / 跨进程记忆 / 双向权限边界 / 不混库
+│       └── m9_run_storage.py       # DoD：run storage 介质 / 进库 / 本地记忆退休 / 四向权限
 └── data-model/        (git)
     ├── contracts/data/
     │   ├── doc_asset.schema.json    # 八件套：版本+ID+溯源+本体+完整性+PII+owner+时间
@@ -1172,8 +1309,10 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
    `contexta_sqlmesh` 角色独占，业务角色连不上、它也碰不到业务表。
    见「state：从 duckdb 文件搬到 PG」。**没做的是并发本身**：现在只是「结构上允许并发」，
    两个 plan 同时跑会怎么样还没测过（真跑起来 SQLMesh 会抢同一份 snapshot，那是它自己的锁问题，不是我们的）；
-7. **Dagster run storage 换 PG**：现在 run 历史在 `.dagster/` 本地文件里，和 state 是同一个毛病
-   —— 换机器就没了、也没法多进程看。它是控制面里最后一块还躺在本地的；
+7. ~~**Dagster run storage 换 PG**~~ —— **已做（2026-12-03）**：搬到 PG 独立库 `dagster`，
+   `contexta_dagster` 角色独占，CLI 与 UI 共用一份 run 记忆。见
+   「控制面：run storage 从 SQLite 搬到 PG」。**没做的是并发**（两个 run 同时跑会怎样没测过，
+   但上 daemon 的两个前提——run storage 与 state 都不在本地——现在都齐了）；
 8. **silver for ticket**：事件流 → 工单事实表。要先定「哪几种事件合成一条工单」，是业务口径；
 9. **tag 清理约定**：`release_*` 长期保留、`pre_rollback_*` 90 天、`seed_*.<batch>.*`
    随批次过期。tag 会堆积，现在只有 main + 几个批次 tag，还来得及定规矩。
