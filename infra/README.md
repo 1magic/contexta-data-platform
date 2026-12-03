@@ -27,7 +27,7 @@
 | **接入作业** | ✅ 成立 | 四段式（fetch→gate→land→record）跑通：门禁拦得住、重跑不重复、锚点读得回、失败不丢批 |
 | **G1 薄切下游** | ✅ 成立 | SQLMesh 从 `raw` 产出 `bronze`：Trino 读得到、去重真的生效、无改动不重刷 |
 | **silver 增量** | ✅ 成立 | `silver.doc_object` 一对象一行：口径对得上 bronze 最新态、upsert 只更新不追加、restate 不丢行 |
-| **编排** | ✅ 成立 | Dagster 把 raw → bronze 串成依赖链：落了才触发、上游失败下游不跑、重跑不空转 |
+| **编排** | ✅ 成立 | Dagster 把 raw → bronze → silver 串成依赖链：落了才触发、上游失败下游不跑、重跑不空转、传播只算一次 |
 | **Nessie 持久化** | ✅ 已修 | version store 换 JDBC（PG `nessie` 库）；`docker restart` 后 13 个引用 / 37 行 / 41 条 commit 全在，按 tag 仍能读回 18 行 |
 
 **入口和这份手册都在 `data-platform/infra/`。** 从工作区根用 `make -C data-platform/infra <目标>`，
@@ -67,9 +67,9 @@ make transform      # 重算 bronze（数据进了 raw 之后必须显式触发�
 make verify-bronze  # DoD：稳定名字 / 口径 / 去重 / 无改动不重刷
 make verify-silver  # DoD：当前态 / 一对象一行 / upsert 只更新不追加 / 重建不丢行
 
-make orchestrate    # 跑一次编排链 raw → bronze（落盘即触发，不用再手动 transform）
+make orchestrate    # 跑一次编排链 raw → bronze → silver（落盘即触发，silver 由上游传播带下去）
 make dagster        # 起 Dagster UI（http://localhost:3000）：看 asset 图 / run 历史
-make verify-orchestration  # DoD：依赖真 / 落库即触发 / 失败不下传 / 空转被拦住
+make verify-orchestration  # DoD：依赖真 / 落库即触发 / 失败不下传 / 空转被拦住 / 传播不重算
 
 make refs           # 有哪些 branch / tag
 make refs-log N=20  # 最近 20 个 commit（message 里能看出是哪张表被动了）
@@ -325,16 +325,55 @@ restate 一律全表重建），**任何存在模型自己表里的「已处理�
 
 ---
 
-## 编排层：Dagster 把两段串起来
+## 编排层：Dagster 把整条链串起来
 
 ```
-raw_doc_asset  ──▶  bronze_doc_asset
-四段式接入            SQLMesh plan --restate-model
+raw_doc_asset  ──▶  bronze_doc_asset  ──▶  silver_doc_object
+四段式接入            SQLMesh plan           SQLMesh DAG 传播
+                      --restate-model        （不重复跑，只作证）
 ```
 
 它存在的唯一理由，就是上一节那条流水线事实：**FULL 模型看不见外部表的变化**。
 没有编排的时候，「数据进来了，去重算 bronze」靠人记得执行 `make transform` ——
 漏一次，下游读到旧数据，而且**不报错**。
+
+### silver 为什么不是第三个「独立执行」
+
+加 silver 时最容易做错的一步，是给它在编排层也配一次 `--restate-model silver.doc_object`。
+那样能跑通，但**算了两遍**。实测输出写得很直白：
+
+```
+$ sqlmesh plan prod --restate-model bronze.doc_asset
+Models selected for restatement:
+This causes backfill of the model itself as well as affected downstream models
+└── bronze.doc_asset
+
+**Models needing backfill:**
+* `bronze.doc_asset`: [full refresh]
+* `silver.doc_object`: [2026-11-01 - 2026-12-02]      ← 自己带上了
+[1/1] bronze.doc_asset   [full refresh (98 rows)]
+[1/1] silver.doc_object  [insert/update rows (96 rows)]   ← 同一次 plan 里算的
+```
+
+`--restate-model` 的语义是「重算这个模型**以及所有受影响的下游**」。
+一次 plan 就把两级都算完了。
+
+所以编排层上的 `silver_doc_object` 干的是三件别的事：
+
+| 它做什么 | 为什么需要 |
+|---|---|
+| 在 asset 图里占位 | gold 将来要连它，不能在图里凭空长出一条边 |
+| 作证传播真的发生了 | 证据取自 bronze 那次 plan 的输出，不额外查库 |
+| 兜底 | 上游没报传播时自己跑一次**普通** plan 让状态收敛 |
+
+**「确认它发生了」和「让它发生」是两件事**，编排层做前者。
+这也意味着这个 asset 不能是空壳 —— 空壳会让编排图说谎。所以它有真输出（传播行数）
+和真失败路径（plan 退出码非 0）。
+
+兜底那条路径有个硬约束：**普通 plan 是幂等的，不是无条件重算**。已经对齐时它输出
+`No changes to plan`，只有真漂移才补算。要是这里图省事写成无条件 restate，
+「silver 本来就已经对了」和「silver 真错了」就被混成同一件事，真问题反而显不出来。
+m4 的 ⑥ 专门测这条：兜底跑完必须**没有**重算任何数据。
 
 ### 三个决定
 
@@ -400,6 +439,10 @@ duckdb 换 PG（SQLMesh 启动时自己就在警告 duckdb 不推荐用于生产
 两者对下游都是「别重算」，但对排障是完全不同的两件事。`definitions.py` 里是分开判的——
 第一版只查 `land` 证据，把第一种当成「证据链断了」，一跑就炸。
 
+三级链上这个判断会沿依赖边继续往下传：raw 落 0 → bronze skip → silver skip。
+silver **不会**因为「上游刚刚跑过一次」就自己动 —— 它只看 bronze 返回的 `skipped` 字段。
+m4 的 ④ 同时断言这三级的 metadata，少一级就等于没传。
+
 ### 为什么不用 `dagster asset materialize`
 
 实测那个命令在这台机器上跑了两分钟还没结束，而且输出被缓冲，看着像卡死。
@@ -416,7 +459,7 @@ DoD 脚本走的也是这条。所以「本地跑通了、换个入口就挂」�
 
 ---
 
-## 十个坑（都踩过了，别再踩第二遍）
+## 十一个坑（都踩过了，别再踩第二遍）
 
 
 ### 坑 1：`Cannot obtain metadata` —— 真因在 Nessie，不在 Trino
@@ -555,6 +598,26 @@ materialization 条数，只能看自己写进 metadata 的 `skipped` 字段。
 另外全新 state 下 `--restate-model` 会报 `Environment 'prod' must exist`——
 得先跑一次不带 restate 的普通 plan 把环境建出来。
 
+### 坑 11：`--restate-model` 已经带了下游，别再给下游配一次
+
+加 silver 时最自然的想法是「链上多了一级，编排层就多配一次重算」。配上去能跑通、
+数据也对——**就是算了两遍**。这类坑最难受：不报错、结果对，只是白烧资源，
+等发现的时候已经是账单或者时长问题了。
+
+实测证据（同一次命令的输出）：
+
+```
+**Models needing backfill:**
+* `bronze.doc_asset`: [full refresh]
+* `silver.doc_object`: [2026-11-01 - 2026-12-02]     ← 你没要求，它自己带的
+[1/1] silver.doc_object  [insert/update rows (96 rows)]
+```
+
+`--restate-model` 的语义是「重算该模型**及所有受影响的下游**」，一个 plan 覆盖整条链。
+所以编排层对下游该做的是**确认传播发生了**，不是再触发一次。m4 的 ⑤ 就是拿这条
+当回归钉子：silver 的证据必须来自 `upstream_plan_output`，一旦有人加回第二次 restate，
+evidence 变成 `fallback_plan_*`，断言立刻红。
+
 ---
 
 ## 目录
@@ -577,12 +640,12 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 │   │       ├── 0004_roles.sql      # 受限角色 contexta_model
 │   │       └── 0005_nessie_anchor.sql  # 锚点列 last_ref/last_commit_hash + 约束
 │   ├── orchestration/              # 编排层：Dagster asset 定义
-│   │   ├── definitions.py          # raw_doc_asset → bronze_doc_asset
+│   │   ├── definitions.py          # raw_doc_asset → bronze_doc_asset → silver_doc_object
 │   │   └── run.py                  # 命令行跑一次（比 dagster CLI 快两个数量级）
 │   └── verify/
 │       ├── probe_catalog.py        # G0 探针，退出码有语义
 │       ├── m1_pg_state.py          # DoD：结构 + 幂等 + 权限边界 + 锚点约束
-│       └── m4_orchestration.py     # DoD：依赖真 / 落库即触发 / 失败不下传 / 不空转
+│       └── m4_orchestration.py     # DoD：依赖真 / 落库即触发 / 失败不下传 / 空转不拦住 / 传播不重算
 └── data-model/        (git)
     ├── contracts/data/doc_asset.schema.json
     ├── sources/                      # 源注册表：加源只改这里

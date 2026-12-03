@@ -121,7 +121,7 @@ plan:            ## SQLMesh 只出计划不落库：看它打算做什么
 	@test -x $(SQLMESH) || (echo "先 make env"; exit 1)
 	@cd $(TRANSFORMS) && $(SQLMESH) plan prod --no-prompts --skip-backfill
 
-transform:       ## 重算 bronze：make transform（FULL 模型 + 外部表变了，必须显式触发）
+transform:       ## 重算 bronze（FULL 模型 + 外部表变了必须显式触发）；会连带重算 silver
 	@test -x $(SQLMESH) || (echo "先 make env"; exit 1)
 	@cd $(TRANSFORMS) && $(SQLMESH) plan prod --auto-apply --no-prompts \
 		--restate-model bronze.doc_asset
@@ -136,7 +136,7 @@ dagster:         ## 起 Dagster UI：看 asset 图 / run 历史（默认 http://
 	@test -x $(DAGSTER) || (echo "先 make env"; exit 1)
 	@cd $(ORCHESTRATION) && DAGSTER_HOME=$(PLATFORM)/.dagster $(DAGSTER) dev -f definitions.py
 
-orchestrate:     ## 跑一次编排链（raw → bronze）：make orchestrate [SRC=seed_verify] [FULL=1]
+orchestrate:     ## 跑一次编排链（raw → bronze → silver）：make orchestrate [SRC=seed_verify] [FULL=1]
 	@test -x $(PY) || (echo "先 make env"; exit 1)
 	@DAGSTER_HOME=$(PLATFORM)/.dagster $(PY) $(ORCHESTRATION)/run.py \
 		--source $(or $(SRC),seed_s3_apac) $(if $(FULL),--ignore-cursor,)

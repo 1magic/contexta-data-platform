@@ -1,4 +1,4 @@
-"""命令行跑一次编排链：raw → bronze。等价于 UI 里点 Materialize。
+"""命令行跑一次编排链：raw → bronze → silver。等价于 UI 里点 Materialize。
 
 用法：
     python orchestration/run.py --source seed_s3_apac
@@ -28,7 +28,7 @@ from dagster import FilesystemIOManager, materialize  # noqa: E402
 
 
 def main(argv: list[str]) -> int:
-    ap = argparse.ArgumentParser(description="跑一次 raw → bronze 编排链")
+    ap = argparse.ArgumentParser(description="跑一次 raw → bronze → silver 编排链")
     ap.add_argument("--source", default="seed_s3_apac", help="源 id（见 data-model/sources/*.yaml）")
     ap.add_argument("--batch-id", default="", help="留空则按当前分钟生成，格式由契约钉死")
     ap.add_argument("--ignore-cursor", action="store_true", help="忽略游标全量重扫（验证幂等时用）")
@@ -36,7 +36,7 @@ def main(argv: list[str]) -> int:
     args = ap.parse_args(argv)
 
     result = materialize(
-        [orc.raw_doc_asset, orc.bronze_doc_asset],
+        [orc.raw_doc_asset, orc.bronze_doc_asset, orc.silver_doc_object],
         resources={"io_manager": FilesystemIOManager()},
         run_config={
             "ops": {
@@ -55,7 +55,7 @@ def main(argv: list[str]) -> int:
     )
 
     print("=" * 62)
-    for node in ("raw_doc_asset", "bronze_doc_asset"):
+    for node in ("raw_doc_asset", "bronze_doc_asset", "silver_doc_object"):
         mats = result.asset_materializations_for_node(node)
         if not mats:
             print(f"  {node:18} 未执行")
