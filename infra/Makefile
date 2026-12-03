@@ -18,7 +18,9 @@ DATA_MODEL ?= $(CTX)/data-model
 
 PY       := $(CTX)/.venv/bin/python
 SQLMESH  := $(CTX)/.venv/bin/sqlmesh
+DAGSTER  := $(CTX)/.venv/bin/dagster
 TRANSFORMS := $(DATA_MODEL)/transforms
+ORCHESTRATION := $(PLATFORM)/orchestration
 COMPOSE  := $(INFRA)/docker-compose.yml
 ENV_FILE := $(INFRA)/.env
 REQ      := $(INFRA)/requirements-dev.txt
@@ -127,7 +129,19 @@ transform:       ## 重算 bronze：make transform（FULL 模型 + 外部表变�
 verify-bronze:   ## DoD：薄切下游（稳定名字/口径对/去重真生效/无改动不重刷）
 	@$(PY) $(DATA_MODEL)/verify/m3_bronze.py
 
-verify: verify-pg verify-raw verify-ingest verify-bronze  ## 四项 DoD 都跑
+dagster:         ## 起 Dagster UI：看 asset 图 / run 历史（默认 http://localhost:3000）
+	@test -x $(DAGSTER) || (echo "先 make env"; exit 1)
+	@cd $(ORCHESTRATION) && DAGSTER_HOME=$(PLATFORM)/.dagster $(DAGSTER) dev -f definitions.py
+
+orchestrate:     ## 跑一次编排链（raw → bronze）：make orchestrate [SRC=seed_verify] [FULL=1]
+	@test -x $(PY) || (echo "先 make env"; exit 1)
+	@DAGSTER_HOME=$(PLATFORM)/.dagster $(PY) $(ORCHESTRATION)/run.py \
+		--source $(or $(SRC),seed_s3_apac) $(if $(FULL),--ignore-cursor,)
+
+verify-orchestration:  ## DoD：依赖真 / 落库即触发 / 失败不下传 / 空转被拦住
+	@$(PY) $(PLATFORM)/verify/m4_orchestration.py
+
+verify: verify-pg verify-raw verify-ingest verify-bronze verify-orchestration  ## 五项 DoD 都跑
 
 tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
 	@test -n "$(NAME)" || { echo "用法：make tag NAME=release_2026_12_03"; exit 1; }

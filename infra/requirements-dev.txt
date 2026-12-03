@@ -22,3 +22,8 @@ pyiceberg[pyarrow,s3fs]>=0.9,<0.11
 # transform 层：SQLMesh 负责 bronze 及之后的表。带 [trino] 是因为它走 Trino 网关，
 # 不直连 Iceberg REST —— 平台只允许一个写入者（见 conf/trino/iceberg.properties）。
 sqlmesh[trino]>=0.236,<0.237
+# 编排层：raw 落盘 → 自动触发 bronze 重算。
+# 不装 dagster-sqlmesh 官方集成：它会把整个 SQLMesh 项目映射成 asset 并接管 state，
+# 而现在只有 1 个模型，收益不够抵掉版本耦合的成本。手写两个 asset 更可控。
+dagster>=1.13,<1.14
+dagster-webserver>=1.13,<1.14

@@ -55,7 +55,10 @@ services:
     restart: "no"
 
   nessie:
-    image: ghcr.io/projectnessie/nessie:latest
+    # 钉版本，别用 latest：Nessie 的 REST 端点行为、默认配置项、引用 API 路径都随版本变，
+    # 而且本机的 version store 是 IN_MEMORY（见下方 version store 段），版本一漂，
+    # 重建环境就是「表全没了 + 历史全没了」，排查时会以为是自己的代码坏了。
+    image: ghcr.io/projectnessie/nessie:0.110.1
     container_name: ctx-nessie
     environment:
       QUARKUS_HTTP_PORT: 19120
@@ -81,7 +84,12 @@ services:
       retries: 30
 
   trino:
-    image: trinodb/trino:latest              # 首次跑通后把 tag 钉死，别让它漂
+    # 钉在 digest 上：这台机器的 Docker Hub 走不通（v2 registry Bad Gateway），查不到 484 这个
+    # tag 是否存在，所以直接锁本地已验证的镜像字节 —— CLI 报 Trino 484。
+    # 为什么必须钉：Trino 的能力边界是版本相关的（branch DDL、v3 支持、procedure 列表都在变），
+    # 跑着 latest 的话，「实测过」这句话过几天就不成立了。
+    # 升级姿势：换 digest → make up → 跑一遍 make verify，别只改 tag 了事。
+    image: trinodb/trino@sha256:0d22d9d4333a49dbb3194118d9a14e6726ed90f7eb76afdfe883df90a8b6ece1
     container_name: ctx-trino
     depends_on:
       nessie:

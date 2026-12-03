@@ -26,6 +26,7 @@
 | **版本锚点决策** | ✅ 落定 | 锚点 = `(ref, commit hash)` 二元组；A 案（接受 Nessie 语义）已落地，见下文第三条边界 |
 | **接入作业** | ✅ 成立 | 四段式（fetch→gate→land→record）跑通：门禁拦得住、重跑不重复、锚点读得回、失败不丢批 |
 | **G1 薄切下游** | ✅ 成立 | SQLMesh 从 `raw` 产出 `bronze`：Trino 读得到、去重真的生效、无改动不重刷 |
+| **编排** | ✅ 成立 | Dagster 把 raw → bronze 串成依赖链：落了才触发、上游失败下游不跑、重跑不空转 |
 
 **入口和这份手册都在 `data-platform/infra/`。** 从工作区根用 `make -C data-platform/infra <目标>`，
 或先 `cd data-platform/infra`。命令一律写成短的 `make xxx`，下面省略 `-C` 前缀。
@@ -62,6 +63,10 @@ make verify-ingest  # DoD：门禁 / 幂等 / 锚点 / 提交式推进 / 失败�
 make plan           # SQLMesh 只出计划不落库：看它打算做什么
 make transform      # 重算 bronze（数据进了 raw 之后必须显式触发）
 make verify-bronze  # DoD：稳定名字 / 口径 / 去重 / 无改动不重刷
+
+make orchestrate    # 跑一次编排链 raw → bronze（落盘即触发，不用再手动 transform）
+make dagster        # 起 Dagster UI（http://localhost:3000）：看 asset 图 / run 历史
+make verify-orchestration  # DoD：依赖真 / 落库即触发 / 失败不下传 / 空转被拦住
 
 make refs           # 有哪些 branch / tag
 make refs-log N=20  # 最近 20 个 commit（message 里能看出是哪张表被动了）
@@ -152,13 +157,65 @@ bronze 只做两件事：把 append-only 的 raw 收成「一个 asset 一行」
 不改名、不拼业务字段、不算指标——那是 silver 的事，改动频繁，不该污染这一层。
 去重按 `ingested_at` 取最新（不是 `source_updated_at`：源侧时间会迟到、补录、乱序）。
 
-三条硬约束，都是踩出来的：
+两条硬约束 + 一条流水线事实，都是踩出来的：
 
-### 1. 引擎走 Trino 网关，不直连 Iceberg REST
+### 1. 写入的唯一点是 catalog，不是引擎
 
-`infra/conf/trino/iceberg.properties` 里已经钉死「Trino 是全平台唯一的写入 gateway」。
-SQLMesh 如果绕过 Trino 直接写 Nessie，平台就出现了第二个写入者——回滚、权限、审计全要重做。
-所以宁可多一跳网络：`sqlmesh → Trino → Iceberg REST → Nessie`。
+这一节之前的标题是「Trino 是唯一写入 gateway」——那是错的，已改正。错在哪：
+
+- 那个 `.properties` 只管 Trino 自己，**对 Spark 没有任何约束力**。Spark 配一句
+  `spark.sql.catalog.ctx.type=rest` 加同一个 Nessie URI 就能写同一批表；
+- 「维护」（compaction、重写 manifest）**本身就是写操作**，一样要 commit 新快照。
+  把 Spark 划成「只做维护、不算 gateway」，等于说只有改业务数据才算写——Iceberg 层面没这个区别。
+
+真正的硬约束只有一条：
+
+> **所有写入引擎（Trino / Spark / PyIceberg）必须指向同一个 Nessie。**
+> Iceberg 的并发安全靠 catalog 的 commit 冲突检测，不靠「只有一台引擎」。
+> 唯一会出事的情况是**两个 catalog 指向同一批 S3 路径**（比如一个走 Nessie、一个走 HMS）——
+> 那时 manifest 互相打架，数据文件被对方当孤儿删掉。
+
+引擎分工是可改的策略，不是铁律：
+
+| 用途 | 现在 | 计划 |
+|---|---|---|
+| 即席查询 | Trino | Trino |
+| 业务变换（bronze / silver 的增量 merge） | Trino（实测可行） | 够用，不急着换 |
+| 大重建 / 宽表 join / 存储治理 | 未做 | Spark |
+
+SQLMesh 当前走 `sqlmesh → Trino → Iceberg REST → Nessie`，多一跳网络换来的是：
+表结构和视图能力跟人手工查的一致，data-model 里不用再养一套 S3 凭据。
+
+#### 1.1 Trino 484 的能力边界（实测 2026-12-03）
+
+| 能力 | 结果 |
+|---|---|
+| 物理表 `MERGE INTO` | 可用，生成 position delete files（merge-on-read） |
+| `ALTER TABLE … EXECUTE optimize` | 可用 |
+| `ALTER TABLE … EXECUTE expire_snapshots` | **失败**：`GC is disabled (deleting files may corrupt other tables)` |
+| `ALTER TABLE … CREATE BRANCH / TAG` | 语法不支持（parser 层直接拒） |
+| 视图上 `UPDATE / DELETE / MERGE` | 不支持 |
+
+三条推论：
+
+1. **快照 GC 是真受限，换 Spark 也救不了**。原因是 Nessie 保留全局历史、同一个数据文件
+   可能被多个 branch/tag 共享，没有引擎敢单独删。存储治理将来必须是一个**独立的运维作业**
+   （Nessie 自己的 GC 工具），不能挂在日常写入链路上。
+2. **分支/标签不依赖引擎 DDL**。我们直接打 Nessie REST（`lakehouse/refs.py`），
+   所以「Trino 没有 branch DDL」对我们零影响——这是把 ref 管理放在 catalog 层顺带赚到的。
+3. **`bronze.doc_asset` 是视图**，对它 UPDATE / DELETE / MERGE 会失败。改数据只能走 SQLMesh
+   （它写的是 `sqlmesh__bronze.*` 物理表）。
+
+#### 1.2 将来接 Spark 要做的事
+
+Spark 用标准 Iceberg REST 协议就能连，不需要 Nessie 插件：
+
+- `spark.sql.catalog.ctx.type = rest`，uri 与 Trino 的 `iceberg.rest-catalog.uri` **同值**；
+- S3 凭据走 S3A（`fs.s3a.endpoint` / `path.style.access`），跟 Trino 的 `fs.native-s3`
+  是两套配置，值必须一致——这是最容易只配一半的地方；
+- `nessie-spark-extensions` **只在需要 branch/tag DDL 和 commit 元数据时**才装，纯读写不用；
+  它跟 Spark 版本强绑定，版本对齐本身就是个坑。
+
 
 ### 2. bronze 对外是视图，物理表带版本号
 
@@ -191,7 +248,62 @@ sqlmesh__bronze.bronze__doc_asset__995983642  ← BASE TABLE，真正存数据
 
 ---
 
-## 七个坑（都踩过了，别再踩第二遍）
+## 编排层：Dagster 把两段串起来
+
+```
+raw_doc_asset  ──▶  bronze_doc_asset
+四段式接入            SQLMesh plan --restate-model
+```
+
+它存在的唯一理由，就是上一节那条流水线事实：**FULL 模型看不见外部表的变化**。
+没有编排的时候，「数据进来了，去重算 bronze」靠人记得执行 `make transform` ——
+漏一次，下游读到旧数据，而且**不报错**。
+
+### 三个决定
+
+**1. Dagster 跑在宿主机，不进容器。**
+现有代码全部按 `localhost` 配的（S3 / Nessie / Trino）。进容器就得给每个 endpoint
+做「容器内 vs 宿主机」两套解析——那是独立工程，不该混进「加编排」这一步。
+真要多用户、常驻调度时再谈容器化，那时改的是部署形态，不是 asset 定义。
+
+**2. Dagster 不碰 Iceberg，只触发。**
+它读 PG 的证据表、调 SQLMesh，自己不写一行数据。写入权仍在 data-model 手里，
+两仓定界没变。也正因如此，它属于 data-platform 而不是 data-model。
+
+**3. 下游靠「本批落了几行」决定跑不跑，不靠猜。**
+这个数字不从 ingest 的返回值拿（`run()` 只回退出码），而是回查 `ops.run_evidence`。
+那张表本来就是「写给别的系统看的证据」，编排层当它的第一个读者正合适。
+好处很实际：raw 没新数据时 bronze 一行都不动，不是「跑了但没变化」——
+后者会让 Nessie 里堆一串内容完全相同的 commit。
+
+### 「落 0 行」有两种，必须分开判
+
+| 现象 | 证据长什么样 | 含义 |
+|---|---|---|
+| fetch 读到 0 个对象 | 只有一条 `fetch=skipped` | 游标到头了，没有新东西 |
+| 读到了但全被指纹去重 | 有 `land` 证据，`rows_landed=0` | 重跑同一批，数据早就进去了 |
+
+两者对下游都是「别重算」，但对排障是完全不同的两件事。`definitions.py` 里是分开判的——
+第一版只查 `land` 证据，把第一种当成「证据链断了」，一跑就炸。
+
+### 为什么不用 `dagster asset materialize`
+
+实测那个命令在这台机器上跑了两分钟还没结束，而且输出被缓冲，看着像卡死。
+同一条链路走 Python API 只要 **2.5 秒**——它慢在每次都要走完整的 CLI 启动 +
+instance 初始化，而一次性执行不需要这些。所以拆成两个入口：
+
+| 命令 | 走什么 | 为什么 |
+|---|---|---|
+| `make orchestrate` | `orchestration/run.py`（直接调 `materialize()`） | 一次性执行，要快 |
+| `make dagster` | `dagster dev` | 常驻 UI，启动慢无所谓 |
+
+两条路径**用的是同一份 definitions、同一个执行器**，不是两套逻辑；
+DoD 脚本走的也是这条。所以「本地跑通了、换个入口就挂」不会发生。
+
+---
+
+## 八个坑（都踩过了，别再踩第二遍）
+
 
 ### 坑 1：`Cannot obtain metadata` —— 真因在 Nessie，不在 Trino
 
@@ -287,6 +399,22 @@ duckdb 用**文件主干**当 catalog 名，而 SQLMesh 的 state schema 也叫 
 
 改文件名即可（现在是 `.state/contexta.duckdb`）。schema 名是 SQLMesh 定的，改不了。
 
+### 坑 8：Dagster 三个反直觉的默认，每一个都会让人误判
+
+**① `from __future__ import annotations` 会让 Config 类解析失败。**
+PEP 563 把所有注解变成字符串，Dagster 拿不到真实类型，报
+`Unable to resolve config type 'IngestConfig'`。报错**完全不提** future import，
+看着像 Config 类写错了，其实是这行 import 的锅。Python 3.13 本来也不需要它。
+
+**② `materialize()` 默认 `raise_on_error=True`。**
+step 一失败就直接抛异常，拿不到 result —— 而「失败之后下游到底跑没跑」
+恰恰是编排最该断言的事。验证脚本里必须显式传 `raise_on_error=False`。
+
+**③ 被跳过的 asset 照样产生 materialization。**
+函数正常 `return` 了，Dagster 就记一次「已物化」。所以判断「跑没跑」不能数
+materialization 条数，只能看自己写进 metadata 的 `skipped` 字段。
+第一版就是这么判断错的：跳过被当成跑了，断言永远是绿的，**等于没测**。
+
 ---
 
 ## 目录
@@ -308,9 +436,13 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 │   │       ├── 0003_ops_state.sql  # ingest_state / run_evidence / contract_violation
 │   │       ├── 0004_roles.sql      # 受限角色 contexta_model
 │   │       └── 0005_nessie_anchor.sql  # 锚点列 last_ref/last_commit_hash + 约束
+│   ├── orchestration/              # 编排层：Dagster asset 定义
+│   │   ├── definitions.py          # raw_doc_asset → bronze_doc_asset
+│   │   └── run.py                  # 命令行跑一次（比 dagster CLI 快两个数量级）
 │   └── verify/
 │       ├── probe_catalog.py        # G0 探针，退出码有语义
-│       └── m1_pg_state.py          # DoD：结构 + 幂等 + 权限边界 + 锚点约束
+│       ├── m1_pg_state.py          # DoD：结构 + 幂等 + 权限边界 + 锚点约束
+│       └── m4_orchestration.py     # DoD：依赖真 / 落库即触发 / 失败不下传 / 不空转
 └── data-model/        (git)
     ├── contracts/data/doc_asset.schema.json
     ├── sources/                      # 源注册表：加源只改这里
@@ -345,11 +477,16 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 
 候选（会按做完这一步的实际情况定，不提前排）：
 
-1. **编排**：把「raw 落盘 → 触发 transform」交给 Dagster，让 `make transform` 从手动步骤
-   变成 asset 依赖。现在这一步是手动显式触发的，上了量就会漏跑；
-2. **bronze → silver**：第二张表，顺手把「增量」这件事真正做起来
-   （现在的 bronze 是 FULL，每次全量重算；数据量上来必须换 `INCREMENTAL_BY_UNIQUE_KEY`）；
-3. **第二个契约 / 第二个源**：`raw_ticket_event` 之前先写契约（一次只写一个），
-   顺手验证「加源只改 YAML」这句话是真的；
-4. **tag 清理约定**：`release_*` 长期保留、`pre_rollback_*` 90 天、`seed_*.<batch>.*`
+1. **bronze → silver**：第二张表，顺手把「增量」真正做起来
+   （bronze 现在是 FULL，每次全量重算；数据量上来必须换 `INCREMENTAL_BY_UNIQUE_KEY`）。
+   Trino 484 的物理表 `MERGE` 已实测可用，这条路上没有引擎障碍；
+2. **第二个契约 / 第二个源**：`raw_ticket_event` 之前先写契约（一次只写一个），
+   顺手验证「加源只改 YAML」这句话是真的；也让编排多一个源——现在只有一个，
+   还没有「多源并行」这个真实场景；
+3. **调度**：现在编排是「按需跑」（`make orchestrate` / UI 点按钮），没有定时。
+   要定时就加 Dagster schedule，但先得回答「多久跑一次」——这是业务问题，不是技术问题；
+4. **Nessie 的 version store 要持久化**：现在是 `IN_MEMORY`，容器一重启，
+   **所有表、所有 tag、所有历史全没**（S3 上的数据文件还在，但 catalog 不认了）。
+   这不是「优化项」，是「什么时候炸」的问题——`docker compose down` 就够了；
+5. **tag 清理约定**：`release_*` 长期保留、`pre_rollback_*` 90 天、`seed_*.<batch>.*`
    随批次过期。tag 会堆积，现在只有 main + 几个批次 tag，还来得及定规矩。
