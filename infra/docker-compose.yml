@@ -58,6 +58,19 @@ services:
     container_name: ctx-nessie
     environment:
       QUARKUS_HTTP_PORT: 19120
+      # Nessie 的 Iceberg REST 端点必须知道"表往哪儿写"，否则 /iceberg/v1/config 直接返
+      # 500 "No default-warehouse configured"，Trino 那边只会看到 "Cannot obtain metadata"。
+      # 注意：>= 0.91.2 才有 default-options 这一段，之前的版本没有。
+      NESSIE_CATALOG_DEFAULT_WAREHOUSE: warehouse
+      NESSIE_CATALOG_WAREHOUSES_WAREHOUSE_LOCATION: s3://${S3_BUCKET:-contexta}/warehouse
+      NESSIE_CATALOG_SERVICE_S3_DEFAULT_OPTIONS_REGION: us-east-1
+      NESSIE_CATALOG_SERVICE_S3_DEFAULT_OPTIONS_ENDPOINT: http://minio:9000
+      NESSIE_CATALOG_SERVICE_S3_DEFAULT_OPTIONS_PATH_STYLE_ACCESS: "true"
+      # 凭据不能直接写成 access-key.name=xxx（那是嵌套结构，env 映射不到），
+      # 必须用 Nessie 的 secret 间接引用：access-key 指向 urn，真正的 name/secret 另配。
+      NESSIE_CATALOG_SERVICE_S3_DEFAULT_OPTIONS_ACCESS_KEY: urn:nessie-secret:quarkus:ctxs3
+      CTXS3_NAME: ${S3_ACCESS_KEY:-minioadmin}
+      CTXS3_SECRET: ${S3_SECRET_KEY:-minioadmin}
     ports:
       - "19120:19120"
     healthcheck:
