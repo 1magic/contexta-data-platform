@@ -49,7 +49,8 @@ services:
       /bin/sh -c "
       mc alias set local http://minio:9000 ${S3_ACCESS_KEY:-minioadmin} ${S3_SECRET_KEY:-minioadmin} &&
       mc mb --ignore-existing local/${S3_BUCKET:-contexta} &&
-      echo '[minio-init] bucket ready: ${S3_BUCKET:-contexta}'
+      mc mb --ignore-existing local/${S3_LANDING_BUCKET:-contexta-landing} &&
+      echo '[minio-init] buckets ready: ${S3_BUCKET:-contexta} / ${S3_LANDING_BUCKET:-contexta-landing}'
       "
     restart: "no"
 
