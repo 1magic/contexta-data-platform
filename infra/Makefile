@@ -166,6 +166,18 @@ verify-parse:    ## DoD：解析与切片（失败可见/块数同口径/锚点�
 verify-anchor:   ## DoD：证据锚点（双向覆盖 / resolved 有判别力 / locator 结构受控 / 跨实现取证）
 	@$(WITH_ENV) $(PY) $(DATA_MODEL)/verify/m10_evidence_anchor.py
 
+index:           ## 建词法索引：silver.doc_chunk → idx.chunk_lexical（语料没变就空转）
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.lexical_index
+
+index-force:     ## 强制重建索引（改了抽取/规范化逻辑后用）
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.lexical_index --force
+
+index-stats:     ## 看索引批次账：哪批 ready、从哪版数据建的、多少块
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.lexical_index --stats
+
+verify-index:    ## DoD：词法索引（opclass 对 / 中文查得到 / 代码查得准 / 可重建 / 与数据配对）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m13_lexical_index.py
+
 dagster-home:    ## 准备 DAGSTER_HOME：把 dagster.yaml / workspace.yaml 软链进去（幂等，不覆盖本地运行态）
 	@mkdir -p $(DAGSTER_HOME)
 	@ln -sfn $(ORCHESTRATION)/dagster.yaml $(DAGSTER_HOME)/dagster.yaml
@@ -251,7 +263,7 @@ verify-daemon:   ## DoD：常驻真常驻（容器在跑/kill 后自己回来/�
 race-probe:      ## 取证（不是 DoD）：多个 plan 同时跑会怎样；跑在 state 克隆库上，不碰真库
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/race_probe.py
 
-verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-parse verify-anchor verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 十六项 DoD 都跑
+verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-parse verify-anchor verify-index verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 十七项 DoD 都跑
 
 tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
 	@test -n "$(NAME)" || { echo "用法：make tag NAME=release_2026_12_03"; exit 1; }

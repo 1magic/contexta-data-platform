@@ -1,0 +1,43 @@
+# 带 pg_bigm 的 PG 16 镜像。
+#
+# 为什么要自己编：pg_bigm 没进 Debian / PGDG 的包仓库，官方只有源码。
+# 它又是中文词法检索唯一像样的答案（见下），所以这一步躲不过去。
+#
+# 为什么必须 pg_bigm，pg_trgm 不行：
+#   pg_trgm 的索引单元是「三元组」，而且要含词边界的填充符号。中文查询词通常只有两个字
+#   （「重启」「退款」「超时」），去掉通配符之后**连一个完整三元组都凑不出来**，
+#   于是 LIKE '%重启%' 用不上索引，退化成全表扫描。三字词勉强能用，两字词是绝大多数。
+#   pg_bigm 的索引单元是「二元组」，两个字正好一个 bigram —— 不是「更好」，是「能不能用」。
+#
+# 构建分两段：第一段装编译链，第二段只拷 .so 和 .control。
+# 不用单段 + purge，是因为 purge postgresql-server-dev-16 会顺手动到运行时依赖，
+# 这类「镜像能建起来但数据库起不来」的故障排查成本远高于多占几百 MB。
+
+FROM pgvector/pgvector:pg16 AS build
+
+ARG PG_BIGM_VERSION=v1.2-20261118
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      build-essential postgresql-server-dev-16 curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL "https://github.com/pgbigm/pg_bigm/archive/refs/tags/${PG_BIGM_VERSION}.tar.gz" \
+      -o /tmp/pg_bigm.tar.gz \
+ && mkdir -p /tmp/src \
+ && tar xzf /tmp/pg_bigm.tar.gz -C /tmp/src --strip-components=1 \
+ && make -C /tmp/src USE_PGXS=1 install DESTDIR=/tmp/install
+
+
+FROM pgvector/pgvector:pg16
+
+# DESTDIR 装出来的目录树（/usr/lib/postgresql/16/lib/... + /usr/share/postgresql/16/extension/...）
+# 直接并进根，省得逐文件列 —— 漏拷一个 .sql 的症状是 `CREATE EXTENSION` 报
+# 「could not open extension control file」，看着像没装成功，其实是装了一半。
+COPY --from=build /tmp/install/ /
+
+ARG PG_BIGM_VERSION=v1.2-20261118
+LABEL org.opencontainers.image.description="pgvector/pgvector:pg16 + pg_bigm ${PG_BIGM_VERSION}"
+
+# 不写 ENTRYPOINT / CMD：完全继承上游（docker-entrypoint.sh + postgres）。
+# 自己写一份就等于接管官方镜像的初始化流程，那是另一个坑。

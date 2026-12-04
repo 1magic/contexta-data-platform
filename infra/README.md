@@ -29,6 +29,7 @@
 | **silver 增量** | ✅ 成立 | `silver.doc_object` 一对象一行：口径对得上 bronze 最新态、upsert 只更新不追加、restate 不丢行 |
 | **解析 + 切片** | ✅ 成立 | 正文第一次进湖仓：`bronze.doc_text` 解出 48 份、60 份 pdf/docx 明确标 `unsupported_format`、196 份历史版本标 `object_missing`（对象已被清理）；`silver.doc_chunk` 按空行切 132 块，**锚点按 char 区间截回原文逐字相同（132/132）**，`block_count` 与 chunk 行数逐份对得上，全量重算后 `chunk_id` 集合不变。编排侧 raw→bronze→parse→chunk 一条 run 走通 |
 | **证据锚点** | ✅ 成立 | 锚点从 chunk 里拆成独立表 `silver.evidence_anchor`（locator 存 JSON）：147 个 chunk 全被覆盖、无孤儿锚点；`resolved` 是**算出来的不是标的**——区间偏移一位 / 长度减一 / 改成 0-based 三种改坏方式都全部失配；locator 结构受控（恰 3 个 key、kind=chars）；Python 独立解析 locator 回原文与 SQL 判定互为证据（147/147 逐字相同） |
+| **词法索引** | ✅ 成立 | `idx.chunk_lexical` 158 块可检索，两个 GIN 都挂在 `gin_bigm_ops` 上：中文两字词索引返回的候选数**正好等于真命中数**（两万行实验里 200/200，堆块只读 3 个）；`pg_trgm` 在同样数据上索引返回**全部 20000 行**、规划器干脆放弃它；`E1042` 能命中 `E-1042` 且排在 `E10420` 之前；批次号由内容算出（重建两次同号同哈希），`data_release_id` 钉在 Nessie commit 上，切换后 `ready` 恰好一个 |
 | **编排** | ✅ 成立 | Dagster 把 raw → bronze → silver 串成依赖链：落了才触发、上游失败下游不跑、重跑不空转、传播只算一次。**每个源一条自己的链**（`raw_<source>`），可单独重跑 |
 | **Nessie 持久化** | ✅ 已修 | version store 换 JDBC（PG `nessie` 库）；`docker restart` 后 13 个引用 / 37 行 / 41 条 commit 全在，按 tag 仍能读回 18 行 |
 | **多源** | ✅ 成立 | 第二个源（欧非库）只加了一个 YAML：raw/bronze/silver 三层自动容纳、水位各走各的、缺省策略按源生效；跨源同内容不互相吃 |
@@ -88,6 +89,11 @@ make parse          # 解析正文（字节 → bronze.doc_text）并重切（�
 make verify-parse   # DoD：失败可见 / 块数同口径 / 锚点逐字回指 / chunk_id 稳定
 make verify-anchor  # DoD：双向覆盖 / resolved 有判别力 / locator 结构受控 / 跨实现取证
 
+make index          # 建词法索引：silver.doc_chunk → idx.chunk_lexical（语料没变就空转）
+make index-force    # 强制重建（改了抽取 / 规范化逻辑后用）
+make index-stats    # 看批次账：哪批 ready、从哪版数据建的、多少块
+make verify-index   # DoD：opclass 对 / bigm 真的缩小候选 / 中文查得到 / 代码查得准 / 可重建 / 与数据配对
+
 make orchestrate    # 跑一次编排链 raw → bronze → silver（落盘即触发，silver 由上游传播带下去）
 make dagster        # 起 Dagster UI（http://localhost:3000）：看 asset 图 / run 历史（自带 daemon）
 make daemon-up      # 起常驻服务（容器，restart: unless-stopped）—— 日常就用这个
@@ -103,7 +109,7 @@ make refs-log N=20  # 最近 20 个 commit（message 里能看出是哪张表被
 make tag NAME=xxx   # 打 tag —— 回滚前、发版时、想回看某一点时
 make rollback HASH=xxx YES=1   # ⚠️ 分支级回退，该分支上所有表一起回去
 
-make verify         # 十六项 DoD 一起跑（pg / raw / ingest / bronze / silver / 解析切片 / 证据锚点 / 编排 / 多源 / 加表 / 工单事实表 / state / run storage / 调度 / 重试告警 / 常驻）
+make verify         # 十七项 DoD 一起跑（pg / raw / ingest / bronze / silver / 解析切片 / 证据锚点 / 词法索引 / 编排 / 多源 / 加表 / 工单事实表 / state / run storage / 调度 / 重试告警 / 常驻）
 ```
 
 ---
@@ -682,6 +688,96 @@ Iceberg 的类型系统里没有 json，只有 string / struct / list / map。
 
 两种语言对「字符索引」各有隐含约定（Python 左闭右开、Trino 1-based + 长度），
 **两边都错成一样的概率，比一边错低得多**。
+
+---
+
+## 词法索引：中文查得到，而且索引真的在干活
+
+P1 的出门条件是「raw → chunk → **索引** → answer 全通」。这是第三截。
+
+两个数据存储在这里第一次接上：正文和锚点在 Iceberg，索引在 PG。
+接的方式不是「同步两张表」，是**从属**——`idx` 里的东西全部可由一次 build 重新长出来，
+所以它带批次号、可整批丢弃、可回滚。
+
+```bash
+make index          # 语料没变就空转
+make index-stats    # 哪批 ready、从哪版数据建的、多少块
+make verify-index
+```
+
+### 为什么必须给 pg_bigm 编一个镜像
+
+`pg_bigm` 不在 Debian / PGDG 的包里，只能源码编译。为一个扩展自建镜像不是随手决定，
+判据只有一条：**两个字的中文查询词，索引能不能缩小候选。**
+
+这张表是 `verify/m13` 第②组实测出来的（两万行、200 条真命中、「重启」在词中间）：
+
+| 索引 | 规划器选择 | 索引返回的候选 | 读的堆块 | 耗时 |
+|---|---|---|---|---|
+| `gin_bigm_ops` | Bitmap Index Scan | **200**（= 真命中数） | 3 | 0.078 ms |
+| `gin_trgm_ops`（强制走） | Bitmap Index Scan | **20000**（= 全表） | 229 | 11.5 ms |
+| `gin_trgm_ops`（自由选择） | Seq Scan | — | 全表 | 1.9 ms |
+
+要看清 `pg_trgm` 是**怎么**失效的，不能只看「有没有用上索引」：它的索引用得起来，
+只不过**吐回全部行**。原因是它给中文抽出来的是哈希值
+（`show_trgm('重启')` → `{0x3c9a2b, 0x95850a, 0xcfc7d1}`），不是字面子串；
+两个字生成的三个三元组全带词边界填充，命中不了「网关重启之后」这种词中间的用法。
+
+**这一条纠正了我自己的第一版判断**：我原本写的是「pg_trgm 凑不出完整三元组所以用不上索引」。
+实测发现它用得上——只是没缩小任何东西。两种说法导出的结论一样，但只有后者能被断言住
+（断言「索引返回的行数 == 全表行数」），前者只能靠嘴说。
+
+### 索引的形态：三处不照计划做
+
+计划 §4.3 写的是 `chunk_id, text, text_bigm, normalized_idents, index_release_id`。落地改了三条，
+每条都记在 ADR 0003：
+
+| 改动 | 理由 |
+|---|---|
+| 不建 `text_bigm` 列 | GIN 直接挂原 text 列就行。多一列等于正文存两份，换不来任何查询能力 |
+| 加 `object_uri` / `anchor_id` / char 区间 | **服务的读路径不能依赖第二个存储**：命中之后立刻要拼引用，那一步要是去查 Iceberg，Iceberg 一慢接口就慢、一挂接口就挂 |
+| 主键 `(index_release_id, chunk_id)` | 新旧两批要能共存（回滚用）。代价是查询必须带批次过滤 —— 用「`ready` 全库唯一」的部分索引兜住 |
+
+第三条那个唯一索引不是洁癖：两个索引同时服务时，一半请求读到旧块一半读到新块，
+**两边都不报错**，只是答案无法复现。
+
+### `ILIKE` 那个坑：结果全对，索引全废
+
+`gin_bigm_ops` 只支持 `~~`（LIKE）和 `=`，**不支持 `~~*`（ILIKE）**。
+
+第一版 `search()` 写的是 `ILIKE`（想着顺便支持大小写不敏感）。症状是完美的：
+查询返回正确结果、没有任何报错、日志干净——只是**每次全表扫**，语料一万块和一百万块一样慢。
+是 DoD 第⑤组的 `EXPLAIN` 把它逼出来的。
+
+现在第⑤组留着一条反向断言：**`ILIKE` 必须用不上索引**。将来谁为了「顺手支持大小写不敏感」
+改回去，测试当场红。
+
+代价是正文匹配大小写敏感。可以接受，因为标识符走另一条路（`normalized_idents` 构建时已全小写），
+而标识符恰是对大小写最敏感的那类检索；中文没有大小写。
+
+### `E1042` 与 `E10420`：精确性在排序上，不在召回上
+
+`normalized_idents` 存成 ` e1042 e10420 `（去分隔符、前后留空格）：
+
+- 去分隔符 → `E-1042` / `E1042` / `E_1042` 落同一个 token。用户不会记得有没有那个横杠。
+- 前后留空格 → 查询模式是 `LIKE '% e1042 %'`，精确到整词。
+
+但**召回仍然包含 E10420**：它的正文里有子串 `E1042`。词法检索不假装能做语义排除。
+它必须做对的是排序：标识符命中记 2 分、正文命中记 1 分，于是含 `E-1042` 的块排前面，
+含 `E10420` 的块跟在后面。DoD 第⑦组断言的就是这个顺序，而不是「E10420 不许出现」——
+后者只有靠撒谎才能做到。
+
+### 批次号为什么不是 uuid
+
+`lxi_ + md5(data_release_id : 语料指纹)[:16]`。
+
+B14 说「索引必须可重建」。如果批次号带 uuid 或时间戳，「重建一次」和「什么也没发生」
+在账面上永远是两件事，这条要求就只能靠人相信。现在它是可断言的：同样的输入 → 同样批次号
+→ 同样内容哈希（第⑧组）。顺带一个好处：语料没变时重跑是空转，不会每跑一次多一批垃圾。
+
+`data_release_id` 钉的是构建时的 **Nessie main commit hash**，不是 SQLMesh 的 model fingerprint
+——fingerprint 描述模型定义，模型没改但数据 restate 过，它一样。这里要回答的是
+「索引读到的到底是哪一版数据」。
 
 ---
 
@@ -1420,7 +1516,7 @@ dagster-daemon:
 
 ---
 
-## 三十八个坑（都踩过了，别再踩第二遍）
+## 四十四个坑（都踩过了，别再踩第二遍）
 
 
 ### 坑 1：`Cannot obtain metadata` —— 真因在 Nessie，不在 Trino
@@ -1997,6 +2093,122 @@ SELECT table_name, table_type FROM iceberg.information_schema.tables WHERE table
 
 ---
 
+### 坑 39：`gin_bigm_ops` 不支持 `ILIKE` —— 结果全对，索引全废
+
+```sql
+-- 这条查询：结果完全正确、不报错、日志干净 —— 但每次都全表扫
+SELECT ... FROM idx.chunk_lexical WHERE text ILIKE '%重启%';
+```
+
+`EXPLAIN` 才看得见：`Seq Scan`。`gin_bigm_ops` 支持 `~~`（LIKE）和 `=`，
+**不支持 `~~*`（ILIKE）**。
+
+这个坑的危险程度取决于语料规模：158 块时它比 LIKE 还快（索引反而是负担），所以「跑起来挺正常」。
+等语料到几十万块、接口慢到有人投诉时，排查方向会是网络、是连接池、是 PG 参数 ——
+唯独不会想到一个写错的 `I`。
+
+修法：查询写 `LIKE`。代价是正文匹配大小写敏感，可接受（标识符那一路已全小写，中文无大小写）。
+`verify/m13` 第⑤组留了反向断言，防止将来「顺手改回 ILIKE」。
+
+**教训不是「记住这个 API 的行为」，而是：「结果对」不构成「索引在工作」的证据。**
+凡是有索引的地方都要有一条 EXPLAIN 断言，否则索引只是个装饰。
+
+---
+
+### 坑 40：restate 顺序错了，症状长在下一个环节
+
+造一份文档走整条链，第一版的顺序是：
+
+```
+restate bronze → restate chunk → restate anchor → parse
+```
+
+结果是「新文档一块都没进索引」。而 `parse` 明明报了「解析 1 份」——
+看着像索引的 bug，实际是**切片算的是旧正文**：`doc_text` 在 chunk 重算之后才写进去。
+
+正确顺序是「上游收敛完再往下走」：
+
+```
+restate bronze → parse（写 doc_text）→ restate chunk → restate anchor
+```
+
+这和坑 38 是同一类：**一个环节的顺序错，症状出现在下一个环节**，而下一个环节看起来才是嫌疑人。
+判据是「数据往哪个方向流」—— restate 必须顺着数据流的方向，不能逆着。
+
+---
+
+### 坑 41：「能不能用上索引」是个假问题，该问的是「候选有没有被缩小」
+
+排查 pg_trgm 时，我先用「关掉 `enable_seqscan` 看规划器选不选索引」当判据，
+结论是「选不中 → 索引不可用」。换到两万行的表上再测，结论反过来了：
+它**能被选中**，只是索引吐回全部 20000 行，规划器算下来宁可全表扫。
+
+也就是说：「用上 / 没用上索引」这个二元判断漏掉了中间态 —— **用上了，但一点都没缩小**。
+三种状态要分开说：
+
+| 现象 | 含义 |
+|---|---|
+| 规划器不选索引 | 索引可能压根不适用 |
+| 选了索引，候选 == 全表 | 索引在空转，代价等于全表扫 + 一层开销 |
+| 选了索引，候选 ≈ 真命中数 | 真的在干活 |
+
+所以可断言的判据是 **GIN 节点返回的行数**（`EXPLAIN (ANALYZE, FORMAT JSON)` 里的 `Actual Rows`），
+不是「计划里有没有出现索引名」。而且必须在**足够大的表**上测 —— 小表上规划器的成本估算会把差别掩盖掉。
+
+顺带一个函数名的小坑：pg_bigm 的抽样函数是 `show_bigm()`，不是 `pg_bigm.bigm()`
+（后者报 `schema "pg_bigm" does not exist`，看着像扩展没装）。
+
+---
+
+### 坑 42：`superseded` 批次留着行是对的，别写成「所有行都属于 ready」
+
+第一版 DoD 断言「没有一行指向非 ready 批次」，跑出来 150 行 —— 而那是**刻意保留的旧批次**，
+回滚要靠它。
+
+会误报是因为把两件事混成了一件：
+
+- `superseded` 有行 → 正常，那是退路
+- `building` / `failed` 有行 → **残骸**，灌数灌到一半崩掉留下的
+
+真正该断言的是后者；前者要断言的是另一件：`ready` 全库唯一 + 服务查询只读 `ready`。
+
+---
+
+### 坑 43：tick 行一出现就是 `STARTED`，读得太早等于赌
+
+`job_ticks` 里的行**在 daemon 接手的那一刻就写入了**，此时状态是 `STARTED`，评估还没做完。
+轮询「出现一条新 tick」然后立刻读状态，就是赌「评估比我轮询快」。
+
+这个赌在 asset 少的时候一直赢。2026-12-04 加了 `parse_doc_asset` / `silver_doc_chunk` 之后输了，
+红的结果是 `tick 结果是 SUCCESS（不是 SKIPPED/FAILURE）→ 实际 TickStatus.STARTED`，
+读起来像「schedule 算出了 SKIPPED」，而真相是**它还在算**。
+
+修法：等到终态再断言（状态不再等于 `STARTED`），而不是取第一条。
+
+**这条的普遍形式**：凡是有中间态的实体（tick / run / 迁移 / 部署），
+「存在了」不等于「有结论了」。断言结论之前必须先等它离开中间态，否则测试的稳定性
+取决于机器快慢——那种红是最消耗人的，因为它跑一次可能又绿了。
+
+---
+
+### 坑 44：DoD 自己制造的僵尸 run，会堵住下一个 DoD
+
+`max_concurrent_runs = 1`，run 由 daemon 拉起。DoD 在 run 跑到一半时把 daemon `terminate()`，
+那个 run 就**永远停在 `STARTED`**。于是之后每一个定时 run 都排在它后面，一小时能积 17 个。
+
+**症状出现在下一个 DoD 里**：`run 终态是 SUCCESS → 实际 None`。
+从那里往回查，会先怀疑调度坏了、再怀疑 daemon 不干活，最后才发现堵塞源是上一个脚本留下的尸体。
+
+修法两件，缺一不可：
+
+1. **清场**：`report_run_canceled` 把窗口内没跑完的 run 收掉（`m10` 的 `finally` 里）。
+2. **改断言**：先等 tick 离开 `STARTED`（坑 43），让脚本不再在错误的时刻被打断。
+
+这条和坑 40、坑 38 是同一条主线上的第三次：**上游留下的状态，在下游报错**。
+判据很简单——一个测试脚本跑完，应该和跑之前状态一致；不一致的地方就是下一个人的坑。
+
+---
+
 ## 目录
 
 ```
@@ -2009,6 +2221,7 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 │   │   ├── requirements-dev.txt    # 工作区共用依赖，按仓分组标注
 │   │   ├── docker-compose.yml      # postgres / minio / nessie / trino + dagster-daemon（常驻）
 │   │   ├── Dockerfile.daemon       # 常驻 daemon 的镜像（只有依赖，代码是挂载的）
+│   │   ├── Dockerfile.postgres     # 上游 pgvector 镜像 + 编译进去的 pg_bigm（两段构建）
 │   │   ├── conf/trino/iceberg.properties   # catalog.type=rest（不是 nessie）
 │   │   ├── conf/pg/pg-init.sql     # 组件私有库：nessie / sqlmesh / dagster 库 + 两个专属角色
 │   │   ├── migrate.py              # 迁移执行器（checksum 防改历史）
@@ -2018,7 +2231,10 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 │   │       ├── 0003_ops_state.sql  # ingest_state / run_evidence / contract_violation
 │   │       ├── 0004_roles.sql      # 受限角色 contexta_model
 │   │       ├── 0005_nessie_anchor.sql  # 锚点列 last_ref/last_commit_hash + 约束
-│   │       └── 0006_revoke_public_connect.sql  # 业务库对 PUBLIC 关掉 CONNECT（边界补齐）
+│   │       ├── 0006_revoke_public_connect.sql  # 业务库对 PUBLIC 关掉 CONNECT（边界补齐）
+│   │       └── 0007_lexical_index.sql  # 词法索引：pg_bigm + 两张 idx 表 + 唯一 ready
+│   ├── serve/                      # 服务态：索引构建与（后续）对外接口
+│   │   └── lexical_index.py        # silver.doc_chunk → idx.chunk_lexical；批次记账 + 查询
 │   ├── orchestration/              # 编排层：Dagster asset 定义
 │   │   ├── dagster.yaml            # DAGSTER_HOME 的唯一一份配置：run storage = PG + 并发 1
 │   │   ├── workspace.yaml          # daemon 靠它找到代码位置（缺了会静默什么都不做）
@@ -2036,6 +2252,7 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 │       ├── m10_schedule.py         # DoD：定时真会跑（心跳 / tick / run / asset 集合 / 不改坏数据）
 │       ├── m11_retry_alert.py      # DoD：失败之后（重试真发生 / 产告警 / 成功不产 / webhook 真发出）
 │       ├── m12_daemon_persist.py   # DoD：常驻真常驻（打死自动回来 / 人为停不擅自起来）
+│       ├── m13_lexical_index.py    # DoD：词法索引（opclass / bigm 缩小候选 / 精确排序 / 可重建）
 │       └── race_probe.py           # 不是 DoD：并发取证（多个 plan 同时跑会怎样）
 └── data-model/        (git)
     ├── contracts/data/
@@ -2069,7 +2286,8 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     │   ├── table-catalog.md          # ← 表清单（契约冻结）：改表先改它，顺序不能反
     │   └── adr/
     │       ├── 0001-table-catalog-and-naming.md  # 命名规范 / PG 12 张 / bronze 用 FULL 的理由
-    │       └── 0002-evidence-anchor.md           # 锚点为什么必须独立成表
+    │       ├── 0002-evidence-anchor.md           # 锚点为什么必须独立成表
+    │       └── 0003-lexical-index.md             # 词法索引：为什么编 pg_bigm / 为什么不能写 ILIKE
     ├── parse/                        # 解析层：字节 → 归一化文本（纯函数 + 一个作业）
     │   ├── extract.py                # content_type + bytes → 文本；失败编码成 status，不抛异常
     │   └── run.py                    # 读 bronze.doc_asset（走 Trino）→ bronze.doc_text，按内容指纹幂等
@@ -2149,10 +2367,19 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     见「证据锚点：resolved 必须是算出来的，不是标的」。
     顺带把 P0 一直没做的第三件事补了：**表清单与 ADR（`data-model/docs/`）**——
     那里现在是改表的入口，改表先改它，顺序不能反；
-13. **P1 还剩两截**（计划的出门条件是「raw → chunk → 索引 → answer 全通（mock-llm）」）：
-    · **索引薄切**：`idx.chunk_lexical` 先能查一条（pg_bigm / GIN），不接 embedding；
-    · **RAG 骨架**：接口给 `answer / citations / evidence_ids / release_id / trace_id`，
-      **无锚点时明确拒答**——这条不依赖模型，现在就能真跑。
-    两者都不等 P2 的真实解析：现在这批 chunk 已经够验通路。
-    接的时候注意：`evidence_ids` 从第一天就取 `silver.evidence_anchor.anchor_id`，
-    **不碰 `doc_chunk.anchor` 那个字符串列**——它已标废弃，P2 拆完删。
+13. ~~**词法索引薄切**~~ —— **已做（2026-12-04）**：`idx.chunk_lexical` + `idx.index_release`，
+    `pg_bigm` 编译进 PG 镜像，两个 GIN 分别管正文和标识符。批次号由内容算出（重建不产生新批），
+    `data_release_id` 钉在 Nessie commit 上。见「词法索引：中文查得到，而且索引真的在干活」。
+    一个只有两组数字值得记：两万行里索引返回的候选数 **200（= 真命中）** vs pg_trgm 的 **20000（= 全表）**；
+    以及 `ILIKE` 会让索引**静默失效**（结果全对、速度全无）。
+14. **P1 只剩最后一截：RAG 骨架**（计划的出门条件是「raw → chunk → 索引 → answer 全通（mock-llm）」）：
+    接口给 `answer / citations / evidence_ids / release_id / trace_id`，**无锚点时明确拒答**。
+    这条不依赖模型，现在就能真跑：命中走 `serve/lexical_index.search()`（它已经是唯一的查询入口），
+    `evidence_ids` 取 `evidence_anchor.anchor_id`，**不碰 `doc_chunk.anchor` 那个字符串列**（已废弃）。
+    拒答的输入是「取不到锚点或 resolved=false 的 hit」——现在这类块**根本没进索引**（ADR 0003-D6），
+    所以拒答逻辑要能处理「索引里没有、但用户问了」这种情况，不能假设「查不到就一定有锚点」。
+15. **索引还没进定时任务**：现在是 `make index` 手动跑。接进 Dagster 之后，
+    `silver_doc_chunk` 有新行才建索引，否则空转（`build()` 已经是幂等的，接进去只是加一条边）。
+    不着急接的理由：P1 要证的是通路，而手动跑一次只要 2 秒；接进调度的收益在 P2 语料变多之后才明显。
+16. **索引批次会累积**：现在 `superseded` 的批次全留（回滚要用）。触发条件是「批次 > 10 或占用 > 1GB」，
+    届时定「保留最近 N 批 + 最近一个 ready」，见 ADR 0003「未决」第 2 条。

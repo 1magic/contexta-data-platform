@@ -4,7 +4,13 @@ name: contexta
 
 services:
   postgres:
-    image: pgvector/pgvector:pg16          # 用带 pgvector 的镜像，P1 建 HNSW 时不用换
+    # 自建镜像 = 上游 pgvector 镜像 + 编译进去的 pg_bigm（见 Dockerfile.postgres）。
+    # 不是「顺手换一个」，是中文词法检索绕不开：pg_trgm 的索引单元是三元组，
+    # 两字中文词凑不出一个完整三元组，索引直接失效（详见 Dockerfile.postgres 注释）。
+    build:
+      context: .
+      dockerfile: Dockerfile.postgres
+    image: contexta/postgres:pg16-bigm
     container_name: ctx-postgres
     environment:
       POSTGRES_USER: ${PG_USER:-contexta}

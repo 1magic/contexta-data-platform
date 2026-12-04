@@ -310,6 +310,16 @@ def main() -> int:
                   f"日志：{log_path}")
             if not tick:
                 return 4
+
+            # tick 行**一出现就是 STARTED**，表示 daemon 接手了、还没算完。
+            # 直接读它等于赌「评估比我的轮询快」—— asset 越多这个赌越容易输
+            # （2026-12-04 加了 parse/chunk 之后就这么红了一次，红得像「schedule 没调度出 run」，
+            #   实际只是读得太早）。所以再等一次终态。
+            def settled_tick():
+                row = latest_tick()
+                return row if row and row[1] != "TickStatus.STARTED" else None
+
+            tick = wait_for(settled_tick, timeout=90, interval=3) or tick
             tick_ts, tick_status, run_ids = tick
             check("tick 结果是 SUCCESS（不是 SKIPPED/FAILURE）",
                   tick_status == "TickStatus.SUCCESS", f"实际 {tick_status}")
@@ -356,6 +366,24 @@ def main() -> int:
             except subprocess.TimeoutExpired:  # pragma: no cover - 兜底
                 proc.kill()
             log.close()
+            # run 是 daemon 拉起的子进程。daemon 一 terminate，正在跑的那个 run 就**永远停在
+            # STARTED** —— 而 run_coordinator 是 max_concurrent_runs=1，于是它把之后所有
+            # 定时 run 全堵在 QUEUED 里。2026-12-04 全量回归就是这么卡住的：本脚本在 tick
+            # 刚起 run 时被上一处失败打断，留下一个僵尸 run，后面 17 个 run 排了一小时队，
+            # 症状出现在**下一个** DoD 里（「run 终态是 None」），查了两轮才回溯到这里。
+            # 所以收尾必须带走自己制造的东西：这个窗口里没跑完的 run 一律取消。
+            leftover = db.execute(
+                "SELECT run_id, status FROM runs"
+                " WHERE status IN ('STARTED', 'QUEUED') AND create_timestamp > %s",
+                (start,),
+            ).fetchall()
+            for rid, _ in leftover:
+                try:
+                    instance.report_run_canceled(instance.get_run_by_id(rid))
+                except Exception:  # noqa: BLE001 - 收尾失败不该盖住真正的失败
+                    pass
+            if leftover:
+                print(f"  （收尾：取消了 {len(leftover)} 个没跑完的 run，避免堵住队列）")
             # 把常驻服务还给人家。放在同一个 finally 里：中途 return 4 也必须恢复，
             # 否则一次失败的 DoD 会把生产上的定时器留在停止状态。
             if paused:

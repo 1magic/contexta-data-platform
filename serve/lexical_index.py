@@ -1,0 +1,379 @@
+"""词法索引构建：`silver.doc_chunk`（Iceberg）→ `idx.chunk_lexical`（PG）。
+
+这是 P1 里唯一一个**跨存储的写**。它值得独立成一个模块而不是一段 SQL，因为要成立的性质
+有三条，每条都不是「跑一次能看出来」的：
+
+  ① **可重建**（B14）：索引是可再生的从属物。`index_release_id` 由 (数据版本 + 语料指纹)
+     算出来，不是 uuid —— 同样的输入必然得到同样的批次号。所以「重建一次」和「什么也没做」
+     在索引层是同一件事，能直接断言。
+  ② **配对发布**（B19）：`data_release_id` 钉的是构建时的 Nessie commit hash。
+     索引内容和数据版本之间的关系不能靠「大概是同一时间」来猜。
+  ③ **原子切换**：新旧两批索引允许共存（回滚要用），但**同时只能有一批是 ready** ——
+     这一条由数据库的唯一索引强制（见 0007），不是靠这个脚本自觉。
+
+读走 Trino 不走 PyIceberg：`silver.doc_chunk` 是 SQLMesh 建的视图，PyIceberg 只能 load
+表（物理表是 `sqlmesh__silver.*__<指纹>`，指纹一变名字就变）。同一个坑在解析层踩过一次。
+
+用法：
+    python -m serve.lexical_index            # 增量：语料没变就空转
+    python -m serve.lexical_index --force    # 强制重建（改索引逻辑后用）
+    python -m serve.lexical_index --stats    # 只看状态，不动库
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+import psycopg
+
+PLATFORM = Path(__file__).resolve().parents[1]
+CTX = PLATFORM.parent
+DATA_MODEL = CTX / "data-model"
+
+# 复用数据侧的模块（只读不写）：路径注入是这套仓库既有的约定，
+# 编排层也是这么 import 的（definitions.py 里同样的三行）。
+for p in (str(DATA_MODEL), str(PLATFORM)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+CHUNK_TABLE = "iceberg.silver.doc_chunk"
+ANCHOR_TABLE = "iceberg.silver.evidence_anchor"
+
+# 标识符：字母开头、含数字，允许中间夹 - 或 _（E-1042 / INC0012345 / SLA-3）。
+#
+# 不能用 \b 定界：Python 的 \w 含中文，于是「错误码E-1042」里「码」和「E」之间
+# **没有**词边界，整条正则一个都匹配不到 —— 而这恰好是中文技术文档里最常见的写法
+# （标识符紧贴汉字）。所以两侧都用显式的 [A-Za-z0-9] 反向断言。
+IDENT_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*", re.ASCII)
+
+# 分隔符：规范化时去掉，让 E-1042 / E1042 / E_1042 落到同一个 token。
+IDENT_SEP = re.compile(r"[-_]")
+
+
+def normalize_idents(text: str) -> str:
+    """从正文里抽出标识符，规范化成一个带前后空格的串。
+
+    为什么去掉分隔符：用户永远不会记得错误码里有没有那个横杠。存原样的结果是
+    「搜 E1042 搜不到 E-1042 的文档」，而这类检索恰恰是**唯一必须精确**的检索 ——
+    语义检索（P2 的向量）在「一模一样的字符串」上是弱项，这正是词法层存在的理由。
+
+    为什么前后留空格：精确性由查询模式保证（`LIKE '% e1042 %'`），
+    否则查 E1042 会把 E10420 也捞进来 —— 一字之差，答非所问。
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in IDENT_RE.finditer(text):
+        raw = m.group(0)
+        if not any(ch.isdigit() for ch in raw):
+            continue  # 纯字母的普通单词交给 text 那一路，不占标识符索引
+        token = IDENT_SEP.sub("", raw).lower()
+        if len(token) < 4 or token in seen:
+            continue
+        seen.add(token)
+        out.append(token)
+    # 没有标识符时返回空串而不是空格串：查询侧拿它拼 LIKE 模式，
+    # 一个空格会变成 `LIKE '% %'`，**匹配到所有行** —— 于是每个结果都拿满标识符分。
+    return f" {' '.join(sorted(out))} " if out else ""
+
+
+# ------------------------------------------------------------------ 两个存储的各一端
+
+
+def data_release() -> str:
+    """数据侧版本 = Nessie main 当前 commit hash。
+
+    这是 B19 里「数据与索引配对」的那根线。不去问 SQLMesh 要 fingerprint 的原因：
+    fingerprint 描述的是**模型定义**，不是**数据内容** —— 模型没改但数据被 restate 过，
+    fingerprint 一样。这里要的是「索引读到的到底是哪一版数据」。
+    """
+    base = os.environ.get("CONTEXTA_CATALOG_URI", "http://localhost:19120/iceberg/")
+    root = base.split("/iceberg")[0].rstrip("/")
+    with urllib.request.urlopen(f"{root}/api/v2/trees/main", timeout=20) as resp:
+        return json.loads(resp.read())["reference"]["hash"]
+
+
+def read_chunks() -> list[dict]:
+    """从 silver 读「有锚点的块」。锚点没解析出来的块不进索引。
+
+    不是过滤掉脏数据图省事：一块进不了索引还能修；一块进了索引却指不回原文，
+    答案里就会出现一条**点不开的引用**，那比没有引用更糟。
+    """
+    from trino.dbapi import connect
+
+    conn = connect(
+        host=os.environ.get("TRINO_HOST", "localhost"),
+        port=int(os.environ.get("TRINO_PORT", "8080")),
+        user="contexta",
+        catalog="iceberg",
+        schema="silver",
+    )
+    cur = conn.cursor()
+    cur.execute(
+        f"""
+        SELECT c.chunk_id, c.asset_id, c.object_uri, a.anchor_id, c.chunk_no,
+               c.char_start, c.char_end, c.text
+          FROM {CHUNK_TABLE} c
+          JOIN {ANCHOR_TABLE} a ON a.chunk_id = c.chunk_id AND a.kind = 'chars'
+         WHERE a.resolved
+         ORDER BY c.object_uri, c.chunk_no
+        """
+    )
+    cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+
+def corpus_fingerprint(rows: list[dict]) -> str:
+    """语料指纹：块的集合 + 每块的内容与锚点。
+
+    不含行序：换个 ORDER BY 不该产生新批次。含 text 的哈希而不是全文：
+    索引只关心「这一块是不是变了」，存一份全文哈希就够。
+    """
+    h = hashlib.md5()
+    for key in sorted(
+        (r["chunk_id"], r["anchor_id"], hashlib.md5((r["text"] or "").encode()).hexdigest())
+        for r in rows
+    ):
+        h.update(":".join(key).encode())
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def release_id_for(data_release_id: str, fingerprint: str) -> str:
+    """批次号 = 数据版本 + 语料指纹。同样的输入必然是同样的批次号。
+
+    这一条是「可重建」能被断言的前提：如果批次号带 uuid 或时间戳，
+    「重建一次得到同一批」就永远为假，B14 只能靠人品。
+    """
+    return "lxi_" + hashlib.md5(f"{data_release_id}:{fingerprint}".encode()).hexdigest()[:16]
+
+
+# ------------------------------------------------------------------ PG 侧
+
+
+def pg_conn() -> psycopg.Connection:
+    return psycopg.connect(
+        host=os.environ.get("PG_HOST", "localhost"),
+        port=int(os.environ.get("PG_PORT", "5432")),
+        user=os.environ.get("PG_USER", "contexta"),
+        password=os.environ.get("PG_PASSWORD", "contexta_dev"),
+        dbname=os.environ.get("PG_DATABASE", "contexta"),
+    )
+
+
+@dataclass
+class BuildResult:
+    release_id: str = ""
+    data_release_id: str = ""
+    chunk_count: int = 0
+    state: str = "skipped"  # built / skipped / failed
+    reason: str = ""
+    superseded: list[str] = field(default_factory=list)
+
+    def summary(self) -> str:
+        if self.state == "skipped":
+            return f"空转：{self.reason}"
+        tail = f"，顶替 {len(self.superseded)} 个旧批次" if self.superseded else ""
+        return f"{self.state}：{self.release_id} / {self.chunk_count} 块{tail}"
+
+
+def build(force: bool = False) -> BuildResult:
+    data_release_id = data_release()
+    rows = read_chunks()
+    fingerprint = corpus_fingerprint(rows)
+    rid = release_id_for(data_release_id, fingerprint)
+    result = BuildResult(release_id=rid, data_release_id=data_release_id, chunk_count=len(rows))
+
+    with pg_conn() as conn:
+        conn.autocommit = False
+        existing = conn.execute(
+            "SELECT state, chunk_count FROM idx.index_release WHERE index_release_id = %s",
+            (rid,),
+        ).fetchone()
+
+        if not force and existing and existing[0] == "ready" and existing[1] == len(rows):
+            result.state = "skipped"
+            result.reason = f"{rid} 已是 ready（{existing[1]} 块），数据与语料都没变"
+            return result
+
+        # 先登记成 building，再灌数据，最后一步才 ready。
+        # 顺序不能反：先 ready 再灌数，中间那几百毫秒里服务会读到半批索引 ——
+        # 查询不会报错，只会「少了一半结果」，而且下次查询就好了，无从复现。
+        conn.execute(
+            """
+            INSERT INTO idx.index_release
+                   (index_release_id, data_release_id, embedding_model, chunk_count, state, built_at)
+            VALUES (%s, %s, NULL, %s, 'building', %s)
+            ON CONFLICT (index_release_id) DO UPDATE
+               SET state = 'building',
+                   chunk_count = EXCLUDED.chunk_count,
+                   data_release_id = EXCLUDED.data_release_id,
+                   built_at = EXCLUDED.built_at
+            """,
+            (rid, data_release_id, len(rows), datetime.now(timezone.utc)),
+        )
+
+        # 同批次重建：先清掉自己的旧行。只清自己，不动别人 —— 旧批次是回滚的退路。
+        conn.execute(
+            "DELETE FROM idx.chunk_lexical WHERE index_release_id = %s", (rid,)
+        )
+
+        with conn.cursor() as cur, cur.copy(
+            """
+            COPY idx.chunk_lexical (
+                index_release_id, chunk_id, asset_id, object_uri, anchor_id,
+                chunk_no, char_start, char_end, text, normalized_idents
+            ) FROM STDIN
+            """
+        ) as copy:
+            for r in rows:
+                copy.write_row(
+                    (
+                        rid,
+                        r["chunk_id"],
+                        r["asset_id"],
+                        r["object_uri"],
+                        r["anchor_id"],
+                        int(r["chunk_no"]),
+                        int(r["char_start"]),
+                        int(r["char_end"]),
+                        r["text"] or "",
+                        normalize_idents(r["text"] or ""),
+                    )
+                )
+
+        got = conn.execute(
+            "SELECT count(*) FROM idx.chunk_lexical WHERE index_release_id = %s", (rid,)
+        ).fetchone()[0]
+        if got != len(rows):
+            conn.rollback()
+            result.state = "failed"
+            result.reason = f"灌数后行数 {got} ≠ 语料 {len(rows)}"
+            return result
+
+        # 顶替旧批次。放在最后一个事务里，和上面灌数一起提交 ——
+        # 「新批次 ready」和「旧批次 superseded」必须同时发生，中间态是两个 ready
+        # 或者零个 ready，两种都错。
+        old = [
+            r[0]
+            for r in conn.execute(
+                "SELECT index_release_id FROM idx.index_release WHERE state = 'ready' AND index_release_id <> %s",
+                (rid,),
+            ).fetchall()
+        ]
+        if old:
+            conn.execute(
+                "UPDATE idx.index_release SET state = 'superseded' WHERE index_release_id = ANY(%s)",
+                (old,),
+            )
+        conn.execute(
+            "UPDATE idx.index_release SET state = 'ready' WHERE index_release_id = %s", (rid,)
+        )
+        conn.commit()
+
+    result.state = "built"
+    result.superseded = old
+    return result
+
+
+# ------------------------------------------------------------------ 查询（DoD 与 API 共用）
+
+
+def search(conn: psycopg.Connection, query: str, limit: int = 10) -> list[dict]:
+    """在「当前 ready 批次」里检索。
+
+    这里刻意是**唯一一处**定义「怎么查索引」的地方：API 和 DoD 都用它。
+    各写一条 SQL 的后果是 DoD 全绿而接口查不出东西 —— 因为验的根本不是同一条路径。
+
+    排序分两档而不是打分：命中标识符（精确）永远排在命中正文（模糊）前面。
+    混成一个加权分数会让「E1042 出现在一段无关正文里」压过「E1042 就是这篇的错误码」。
+
+    **必须用 LIKE，不能用 ILIKE**：`gin_bigm_ops` 只支持 `~~`（LIKE）和 `=`，不支持 `~~*`（ILIKE）。
+    写 ILIKE 的后果不是报错，是**索引静默失效** —— 查询照常返回正确结果，只是每次都全表扫，
+    语料一万块和一百万块一样慢。（这条是 verify/m13 的第②组用 EXPLAIN 逼出来的。）
+
+    代价：正文匹配大小写敏感。所以标识符走 normalized_idents（构建时已小写），
+    那条路不受影响 —— 而中文没有大小写，P1 的语料里这个代价接近零。
+    英文语料为主时再加 text_lc 列，索引本来就可以整批重建，不欠债。
+    """
+    # 注意**不 strip**：normalize_idents 返回的是 " e1042 "（前后带空格），
+    # 那两个空格就是精确性的全部来源 —— 去掉就变成 "%e1042%"，E10420 也会命中。
+    ident = normalize_idents(query)
+    like = f"%{query}%"
+    # 查询词里没有标识符时传 NULL，不传空模式。
+    # `LIKE ''` 是「匹配所有」，`LIKE NULL` 是「谁都不匹配」，差异正好在这里：
+    # 前者会让每条结果都拿到标识符的分，排序就失去意义了。
+    ident_like = f"%{ident}%" if ident else None
+
+    cur = conn.execute(
+        """
+        WITH current AS (
+            SELECT index_release_id FROM idx.index_release WHERE state = 'ready'
+        )
+        SELECT c.chunk_id, c.asset_id, c.object_uri, c.anchor_id, c.chunk_no,
+               c.char_start, c.char_end, c.text,
+               CASE WHEN c.normalized_idents LIKE %(ident)s THEN 2 ELSE 0 END
+             + CASE WHEN c.text LIKE %(like)s THEN 1 ELSE 0 END AS score
+          FROM idx.chunk_lexical c
+          JOIN current USING (index_release_id)
+         WHERE c.text LIKE %(like)s
+            OR c.normalized_idents LIKE %(ident)s
+         ORDER BY score DESC, c.object_uri, c.chunk_no
+         LIMIT %(limit)s
+        """,
+        {"ident": ident_like, "like": like, "limit": limit},
+    )
+    cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+
+def stats() -> list[dict]:
+    with pg_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT r.index_release_id, r.data_release_id, r.chunk_count, r.state, r.built_at,
+                   (SELECT count(*) FROM idx.chunk_lexical c
+                     WHERE c.index_release_id = r.index_release_id) AS rows_now
+              FROM idx.index_release r
+             ORDER BY r.built_at DESC
+            """
+        ).fetchall()
+    return [
+        dict(zip(("index_release_id", "data_release_id", "chunk_count", "state", "built_at", "rows_now"), r))
+        for r in rows
+    ]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="词法索引构建")
+    ap.add_argument("--force", action="store_true", help="语料没变也重建（改了索引逻辑后用）")
+    ap.add_argument("--stats", action="store_true", help="只看批次账，不动库")
+    args = ap.parse_args()
+
+    if args.stats:
+        for s in stats():
+            print(
+                f"{s['index_release_id']}  {s['state']:<10} {s['rows_now']:>5}/{s['chunk_count']:<5}"
+                f" data={s['data_release_id'][:12]}  {s['built_at']:%Y-%m-%d %H:%M:%S}"
+            )
+        return 0
+
+    try:
+        result = build(force=args.force)
+    except Exception as e:  # noqa: BLE001 - CLI 的边界，报出来比抛栈好读
+        print(f"[FATAL] 构建失败：{type(e).__name__}: {e}")
+        return 5
+    print(result.summary())
+    return 0 if result.state in ("built", "skipped") else 4
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
