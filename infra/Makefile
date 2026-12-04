@@ -199,6 +199,27 @@ verify-release:  ## DoD：发布控制面（缺评测证据拒发 / 假证据也
 verify-eval:     ## DoD：评测 runner（三态判分 / 未标注不进分母 / 引用对得上 / 拒答能区分 / 落库可引用）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m19_eval_runner.py
 
+verify-ledger:   ## DoD：请求台账 + 坏例回捞（快照带得住 / 回放真在比 / 捞取幂等 / 指标分母说得清）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m20_chat_log.py
+
+## ── 台账 / 坏例（手动，不进 make verify）──────────────────────────────
+## 台账是**线上流量**的事，DoD 造的是 verify 流量。两个口径混着看会得出误区结论，
+## 所以这几个入口和 verify-ledger 分开：一个验机制，一个看真实发生了什么。
+
+ledger:          ## 看三个新指标：make ledger [ORIGIN=api] [WINDOW=7 days]
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.badcase summary \
+		--origin $(or $(ORIGIN),api) --window "$(or $(WINDOW),7 days)"
+
+badcases:        ## 看还没处理的坏例（按严重度倒序）
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.badcase open
+
+replay:          ## 回放一次检索：make replay TID=<trace_id>
+	@test -n "$(TID)" || (echo "用法：make replay TID=<trace_id>"; exit 1)
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.badcase replay $(TID)
+
+sweep:           ## 按规则扫一遍台账捞坏例：make sweep [ORIGIN=api]
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.badcase sweep $(if $(ORIGIN),--origin $(ORIGIN),)
+
 ## ── 评测（手动跑，不进 make verify）──────────────────────────────────
 ## verify-eval 验的是「判分机制对不对」，这里跑的是「这一版到底答得怎么样」。
 ## 两者会一起变绿：把 runner 写错和把系统改坏，都可能让 verify 过而分数掉 ——
@@ -307,7 +328,7 @@ verify-daemon:   ## DoD：常驻真常驻（容器在跑/kill 后自己回来/�
 race-probe:      ## 取证（不是 DoD）：多个 plan 同时跑会怎样；跑在 state 克隆库上，不碰真库
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/race_probe.py
 
-verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid verify-rebuild verify-release verify-eval verify-rag verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 二十三项 DoD 都跑
+verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid verify-rebuild verify-release verify-eval verify-ledger verify-rag verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 二十四项 DoD 都跑
 
 tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
 	@test -n "$(NAME)" || { echo "用法：make tag NAME=release_2026_12_03"; exit 1; }

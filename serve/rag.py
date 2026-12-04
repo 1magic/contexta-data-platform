@@ -61,6 +61,10 @@ class AnswerResult:
     # 这条问句是靠什么命中的（ident / whole / term / none）。
     # 放响应里而不是只放日志：客户端能据此判断「这次答案是不是靠一个宽泛的词捞出来的」。
     query_strategy: str = ""
+    # 当次检索的快照（chunk_id + 分数 + 来源）。**不回给客户端** ——
+    # 客户端要的是「原文在哪」（citations），不是「检索器当时怎么想的」。
+    # 它唯一的去处是 ops.chat_log，供事后逐条比对（见 badcase.replay）。
+    retrieved: list[dict] = field(default_factory=list)
     provider: str = ""
     unknown_citation_numbers: list[int] = field(default_factory=list)
     elapsed_ms: int = 0
@@ -68,6 +72,9 @@ class AnswerResult:
     def as_dict(self) -> dict:
         d = asdict(self)
         d["citations"] = [c.as_dict() for c in self.citations]
+        # 检索快照不出门：它是**内部证据**，出现在响应里会诱使客户端拿它当分数用，
+        # 而它既不是概率也不是可比的数（融合分是 1/(k+rank) 的和）。
+        d.pop("retrieved", None)
         return d
 
 
@@ -271,6 +278,31 @@ def current_release() -> dict:
 
 
 
+def _snapshot(hits: list[dict]) -> list[dict]:
+    """把检索结果压成**可比的**快照。
+
+    只留六个键，不留 `text`：正文几百字一条，存下来会让台账的体积由语料大小决定，
+    而台账该由请求数决定。要正文的地方用 chunk_id 回索引表查 —— 那也是同一批数据，
+    查得到就说明它还在，查不到本身就是信息（「这块被重建掉了」）。
+
+    `score` 与 `rrf_score` 都留：前者是单路的相关度（有阈值含义），
+    后者是融合分（**没有**阈值含义，只用于排序）。只留一个的话，
+    复现时看不出「顺序变了」是因为门槛抬了还是因为另一路的排名变了。
+    """
+    out = []
+    for h in hits:
+        out.append({
+            "chunk_id": h.get("chunk_id"),
+            "anchor_id": h.get("anchor_id"),
+            "object_uri": h.get("object_uri"),
+            "chunk_no": h.get("chunk_no"),
+            "score": h.get("score"),
+            "rrf_score": h.get("rrf_score"),
+            "sources": h.get("sources"),
+        })
+    return out
+
+
 def _refuse(trace_id: str, reason: str, release: dict, strategy: str = "none", **extra) -> AnswerResult:
     """拒答。`answer` 里放的是**给用户看的理由**，不是空串 ——
     「为什么没有答案」本身就是信息，空串会让人以为是 bug。"""
@@ -305,11 +337,15 @@ def answer(
     result: AnswerResult
 
     hits, release, strategy = retrieve(question, top_k, mode=mode)
+    # 快照**在这里就拍**，不是等到最后。理由：拒答那三条分支也要有快照 ——
+    # 「这个问句当时一条都没召回」正是最该被复现的一类坏例，
+    # 而如果只在成功路径上拍，它恰恰是唯一拍不到的。
+    snap = _snapshot(hits)
 
     # ① 没命中：拒答。这里**先于** provider 判断 —— 没证据的时候连模型都不该调，
     #    否则会拿到一段像模像样的、完全无据的回答，而那正是 B8 要消灭的东西。
     if not hits:
-        result = _refuse(tid, "no_hits", release, strategy)
+        result = _refuse(tid, "no_hits", release, strategy, retrieved=snap)
         result.elapsed_ms = int((time.perf_counter() - t0) * 1000)
         _log({"trace_id": tid, "event": "answer", "refused": True, "reason": "no_hits",
               "q": question[:80], "elapsed_ms": result.elapsed_ms})
@@ -319,7 +355,8 @@ def answer(
     try:
         validated = ct.validate(hits)
     except ct.AnchorUnavailable as e:
-        result = _refuse(tid, "anchor_check_unavailable", release, strategy, degraded_reason=e.reason)
+        result = _refuse(tid, "anchor_check_unavailable", release, strategy,
+                         degraded_reason=e.reason, retrieved=snap)
         result.elapsed_ms = int((time.perf_counter() - t0) * 1000)
         _log({"trace_id": tid, "event": "answer", "refused": True, "reason": "anchor_check_unavailable",
               "detail": e.reason, "q": question[:80], "elapsed_ms": result.elapsed_ms})
@@ -327,7 +364,8 @@ def answer(
 
     # ③ 全被剔掉 = 这一批命中都指不回原文 → 拒答。局部坏的不拒（见 citations.validate）。
     if validated.all_dropped:
-        result = _refuse(tid, "unanchorable", release, strategy, dropped=validated.dropped)
+        result = _refuse(tid, "unanchorable", release, strategy,
+                         dropped=validated.dropped, retrieved=snap)
         result.elapsed_ms = int((time.perf_counter() - t0) * 1000)
         _log({"trace_id": tid, "event": "answer", "refused": True, "reason": "unanchorable",
               "dropped": len(validated.dropped), "q": question[:80], "elapsed_ms": result.elapsed_ms})
@@ -365,6 +403,7 @@ def answer(
         provider=provider.name,
         unknown_citation_numbers=unknown,
         query_strategy=strategy,
+        retrieved=snap,
     )
     result.elapsed_ms = int((time.perf_counter() - t0) * 1000)
 

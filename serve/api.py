@@ -34,6 +34,7 @@ from fastapi import FastAPI, Header, HTTPException  # noqa: E402
 from fastapi.responses import JSONResponse  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
+from serve import badcase as bc  # noqa: E402
 from serve import idempotency as idem  # noqa: E402
 from serve import rag
 from serve import release as rel_mod, tools  # noqa: E402
@@ -86,6 +87,17 @@ class ToolCallRequest(BaseModel):
     tool: str
     params: dict = Field(default_factory=dict)
     idempotency_key: str = Field(min_length=8, max_length=128)
+
+
+class FeedbackRequest(BaseModel):
+    """对一个已经答过的请求表态。
+
+    `trace_id` 必填 —— 这是整个回捞机制的入口。没有它，「这条答得不对」就只能变成
+    一句口头抱怨：既定位不到当次检索，也没法在改完之后验证「是不是真的好了」。
+    """
+    trace_id: str = Field(min_length=8, max_length=64)
+    helpful: bool
+    note: str = Field(default="", max_length=1000)
 
 
 # ────────────────────────────────────────────────────────── 健康与自述
@@ -196,7 +208,66 @@ def rag_answer(req: AnswerRequest, x_request_id: str | None = Header(default=Non
         )
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=503, detail=f"answer_failed:{type(e).__name__}") from e
+    _record(req.q, result, top_k=req.top_k, mode=req.retrieval_mode)
     return JSONResponse(content=result.as_dict(), headers={"X-Trace-Id": result.trace_id})
+
+
+# ────────────────────────────────────────────────────────── 反馈 / 台账
+
+@app.post("/feedback")
+def feedback(req: FeedbackRequest):
+    """对一个 trace 表态。**只处理差评** —— 好评不产生待办。
+
+    这不是偷懒。待办表的语义是「有人要动手」。一条好评要谁动手？没有人。
+    把它也写进去的后果是待办列表里混进一堆不需要动作的行，
+    而人看列表的习惯是「扫一眼、发现都是噪音、以后不看了」——
+    那比没有待办表更坏。
+
+    差评的 severity 直接给 3（最高）：规则捞的坏例有几百条，
+    人报的可能只有一条，而**人报的那条一定是最疼的**。
+    """
+    if req.helpful:
+        return {"recorded": False, "reason": "好评不进待办（待办的语义是有人要动手）"}
+    try:
+        out = bc.capture(req.trace_id, source="human:thumbs_down", severity=3, note=req.note)
+    except ValueError as e:
+        # 台账里没有这个 trace：可能这个请求根本没走本服务，或者已经被清理。
+        # 404 而不是 500 —— 这是调用方的问题（trace_id 拿错了），不是服务坏了。
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    return {"recorded": out["created"], "bad_case_id": out["bad_case_id"],
+            "replay_hint": f"/replay/{req.trace_id}"}
+
+
+@app.get("/replay/{trace_id}")
+def replay(trace_id: str):
+    """用 trace_id 复现当次检索。四种结论见 badcase.replay 的 docstring。"""
+    try:
+        return bc.replay(trace_id)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+
+
+@app.get("/ops/summary")
+def ops_summary(origin: str = "api", window: str = "7 days"):
+    """C8 要的三个新指标：延迟 P95 / 覆盖率 / 单次成本。"""
+    if origin not in bc.ORIGINS:
+        raise HTTPException(status_code=400, detail=f"unknown_origin:{origin}")
+    return bc.summary(origin=origin, window=window)
+
+
+def _record(question: str, result, top_k: int, mode: str | None) -> None:
+    """写台账。**失败不上抛** —— 观测坏掉不该让请求坏掉。
+
+    但失败必须留下痕迹（stderr），否则「台账悄悄地不写了」这件事
+    会一直到某天有人想查历史才发现，而那时历史已经断了一个月。
+    这是观测类代码的通用形状：**不影响主流程，但不许静默**。
+    """
+    try:
+        bc.record(question, result, origin="api",
+                  mode=(mode or rag.DEFAULT_MODE), top_k=top_k)
+    except Exception as e:  # noqa: BLE001
+        print(f"[warn] chat_log 写入失败 trace_id={getattr(result, 'trace_id', '?')}: "
+              f"{type(e).__name__}: {e}", flush=True)
 
 
 # ────────────────────────────────────────────────────────── 会话（单轮）
@@ -216,6 +287,9 @@ def copilot_chat(req: ChatRequest):
 
     def execute() -> dict:
         res = rag.answer(req.message, top_k=req.top_k, mode=req.retrieval_mode)
+        # 记账放在 execute 里，所以**重放不会重复记** —— 幂等层在重放时压根不调它。
+        # 这正是想要的：重放不是一次新请求，它没有产生新的观测事实。
+        _record(req.message, res, top_k=req.top_k, mode=req.retrieval_mode)
         return {
             "conversation_id": conv,
             "turn": 1,
