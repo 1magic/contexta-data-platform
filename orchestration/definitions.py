@@ -76,14 +76,19 @@ from dagster import (
     AssetExecutionContext,
     AssetKey,
     AssetSelection,
+    Backoff,
     Config,
     DefaultScheduleStatus,
+    DefaultSensorStatus,
     Definitions,
     Failure,
     FilesystemIOManager,
+    RetryPolicy,
+    RunFailureSensorContext,
     ScheduleDefinition,
     asset,
     define_asset_job,
+    run_failure_sensor,
 )
 
 HERE = Path(__file__).resolve()
@@ -118,6 +123,15 @@ if str(DATA_MODEL) not in sys.path:
     sys.path.insert(0, str(DATA_MODEL))
 
 from ingest import db, registry, run as ingest_run  # noqa: E402
+
+# orchestration/ 自己也得在 sys.path 上。Dagster 用 `python_file` 方式加载本文件时，
+# **不保证**把同目录塞进 sys.path（workspace.yaml 里 working_directory 指的是 PLATFORM）。
+# 少了这句，`import alerts` 在 run.py 下能过、在 daemon 下报 ModuleNotFoundError ——
+# 而 daemon 的报错是「一小时后才发现 tick 没跑」，不是当场可见。
+if str(HERE.parent) not in sys.path:
+    sys.path.insert(0, str(HERE.parent))
+
+from alerts import deliver, from_instance  # noqa: E402
 
 # SQLMesh 用同一个解释器启动，别去 PATH 里捞：Dagster 可能跑在别的 shell 环境里，
 # PATH 里那个 sqlmesh 未必是 .venv 里这个（版本不同 = state 不兼容 = 全量重建）。
@@ -177,7 +191,18 @@ def _backfilled_rows(output: str, model: str) -> int | None:
 
 def _run_plan(context: AssetExecutionContext, extra: list[str]) -> tuple[int, str]:
     """跑一次 SQLMesh plan，返回 (退出码, 完整输出)。失败由调用方决定要不要 raise。"""
-    cmd = [str(SQLMESH_BIN), "plan", "prod", "--auto-apply", "--no-prompts", *extra]
+    # --log-file-dir 不是可有可无的：SQLMesh 默认往**当前目录**写 logs/sqlmesh_<ts>.log，
+    # 而当前目录是 data-model/transforms —— 在容器里那是只读挂载（代码不该被容器写），
+    # 于是每次 plan 都会在最后一步炸在「日志写不进去」上，而错误看起来像数据问题。
+    # 默认放 DAGSTER_HOME 下：和 compute log、alert 文件同一个「运行态」区域。
+    # 顺带解决一个老问题：日志文件名只精确到秒，两进程同秒启动会撞同一个文件
+    # （并发取证时踩过，见 infra/README 的「并发」那节）。
+    log_dir = Path(os.environ.get("CONTEXTA_SQLMESH_LOG_DIR") or (DAGSTER_HOME / "sqlmesh-logs"))
+    log_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        str(SQLMESH_BIN), "--log-file-dir", str(log_dir),
+        "plan", "prod", "--auto-apply", "--no-prompts", *extra,
+    ]
     context.log.info("SQLMesh: " + " ".join(cmd))
     proc = subprocess.run(cmd, cwd=str(TRANSFORMS), capture_output=True, text=True)
     out = (proc.stdout or "") + (proc.stderr or "")
@@ -228,6 +253,46 @@ def _meta(event_md: dict) -> dict:
     }
 
 
+# ------------------------------------------------------------------ 重试
+
+# 三类 asset 都挂同一个策略：**一共 3 次机会**（首发 + 2 次重试），间隔 10s → 20s（指数）。
+#
+# 为什么是 2 次、为什么这么短 —— 都是按这台机器上的真实失败模式定的，不是拍脑袋：
+#   · 会自己好的失败：PG 连接被重置、Trino 还在起、Nessie 正在 GC 锁一下、对方 HTTP 抖一下。
+#     这类几乎都在几秒内恢复，10s 后的第二次基本就过了；
+#   · 不会自己好的失败：SQL 写错、契约对不上、state 库权限不对、上游真挂了。
+#     这类重试 100 次也没用，多等只是把「报错时间」往后推。
+# 所以策略是「给瞬时故障一次机会，然后立刻说」，不是「尽力救回来」。
+#
+# 时间预算：最坏 30s/asset。整条链 7 个 asset 全挂是 3.5 分钟，仍远小于 1 小时的调度间隔，
+# 不会和下一次 tick 撞车（撞车会撞上 SQLMesh 的 _snapshots_pkey，见 dagster.yaml 的注释）。
+RETRY_POLICY = RetryPolicy(max_retries=2, delay=10, backoff=Backoff.EXPONENTIAL)
+
+
+# ------------------------------------------------------------------ 告警
+
+# 失败告警的传感器。**默认 RUNNING**：和 schedule 一样，「记得去 UI 里打开它」本身就是漏的一端
+# —— 一个不跑的失败传感器，比没有更坏：你以为有人在看。
+#
+# 它只做两行胶水（取数 / 投递），逻辑都在 alerts.py 里，理由是那边要能被 DoD 直接调用：
+# dagster 1.13 没有 build_run_failure_sensor_context，测 sensor 函数本身只能伪造 context。
+#
+# 起效前提：daemon 在跑（sensor 由 SensorDaemon 评估）。所以这条能力和 `make daemon-install`
+# 是绑在一起的 —— 这也是它排在重试之后做的原因：先让失败能被发现，再让它不用人看着。
+@run_failure_sensor(
+    name="alert_on_run_failure",
+    default_status=DefaultSensorStatus.RUNNING,
+    description="run 失败时写一条告警记录（.dagster/alerts/failures.jsonl），配了 webhook 就顺带推出去。",
+)
+def alert_on_run_failure(context: RunFailureSensorContext) -> None:
+    alert = from_instance(context.instance, context.dagster_run.run_id)
+    if alert is None:
+        # 不是失败 run（重放 / 状态已变）—— 不重复喊一次。
+        return
+    result = deliver(alert)
+    context.log.warning(f"编排失败告警：\n{alert.summary()}\n投递：{result}")
+
+
 
 # --------------------------------------------------------------------- raw（按源）
 
@@ -235,7 +300,8 @@ def _meta(event_md: dict) -> dict:
 def _make_raw_asset(source_id: str, contract: str):
     """一个源 = 一个 asset。失败一律 raise Failure，理由见函数体。"""
 
-    @asset(name=f"raw_{source_id}", group_name="raw", compute_kind="python")
+    @asset(name=f"raw_{source_id}", group_name="raw", compute_kind="python",
+           retry_policy=RETRY_POLICY)
     def _raw(context: AssetExecutionContext, config: IngestConfig) -> dict:
         """一次接入：fetch → gate → land → record。
 
@@ -335,7 +401,8 @@ def _make_bronze_asset(contract: str, sources: list[str], silver_model: str | No
     upstream = [AssetKey(f"raw_{s}") for s in sources]
     model = f"bronze.{contract}"
 
-    @asset(name=f"bronze_{contract}", group_name="transform", compute_kind="sqlmesh", deps=upstream)
+    @asset(name=f"bronze_{contract}", group_name="transform", compute_kind="sqlmesh", deps=upstream,
+           retry_policy=RETRY_POLICY)
     def _bronze(context: AssetExecutionContext) -> dict:
         """bronze 重算。**只在本次 run 的某个上游真落了新行时才跑。**
 
@@ -495,7 +562,7 @@ def _make_silver_asset(contract: str, bronze_asset_name: str, silver_model: str)
     name = silver_model.replace(".", "_")
 
     @asset(name=name, group_name="transform", compute_kind="sqlmesh",
-           deps=[AssetKey(bronze_asset_name)])
+           deps=[AssetKey(bronze_asset_name)], retry_policy=RETRY_POLICY)
     def _silver(context: AssetExecutionContext) -> dict:
         facts = _upstream_facts(context, [AssetKey(bronze_asset_name)])
         result, metadata = _silver_decide(context, facts.get(bronze_asset_name), silver_model)
@@ -626,6 +693,9 @@ ingest_all_hourly = ScheduleDefinition(
 defs = Definitions(
     assets=_ALL,
     schedules=[ingest_all_hourly],
+    # 失败告警。它和 schedule 一样，是「定时跑」这件事的一部分：
+    # 没人盯着的失败 = 数据悄悄停在昨天，所以两者一起上。
+    sensors=[alert_on_run_failure],
     # 默认 IO manager 把上游的 dict 落盘再交给下游。显式写出来是为了让它落在 DAGSTER_HOME 下，
     # 而不是每次跑完就没的临时目录。
     resources={"io_manager": FilesystemIOManager()},

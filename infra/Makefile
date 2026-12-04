@@ -56,7 +56,7 @@ env:             ## 建 .venv 并装两侧依赖（.venv 在工作区根，两�
 $(ENV_FILE):
 	@cp $(INFRA)/.env.example $@ && echo "已生成 infra/.env（默认值都是开发用，别带进发布）"
 
-up: $(ENV_FILE)  ## 起四个容器
+up: $(ENV_FILE)  ## 起四个地基容器 + 常驻 daemon（首次会构建镜像）
 	docker compose -f $(COMPOSE) --env-file $(ENV_FILE) up -d
 	@echo ""
 	@echo "等 trino 起来大约 30–60 秒，用 make health 看"
@@ -174,6 +174,24 @@ dagster-daemon: dagster-home  ## 起 dagster-daemon：跑 schedule 与 run 队�
 daemon-status:   ## 调度活着没：查 PG 里的心跳与 tick，不看进程名
 	@$(WITH_ENV) cd $(ORCHESTRATION) && DAGSTER_HOME=$(DAGSTER_HOME) $(PY) daemon_status.py
 
+# 常驻服务：容器化（见 docker-compose.yml 的 dagster-daemon）。
+# 为什么不是 launchd：launchd 是 macOS 上更合适的答案，但这台机器的 launchd 域被环境
+# 限制了 —— launchctl bootstrap / load / submit 全报 EIO，只有读操作正常。装不上又验不了，
+# 就不能算做完。容器这条路能装、能重启、能被 DoD 验，代价是多一份镜像。
+DAEMON_SVC := dagster-daemon
+
+daemon-up:       ## 起编排层常驻服务（容器，restart: unless-stopped；改了依赖要 --build）
+	@docker compose -f $(COMPOSE) --env-file $(ENV_FILE) up -d --build $(DAEMON_SVC)
+
+daemon-down:     ## 停掉常驻服务（手动 stop 之后不会被自动拉回来，这是刻意的）
+	@docker compose -f $(COMPOSE) --env-file $(ENV_FILE) stop $(DAEMON_SVC)
+
+daemon-restart:  ## 重启常驻服务（改完 definitions / 配置后用；代码是挂载的，不用重建镜像）
+	@docker compose -f $(COMPOSE) --env-file $(ENV_FILE) restart $(DAEMON_SVC)
+
+daemon-logs:     ## 跟常驻服务的日志
+	@docker compose -f $(COMPOSE) --env-file $(ENV_FILE) logs -f --tail=100 $(DAEMON_SVC)
+
 schedule-off:    ## 关掉定时（状态改成 STOPPED，daemon 重新起来也不会跑）
 	@$(WITH_ENV) cd $(ORCHESTRATION) && DAGSTER_HOME=$(DAGSTER_HOME) $(DAGSTER) schedule stop ingest_all_hourly
 
@@ -209,10 +227,16 @@ verify-run-storage:  ## DoD：run storage 在 PG / CLI 的 run 进库 / 本地 S
 verify-schedule: dagster-home  ## DoD：定时真会跑（定义/配置不退化/心跳进 PG/tick 产生 run/asset 集合对/不改坏数据）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m10_schedule.py
 
+verify-retry-alert:  ## DoD：失败之后会怎样（重试真发生/失败产告警/成功不产/webhook 真发出/通道挂了不炸）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m11_retry_alert.py
+
+verify-daemon:   ## DoD：常驻真常驻（容器在跑/kill 后自己回来/心跳进 PG/容器没退回 SQLite）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m12_daemon_persist.py
+
 race-probe:      ## 取证（不是 DoD）：多个 plan 同时跑会怎样；跑在 state 克隆库上，不碰真库
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/race_probe.py
 
-verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule  ## 十二项 DoD 都跑
+verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 十四项 DoD 都跑
 
 tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
 	@test -n "$(NAME)" || { echo "用法：make tag NAME=release_2026_12_03"; exit 1; }

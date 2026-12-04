@@ -162,6 +162,80 @@ services:
       retries: 30
       start_period: 30s
 
+  # ── 编排层常驻进程 ────────────────────────────────────────────────
+  # 这个服务和上面四个不是一类：上面是**地基**（数据库 / 对象存储 / 表格式服务），
+  # 这个是**应用**（Dagster 的 daemon：跑 schedule、评估 sensor、管 run 队列）。
+  #
+  # 为什么要容器化而不是 launchd：launchd 是 macOS 上更合适的答案（不吃 docker 资源、
+  # 开机就在），但这台机器的 launchd 域被环境限制了 —— launchctl bootstrap / load / submit
+  # 全部返回 EIO，只有读操作（print / list）正常。装不上又验不了的东西不能算做完。
+  # 容器这条路能装、能重启、能被 DoD 验证，代价是多一份镜像。
+  #
+  # restart: unless-stopped —— 这是「常驻」的全部实现。语义：
+  #   · 容器崩了 / 被 kill → docker 拉起来（这就是守护）
+  #   · `docker stop` 的手动停止 → 重启 docker daemon 之后**不会**自己回来（尊重人的意思）
+  #   · 机器重启 → docker 起来了它也就起来了
+  # 不用 always：always 会在你主动 stop 之后、下次 dockerd 重启时又活过来，那是鬼故事。
+  dagster-daemon:
+    build:
+      context: ..                       # data-platform 仓根：要 infra/requirements-dev.txt
+      dockerfile: infra/Dockerfile.daemon
+    image: contexta/dagster-daemon:local
+    container_name: ctx-dagster-daemon
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # 容器里没有 .env（它在 gitignore 里，也不该进镜像），所以密码从 compose 的
+      # --env-file 传进来。**这里和宿主机用的是同一份 .env**（make up 时 --env-file 指定）。
+      PG_USER: ${PG_USER:-contexta}
+      PG_PASSWORD: ${PG_PASSWORD:-contexta_dev}
+      PG_DATABASE: ${PG_DATABASE:-contexta}
+      DAGSTER_DB_PASSWORD: ${DAGSTER_DB_PASSWORD:-contexta_dagster_dev}
+      SQLMESH__GATEWAYS__TRINO__STATE_CONNECTION__PASSWORD: ${SQLMESH_DB_PASSWORD:-contexta_sqlmesh_dev}
+
+      # 地址全部要换成 host 网关：容器里的 localhost 是容器自己。
+      # 少了任何一条，症状都是「宿主机跑得好好的，容器里的 run 全红」——
+      # 而且报错长得像数据问题（连不上 Trino / 查不到证据表）。
+      DAGSTER_PG_HOST: host.docker.internal
+      PG_HOST: host.docker.internal
+      SQLMESH__GATEWAYS__TRINO__CONNECTION__HOST: host.docker.internal
+      SQLMESH__GATEWAYS__TRINO__STATE_CONNECTION__HOST: host.docker.internal
+      S3_ENDPOINT: http://host.docker.internal:9000
+      CONTEXTA_CATALOG_URI: http://host.docker.internal:19120/iceberg/
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin}
+
+      # DAGSTER_HOME 必须**在这里设**，不能只靠 run-daemon.sh 里的默认值：
+      # compose 设的是整个容器的环境，`docker exec` 进来的进程也看得到；
+      # 而脚本里 export 的只属于 daemon 自己，于是 `docker exec python -c
+      # "DagsterInstance.get()"` 会报 DagsterHomeNotSetError —— 排查时最需要能 exec 进去看一眼。
+      #
+      # 值为什么是 .dagster 而不是一个独立的 /dagster-home：workspace.yaml 里的
+      # relative_path 是相对**软链所在目录**解析的，换一个深度不同的目录，
+      # `../orchestration/definitions.py` 就指到 /orchestration/definitions.py 去了（不存在）。
+      # 让 DAGSTER_HOME 保持和宿主机同样的相对位置，是零成本的做法。
+      DAGSTER_HOME: /ctx/data-platform/.dagster
+      # 日志和告警里的时间要是本地时间，容器默认是 UTC —— 值班的人看 +0000 会算错时间。
+      TZ: Asia/Shanghai
+    volumes:
+      # 代码只读挂进来：容器没有理由改代码。**只读**这一条是防线，不是洁癖 ——
+      # 容器里跑的 SQLMesh 会往当前目录写 logs/，写到只读挂载上会立刻报错，
+      # 而那是好事：说明它想往代码目录里塞东西，这种事应该被看见。
+      - ../..:/ctx:ro
+      # 嵌套挂载：父目录只读，但这一层是可写的命名卷。
+      # DAGSTER_HOME 必须是可写的（compute log、alert 文件、SQLMesh 日志都落这儿）。
+      - dagster_home:/ctx/data-platform/.dagster
+    # macOS 的 Docker Desktop 自带 host.docker.internal；Linux 上要这一行才有。
+    # 同一个 compose 文件两边都能跑，比「记得在哪台机器上加 --add-host」可靠。
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # 不给 healthcheck：daemon 不是「端口能连」那种服务，它的健康证据是
+    # PG 里的 daemon_heartbeats（见 make daemon-status / verify-daemon）。
+    # 用一个假的 healthcheck 换「docker ps 里显示 healthy」，等于自欺。
+
 volumes:
   pg_data:
   minio_data:
+  dagster_home:

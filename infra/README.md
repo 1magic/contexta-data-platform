@@ -16,7 +16,7 @@
 
 ---
 
-## 当前状态（2026-12-03）
+## 当前状态（2026-12-04）
 
 | 阶段 | 状态 | 证据 |
 |---|---|---|
@@ -33,6 +33,8 @@
 | **第二张表** | ✅ 成立 | `ticket_event` 契约 + `raw.ticket_event` + `bronze.ticket_event`：门禁拦得住 3 类坏事件、**幂等键是业务键不是文件指纹**（重导出落 0 行）、旧表一行没动 |
 | **state 换 PG** | ✅ 成立 | 计算的记忆从 duckdb 文件搬到 PG 独立库 `sqlmesh`（`contexta_sqlmesh` 角色独占）：把 `.state/` 整个挪走仍认得 prod 是最新的、业务角色连不上 state 库、state 角色碰不到业务表；数据行数 224/224/215/35 一字未变 |
 | **工单事实表** | ✅ 成立 | `silver.ticket_current` 一工单一行：5 条事件收成 1 行、**迟到事件不回写当前态**（却前移创建时间）、关闭后重开会把 `closed_at` 变回 NULL、同号工单在 apac / emea 两租户下是两行、restate 后整表指纹不变 |
+| **失败之后** | ✅ 成立 | 三类 asset 都挂了重试（3 次机会 / 30s 封顶）：注入失败的 run 里 `attempts=3`、`event_logs` 里 `STEP_UP_FOR_RETRY` 出现 2 次；失败 run 产出一条带 failing step + 原因的告警（落 `.dagster/alerts/failures.jsonl`，可推 webhook），成功 run 一条不发；通道挂了不抛异常也不丢记录 |
+| **常驻** | ✅ 成立 | daemon 跑在容器里，`restart: unless-stopped`：从容器内部打死 PID 1 → 18 秒后自己回来（`RestartCount` 0→1）、心跳继续、仍连 PG；`docker stop` 之后**不**擅自拉起。容器里 run storage 仍是 PG（没退回 SQLite），`instigators` 里有 `ingest_all_hourly` |
 | **run storage 换 PG** | ✅ 成立 | 控制面的记忆从 `.dagster/history/runs.db` 搬到 PG 独立库 `dagster`（`contexta_dagster` 角色独占）：CLI 跑的 run 真的进库、`history/` 整个挪走仍列得出历史、四向权限互斥、本地 SQLite 不再被写。顺带修了两个真 bug，见「控制面：run storage 从 SQLite 搬到 PG」 |
 
 **入口和这份手册都在 `data-platform/infra/`。** 从工作区根用 `make -C data-platform/infra <目标>`，
@@ -51,7 +53,7 @@
 ```bash
 make env            # 建 .venv（一次）—— 两个仓共用一个解释器
 make where          # 路径推导不对时先看这个：四个变量 + 存在性
-make up             # 起 postgres / minio / nessie / trino（pg-init 建完 nessie 库即退出）
+make up             # 起 postgres / minio / nessie / trino + dagster-daemon（pg-init 建完私有库即退出）
 make health         # 四项连通性
 
 make probe          # G0：Trino × Nessie 能不能建 view
@@ -72,6 +74,8 @@ make verify-ticket-silver  # DoD：工单事实表（生命周期 / 迟到事件
 make verify-state   # DoD：state 在 PG 独立库 / 跨进程记得住 / 双向权限边界 / 不混库
 make verify-run-storage  # DoD：run 在 PG / CLI 的 run 进库 / 本地 SQLite 已退休 / 四向权限
 make verify-schedule  # DoD：定时真会跑（定义 / 存储不退化 / 心跳进 PG / tick 产生 run / asset 集合对）
+make verify-retry-alert  # DoD：失败之后会怎样（重试真发生 / 失败产告警 / 成功不产 / webhook 真发出 / 通道挂了不炸）
+make verify-daemon   # DoD：常驻真常驻（容器在跑 / 打死自动回来 / 人为停不擅自起来 / 心跳进 PG）
 make race-probe     # 取证（不是 DoD）：多个 plan 同时跑会怎样；跑在 state 克隆库上，不碰真库
 
 make plan           # SQLMesh 只出计划不落库：看它打算做什么
@@ -81,7 +85,10 @@ make verify-silver  # DoD：当前态 / 一对象一行 / upsert 只更新不追
 
 make orchestrate    # 跑一次编排链 raw → bronze → silver（落盘即触发，silver 由上游传播带下去）
 make dagster        # 起 Dagster UI（http://localhost:3000）：看 asset 图 / run 历史（自带 daemon）
-make dagster-daemon # 只起 daemon：按点跑 schedule、管队列（不开 UI；和上一条二选一）
+make daemon-up      # 起常驻服务（容器，restart: unless-stopped）—— 日常就用这个
+make daemon-down    # 停常驻服务（停着就不会自己回来，这是刻意的）
+make daemon-logs    # 跟常驻服务的日志
+make dagster-daemon # 前台跑 daemon（排障用；**别和容器那个同时开**，同一个整点会被 tick 两次）
 make daemon-status  # 调度活着没：查 PG 里的心跳与 tick —— 别看进程名
 make schedule-off   # 关掉定时（再 make schedule-on 打开）
 make verify-orchestration  # DoD：依赖真 / 落库即触发 / 失败不下传 / 空转被拦住 / 传播不重算
@@ -91,7 +98,7 @@ make refs-log N=20  # 最近 20 个 commit（message 里能看出是哪张表被
 make tag NAME=xxx   # 打 tag —— 回滚前、发版时、想回看某一点时
 make rollback HASH=xxx YES=1   # ⚠️ 分支级回退，该分支上所有表一起回去
 
-make verify         # 十二项 DoD 一起跑（pg / raw / ingest / bronze / silver / 编排 / 多源 / 加表 / 工单事实表 / state / run storage / 调度）
+make verify         # 十四项 DoD 一起跑（pg / raw / ingest / bronze / silver / 编排 / 多源 / 加表 / 工单事实表 / state / run storage / 调度 / 重试告警 / 常驻）
 ```
 
 ---
@@ -1075,9 +1082,180 @@ start/stop 过，按代码里的默认状态跑」。
 - **多 worker**：`max_concurrent_runs: 1` 是「一台机器一个人」的形态，真要并行得先解决 SQLMesh 的锁；
 - compute log 还在本地 `.dagster/storage/<run_id>/`（见上一节）。
 
+## 失败之后：重试与告警
+
+到「调度」那一步为止，所有 DoD 验的都是**对的时候是对的**。这一节验的是**错的时候会发生什么** ——
+上了定时之后，唯一会悄悄伤人的故障是「run 红了，然后什么都没有发生」：没有重试、没有通知，
+第二天的表还是昨天的，而盘里看起来一切正常。
+
+### 重试：3 次机会，30 秒封顶
+
+`RetryPolicy(max_retries=2, delay=10, backoff=EXPONENTIAL)` 挂在**三类 asset 上**
+（raw / bronze / silver 各一个工厂，改了工厂就覆盖全部 9 个 asset）。
+
+两个数字都是按这台机器上的真实失败模式定的：
+
+| 会自己好的失败 | 不会自己好的失败 |
+|---|---|
+| PG 连接被重置、Trino 还在起、Nessie 正在 GC 锁一下、对方 HTTP 抖一下 —— 几秒内恢复 | SQL 写错、契约对不上、state 库权限不对、上游真挂了 —— 重试 100 次也没用 |
+
+所以策略是「给瞬时故障一次机会，然后立刻说」，不是「尽力救回来」。时间预算也算过：
+最坏 30s/asset，7 个 asset 全挂是 3.5 分钟，仍远小于 1 小时的调度间隔 ——
+不会和下一次 tick 撞车（撞车会撞上 SQLMesh 的 `_snapshots_pkey`）。
+
+**证明重试真发生了**（`verify-retry-alert` ②）：跑一次注入失败的 run，然后在两个独立地方看——
+
+- `run_step_stats` 里那一步的 `attempts == 3`
+- `event_logs` 里 `STEP_UP_FOR_RETRY` 出现 2 次
+
+只写一行 `RetryPolicy` 是不会让库里多出 `STEP_UP_FOR_RETRY` 的。这条 DoD 每次要跑 40 秒，
+就是这个成本。
+
+### 告警：文件是地面真相，webhook 是当场能看见的那条路
+
+两条**都**要有，不是二选一：
+
+- `.dagster/alerts/failures.jsonl` —— 总是写。IM 消息会被刷掉、会被撤回、换群就没了；
+  文件在，事后才查得动。
+- `CONTEXTA_ALERT_WEBHOOK` —— 配了才发。支持三种外壳：`text`（默认，自建接收端就能收）、
+  `wecom`（企业微信群机器人）、`feishu`（飞书自定义机器人）。
+
+**投递失败不抛异常**：webhook 502 / DNS 不通时抛出来，只会让 sensor 也红一次，
+然后你在「两个失败」里找原因 —— 真正该修的上游反而被埋了。所以只记录结果，
+返回值里带 `webhook: error:URLError` 这种话，`verify-retry-alert` ⑥ 就断这个。
+
+### 为什么不把逻辑写在 sensor 里
+
+`run_failure_sensor` 只给一个 `context`，而 dagster 1.13 **没有公开的
+`build_run_failure_sensor_context`** —— 想测 sensor 函数本身，只能伪造 context，那测的是伪造品。
+所以拆成两个纯函数：
+
+```
+orchestration/alerts.py
+  from_instance(instance, run_id) -> FailureAlert | None   # 取数：run 没失败就返回 None
+  deliver(alert, path=, webhook=, fmt=) -> dict            # 投递：落文件 + 可选 POST
+orchestration/definitions.py
+  alert_on_run_failure(context)                            # sensor：两行胶水
+```
+
+这和 `_silver_decide` 是同一个理由：**能测的逻辑，不要放在只有起 run 才走得到的地方**。
+`from_instance` 返回 `None` 那一句也不是防御性代码 —— sensor 可能被重放，
+「重放一次的副作用是多发一条失败通知」比漏发更难解释。
+
+### `verify-retry-alert` 七组
+
+① 策略挂在 asset 上（读解析后的定义对象 `node_def.retry_policy`，不是 grep 源码；三类都覆盖）
+② 重试真发生（attempts + `STEP_UP_FOR_RETRY` 双来源）
+③ 失败 run 产告警，且带 failing step / 原因 / run_id（真实 run，不是伪造 context）
+④ 成功 run 返回 `None`（防「每次 run 都发一条」式假告警）
+⑤ webhook 真发出（本地起一个接收端作证；`text` 与 `wecom` 两种外壳都验）
+⑥ 通道挂了不炸（连不上照样落文件，webhook 那一路记 `error:`）
+⑦ sensor 注册且默认 RUNNING（不 RUNNING 的失败传感器比没有更坏）
+
 ---
 
-## 二十三个坑（都踩过了，别再踩第二遍）
+## 常驻：daemon 不能靠记性
+
+`verify-schedule` 证明的是「daemon 在的时候 tick 会发生」。这一节要证明的是
+**「没有人的时候它还在」** —— 一个只在你想起来时活着的调度器，和没有调度器区别只在心理上。
+
+### 为什么不是 launchd
+
+launchd 是 macOS 上更合适的答案（不吃 docker 资源、开机就在）。但这台机器的 launchd 域
+被环境限制了：`launchctl bootstrap` / `load` / `submit` **全部返回 `5: Input/output error`**，
+只有读操作（`print` / `list`）正常。连一个 `sleep 120` 的最小 plist 都一样报错 ——
+说明不是 plist 写错，是这条路走不通。装不上又验不了的东西不能算做完，所以改成容器。
+
+那条 launchd 的配置**已经删掉**了：留一份装不上的配置，会让人以为还有第二个选择。
+
+### 容器 + `restart: unless-stopped`
+
+```yaml
+dagster-daemon:
+  build: {context: .., dockerfile: infra/Dockerfile.daemon}
+  restart: unless-stopped
+  volumes:
+    - ../..:/ctx:ro                                  # 代码只读
+    - dagster_home:/ctx/data-platform/.dagster       # 运行态可写（嵌套挂载）
+```
+
+`unless-stopped` 的语义要逐个说清楚，因为「常驻」这个词经常被理解成「停不掉」：
+
+| 发生什么 | 容器 |
+|---|---|
+| 进程崩了 / 被信号打死 | **自动拉起来**（这就是守护） |
+| `make daemon-down`（`docker stop`） | 停着，**不**擅自起来 —— 尊重人的意思 |
+| 机器重启 | 跟着 docker 起来 |
+
+### 镜像里只有依赖，代码是挂进去的
+
+`Dockerfile.daemon` 只 `pip install` 一份 `infra/requirements-dev.txt` —— **同一份**，
+不另写容器专用清单（两份必然漂移，漂移出来的缺口只在容器里表现成 ImportError）。
+代码用 bind mount，理由和「Dagster 跑在宿主机」那条一样：改一行 SQL 不该等一次镜像构建；
+而且镜像里塞代码的坏处是「改了代码忘了重建，跑的是旧代码而你看不出来」。
+
+### 地址全要换：容器里的 localhost 是它自己
+
+| 配置 | 宿主机 | 容器里 | 怎么给 |
+|---|---|---|---|
+| Dagster run storage | localhost | host.docker.internal | `dagster.yaml` 里 `{env: DAGSTER_PG_HOST}` |
+| 接入作业的 PG | localhost | host.docker.internal | `PG_HOST`（`ingest/db.py` 本来就读环境变量） |
+| SQLMesh 的 Trino / state | localhost | host.docker.internal | `SQLMESH__GATEWAYS__...__HOST`（SQLMesh 的 env 覆盖约定） |
+| MinIO / Nessie | localhost | host.docker.internal | `S3_ENDPOINT` / `CONTEXTA_CATALOG_URI` |
+
+`dagster.yaml` 的 hostname 改成 `{env: DAGSTER_PG_HOST}` 而不是复制第二份配置文件：
+两份配置 = 两份会各自漂移的真相。默认值 `localhost` 写在 `.env` 里，所以「唯一一份配置」没破，
+破的只是「唯一一个写死的地址」。
+
+### 一个启动脚本，两处用
+
+`orchestration/run-daemon.sh` 既是容器的 CMD，也是手动排障的入口。它处理三个环境差异：
+
+- **用哪个二进制**：容器里 `/ctx/.venv` 是**宿主机**的 venv（代码是挂进来的），
+  它的 shebang 指着 macOS 的 python，执行时报 `cannot execute: required file not found`
+  —— 只说「找不到文件」，不说「找的是 python」，足够把人引向怀疑挂载。所以判 `/.dockerenv`：
+  容器里用镜像里的 `/usr/local/bin/dagster-daemon`，宿主机用 venv 里那个。
+- **`.env` 的语义**：**补缺，不覆盖**。`set -a; . .env` 是无条件赋值，会把 compose 传进来的
+  `DAGSTER_PG_HOST=host.docker.internal` 盖成 `localhost`，症状是「Connection refused」，
+  像 PG 没起。做法是 source 前后做一次环境还原。
+- **两份配置**：`DAGSTER_HOME` 里必须有 `dagster.yaml` / `workspace.yaml`，缺了 Dagster
+  不报错、直接退回 SQLite。这一步放在 daemon 启动**之前**（`definitions.py` 里那份兜底太晚了）。
+
+还有一句必须显式写：`dagster-daemon run -w $DAGSTER_HOME/workspace.yaml`。不带 `-w` 时它
+不在 DAGSTER_HOME 找 workspace，而是在**当前目录**找，找不到就报
+「No arguments given and no [tool.dagster] block in pyproject.toml found」——
+这句会把人引向「是不是少了配置文件」，实际是「少了 -w」。宿主机上一直没暴露，是因为
+`make dagster-daemon` 会先 `cd orchestration`，正好撞上。
+
+### `verify-daemon` 七组
+
+① 容器在跑 + 重启策略是 `unless-stopped`（读 `docker inspect`，不是读 YAML 文本）
+② 容器里 dagster / sqlmesh / psycopg2 / pyiceberg 真能 import，dagster 版本 1.13.x
+③ 容器里的 run storage 是 PG，DAGSTER_HOME 里两份配置都在
+④ `/ctx` 是只读挂载、DAGSTER_HOME 是可写命名卷
+⑤ 心跳新鲜（看 PG，不看进程名）
+⑥ `instigators` 里有 `ingest_all_hourly`（workspace.yaml 解析不到时，daemon 会正常心跳、一个 tick 都不产生）
+⑦ **两个方向**：进程意外退出 → 自动拉起（新 `StartedAt` + `RestartCount` 增加 + 心跳继续 + 仍连 PG）；
+`docker stop` 之后 → **不**被擅自拉起，再手动 start 恢复
+
+⑦ 有个坑值得记：**`docker kill` 不会触发重启策略**。docker 把 kill / stop 记成「人为停止」
+（内部 `HasBeenManuallyStopped` 标记），策略于是故意不生效 —— 那是「别把我要停的东西拉起来」的本意。
+第一版就是拿 `docker kill` 测的，容器死了、`RestartCount` 一动不动，看着像策略没生效。
+正确的做法是从容器**内部**给 PID 1 发 SIGTERM（slim 镜像里连 `ps` / `kill` 二进制都没有，用 python 发信号）。
+
+### 代价（说清楚，不藏）
+
+- 镜像 1.02 GB，首次构建约 11 分钟（PyPI 下载为主）。
+- 镜像基础是 Python **3.12**，宿主机是 3.13 —— 这台机器拉不到 `python:3.13-slim`
+  （Docker Hub v2 registry 一直 Bad Gateway，本地只有 3.12 / 3.11）。遇到「只有容器里才失败」的
+  语法问题，先想这个。
+- **不要同时**跑容器里的 daemon 和 `make dagster-daemon`：两个 daemon 看同一份 PG 里的调度状态，
+  同一个整点会被 tick 两次。
+- compute log 仍然写本地（容器里是命名卷），没进 S3 —— 和上一节说的一样，那是产品决定。
+
+---
+
+## 三十一个坑（都踩过了，别再踩第二遍）
 
 
 ### 坑 1：`Cannot obtain metadata` —— 真因在 Nessie，不在 Trino
@@ -1469,6 +1647,91 @@ SELECT count(*) FROM (SELECT DISTINCT source_id, event_id FROM iceberg.raw.ticke
 `schedules.db`」，结果红在一个**切换前遗留的空库**上（0 tick / 0 schedule）。
 **断言「文件在不在」不如断言「它有没有被写」**（比 mtime）——前者会被历史残留骗。
 
+### 坑 24：`source .env` 是无条件赋值，会把容器里传进去的地址盖掉
+
+`run-daemon.sh` 里 `set -a; . infra/.env; set +a`，看起来无可指摘 —— 直到容器里跑：
+
+```
+WARNING: Retrying failed database connection: connection to server at "localhost" (::1), port 5432 failed: Connection refused
+```
+
+compose 明明传了 `DAGSTER_PG_HOST=host.docker.internal`，`.env` 里那一行是 `localhost`（宿主机默认值），
+而 `source` 是**先算后赋**：文件里的值直接盖掉环境里已有的值。于是 daemon 转头去连容器自己的 5432。
+
+修法是让 `.env` 的语义变成**补缺，不覆盖**：source 前拍一张环境快照，source 后把调用方原本就有的
+变量还原回去。同一个坑在 SQLMesh state 密码那轮也踩过一次（当时是靠改 `.env` 绕过去，绕不是解法）。
+教训：**「配置文件」和「调用方显式给的值」必须分出优先级**，否则哪边赢全看加载顺序。
+
+### 坑 25：容器里的 `/ctx/.venv` 是**宿主机**那个 venv
+
+代码是 bind mount 进去的，所以 `/ctx/.venv` 里躺着 macOS 的脚本，shebang 指着
+`/Users/meng/.../python3.13`。执行它报的是：
+
+```
+/ctx/data-platform/orchestration/run-daemon.sh: line 64: /ctx/.venv/bin/dagster-daemon: cannot execute: required file not found
+```
+
+`cannot execute: required file not found` 说的是「解释器找不到」，但它长得像「文件不存在」，
+于是人会去查挂载、查路径、查权限 —— 全错方向。判据用 `/.dockerenv`：容器里用镜像
+`/usr/local/bin` 那一套，宿主机用 venv 里那个（宿主机上**不要**去 PATH 里捞 dagster，
+PATH 里那个版本可能不同 = state 不兼容）。
+
+### 坑 26：`dagster-daemon run` 缺 `-w`，报的却是 pyproject.toml
+
+```
+Error: No arguments given and no [tool.dagster] block in pyproject.toml found.
+```
+
+它不说「你没给 workspace」。不带 `-w` 时它不去 `DAGSTER_HOME` 里找 `workspace.yaml`，
+而是在**当前目录**找，找不到就去读 `pyproject.toml`。宿主机上一直没暴露，是因为
+`make dagster-daemon` 会先 `cd orchestration`，而 `workspace.yaml` 正好在那儿 —— **撞对的**。
+容器里 `cd` 到的是仓根，于是立刻现形。现在启动脚本显式给
+`-w "$DAGSTER_HOME/workspace.yaml"`，不依赖 cwd。
+
+### 坑 27：`docker kill` 不会触发重启策略
+
+写完 `restart: unless-stopped`，`docker kill` 一下，容器死了、`RestartCount` 一直是 0 ——
+看着像策略没生效，其实是 **docker 故意的**：`kill` / `stop` 来自 API/CLI 时被记成「人为停止」
+（内部 `HasBeenManuallyStopped`），重启策略于是不生效，因为「别把我要停的东西拉起来」才是本意。
+
+想测「崩了会自己回来」，得让容器认为自己崩了：从**容器内部**给 PID 1 发 SIGTERM。
+反过来，「`docker stop` 之后不该被擅自拉起」也值得单独断一条 —— 少了它，「常驻」就变成「停不掉」。
+
+### 坑 28：slim 镜像里连 `ps` 和 `kill` 二进制都没有
+
+```
+OCI runtime exec failed: exec: "kill": executable file not found in $PATH
+```
+
+`python:3.12-slim` 只有 shell 内建的那点东西。要发信号用
+`python -c "import os, signal; os.kill(1, signal.SIGTERM)"` —— 镜像里一定有 python，
+这是最稳的。想 `ps` 就得装 procps，为了排障装一个包不值。
+
+### 坑 29：SQLMesh 默认往**当前目录**写 `logs/`，只读挂载会炸
+
+容器里代码挂成 `:ro`（容器没有理由改代码），而 `_run_plan` 的 `cwd` 是 `data-model/transforms`，
+SQLMesh 默认在那儿建 `logs/sqlmesh_<ts>.log` → 每次 plan 都在最后一步炸，错误看起来像数据问题。
+
+修法不是把挂载改成可写，而是 `--log-file-dir` 指到 `DAGSTER_HOME/sqlmesh-logs`。
+顺带解决一个老问题：那里的日志文件名只精确到秒，两进程同秒启动会撞同一个文件
+（并发取证时踩过）。
+
+### 坑 30：`DagsterRun` 上没有 `start_time`
+
+写告警取时间时 `run.start_time` 直接 `AttributeError` —— 1.13 的 `DagsterRun` 只有
+`job_name` / `status` / `tags`，时间在 **`RunRecord`** 上（`instance.get_run_records(filters=RunsFilter(...))`）。
+报错是「属性不存在」，而直觉会让人去怀疑 run 没加载，方向全错。
+
+### 坑 31：`job_ticks` 里不止有 schedule 的 tick，还有 sensor 的 —— 取「最新一条」会拿错
+
+上了失败告警之后，sensor 每 30 秒也往 `job_ticks` 写一条（`Sensor function returned an empty result`，
+状态 SKIPPED）。`verify-schedule` ④ 原本的写法是「拿 `timestamp > 开始时间` 的最新一条 tick」，
+于是经常拿到 sensor 的那条 —— SKIPPED + 空 `run_ids`，红得像「schedule 坏了」。
+实际那一刻 schedule 是好的（同一批数据里就有 SUCCESS 的 tick）。
+
+修法：`AND tick_body::json->>'job_name' = 'ingest_all_hourly'`。
+和坑 23（`count(DISTINCT event_id)`）是同一类事故：**断言没把「这是谁的数据」圈定清楚**。
+
 ---
 
 ## 目录
@@ -1481,7 +1744,8 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 │   │   ├── README.md               # ← 你正在读的这份：工作区手册
 │   │   ├── Makefile                # 唯一入口（路径从自身位置推，不依赖 pwd）
 │   │   ├── requirements-dev.txt    # 工作区共用依赖，按仓分组标注
-│   │   ├── docker-compose.yml      # postgres / minio / nessie / trino
+│   │   ├── docker-compose.yml      # postgres / minio / nessie / trino + dagster-daemon（常驻）
+│   │   ├── Dockerfile.daemon       # 常驻 daemon 的镜像（只有依赖，代码是挂载的）
 │   │   ├── conf/trino/iceberg.properties   # catalog.type=rest（不是 nessie）
 │   │   ├── conf/pg/pg-init.sql     # 组件私有库：nessie / sqlmesh / dagster 库 + 两个专属角色
 │   │   ├── migrate.py              # 迁移执行器（checksum 防改历史）
@@ -1495,7 +1759,9 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 │   ├── orchestration/              # 编排层：Dagster asset 定义
 │   │   ├── dagster.yaml            # DAGSTER_HOME 的唯一一份配置：run storage = PG + 并发 1
 │   │   ├── workspace.yaml          # daemon 靠它找到代码位置（缺了会静默什么都不做）
-│   │   ├── definitions.py          # 每源一个 raw_<source>；按契约扇入 bronze；含每小时 schedule
+│   │   ├── definitions.py          # 每源一个 raw_<source>；按契约扇入 bronze；含 schedule + 重试
+│   │   ├── alerts.py               # 失败告警：取数 / 投递两个纯函数（sensor 只是壳）
+│   │   ├── run-daemon.sh           # 常驻 daemon 的启动入口（容器的 CMD，也是排障入口）
 │   │   ├── daemon_status.py        # 调度活着没：查 PG 的心跳与 tick（不看进程名）
 │   │   └── run.py                  # 命令行跑一次某源的链（比 dagster CLI 快两个数量级）
 │   └── verify/
@@ -1505,6 +1771,8 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 │       ├── m8_state_backend.py     # DoD：state 介质 / 跨进程记忆 / 双向权限边界 / 不混库
 │       ├── m9_run_storage.py       # DoD：run storage 介质 / 进库 / 本地记忆退休 / 四向权限
 │       ├── m10_schedule.py         # DoD：定时真会跑（心跳 / tick / run / asset 集合 / 不改坏数据）
+│       ├── m11_retry_alert.py      # DoD：失败之后（重试真发生 / 产告警 / 成功不产 / webhook 真发出）
+│       ├── m12_daemon_persist.py   # DoD：常驻真常驻（打死自动回来 / 人为停不擅自起来）
 │       └── race_probe.py           # 不是 DoD：并发取证（多个 plan 同时跑会怎样）
 └── data-model/        (git)
     ├── contracts/data/
@@ -1582,7 +1850,13 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
    都不在本地）现在都齐了；**并发量过了**，见「并发：量过了」，结论是一部分人报错、不是静默坏掉；
 8. ~~**silver for ticket**~~ —— **已做（2026-12-03）**：见第 3 条；
    ~~**调度**~~ —— 见第 4 条；
-   **新冒出来的两条**：① `dagster` 的 run 失败没有重试也没有通知（`RetryPolicy` + 告警）；
-   ② compute log 还写本地 `.dagster/storage/<run_id>/`，要不要进 S3 是个产品决定；
-9. **tag 清理约定**：`release_*` 长期保留、`pre_rollback_*` 90 天、`seed_*.<batch>.*`
+   ~~**run 失败没重试没通知**~~ —— **已做（2026-12-04）**：三类 asset 挂 `RetryPolicy`，
+   失败写告警文件、可推 webhook。见「失败之后：重试与告警」；
+   ~~**daemon 只在想起来时活着**~~ —— **已做（2026-12-04）**：容器化 + `restart: unless-stopped`，
+   从容器内部打死进程能自己回来。见「常驻：daemon 不能靠记性」；
+   **还剩一条**：compute log 还写本地（容器里是命名卷），要不要进 S3 是个产品决定；
+9. **告警真的推出去**：现在通道是通的、格式也对了（`text` / `wecom` / `feishu`），
+   但**还没有配任何真实 webhook** —— `CONTEXTA_ALERT_WEBHOOK` 是空的，告警只落文件。
+   要真收到，得有一群人愿意被打扰：那是团队约定，不是代码问题；
+10. **tag 清理约定**：`release_*` 长期保留、`pre_rollback_*` 90 天、`seed_*.<batch>.*`
    随批次过期。tag 会堆积，现在只有 main + 几个批次 tag，还来得及定规矩。

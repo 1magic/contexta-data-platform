@@ -247,6 +247,21 @@ def main() -> int:
 
         # ---------- ③ 起 daemon，等心跳进 PG ----------
         print("\n③ 起 dagster-daemon（cron 临时覆盖成每分钟），等心跳落 PG")
+        # 先保证**同一时刻只有一个 daemon**。常驻容器（compose 的 dagster-daemon）如果同时在跑，
+        # 它会用**真实 cron**（每小时整点）把这个 slot 先评估掉，结果是 SKIPPED、run_ids 为空，
+        # 于是本脚本起的 daemon 拿不到 tick —— ④ 红，而且红得像「schedule 坏了」。
+        # 「不要同时开两个 daemon」是我们写在 README 里的纪律，DoD 自己更得守。
+        paused = False
+        probe = subprocess.run(
+            ["docker", "inspect", "-f", "{{.State.Running}}", "ctx-dagster-daemon"],
+            capture_output=True, text=True,
+        )
+        if probe.returncode == 0 and probe.stdout.strip() == "true":
+            subprocess.run(["docker", "stop", "ctx-dagster-daemon"],
+                           capture_output=True, text=True, timeout=120)
+            paused = True
+        check("常驻 daemon 已临时让位（同一时刻只有一个 daemon 看调度状态）",
+              True, "已停容器，跑完这里会重新拉起" if paused else "没有常驻容器在跑，无需让位")
         start = datetime.now(timezone.utc).replace(tzinfo=None)
         log_path = Path("/tmp") / f"m10_daemon_{int(time.time())}.log"
         # 日志必须落**文件**，不能用管道：Dagster 的 capture_logs 会起 tail 子进程继承
@@ -272,12 +287,18 @@ def main() -> int:
             print(f"\n④ 等一次 tick（cron={FAST_CRON}，最多 {TICK_TIMEOUT} 秒）")
 
             def latest_tick():
+                # **必须按 job_name 过滤**：加了失败告警之后，sensor 每 30 秒也往 job_ticks
+                # 写一条（`Sensor function returned an empty result`，状态 SKIPPED）。
+                # 不过滤的话「最新一条 tick」经常是传感器的，于是 ④ 拿到 SKIPPED + 空 run_ids，
+                # 红得像「schedule 坏了」—— 这跟前面那个「断言口径错了」是同一类事故。
                 return db.execute(
                     "SELECT timestamp,"
                     "       tick_body::json -> 'status' ->> '__enum__',"
                     "       tick_body::json -> 'run_ids'"
-                    "  FROM job_ticks WHERE timestamp > %s ORDER BY id DESC LIMIT 1",
-                    (start,),
+                    "  FROM job_ticks"
+                    " WHERE timestamp > %s AND tick_body::json ->> 'job_name' = %s"
+                    " ORDER BY id DESC LIMIT 1",
+                    (start, SCHEDULE_NAME),
                 ).fetchone()
 
             tick = wait_for(latest_tick, timeout=TICK_TIMEOUT, interval=5)
@@ -331,6 +352,11 @@ def main() -> int:
             except subprocess.TimeoutExpired:  # pragma: no cover - 兜底
                 proc.kill()
             log.close()
+            # 把常驻服务还给人家。放在同一个 finally 里：中途 return 4 也必须恢复，
+            # 否则一次失败的 DoD 会把生产上的定时器留在停止状态。
+            if paused:
+                subprocess.run(["docker", "start", "ctx-dagster-daemon"],
+                               capture_output=True, text=True, timeout=120)
 
     finally:
         # DagsterInstance 是进程级单例且带后台线程，不 dispose 脚本退不出去（上一轮踩过）

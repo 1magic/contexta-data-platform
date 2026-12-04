@@ -6,15 +6,19 @@
 # 密码不进来：`{env: X}` 由 Dagster 在**加载时**从环境变量取（.env 经 Makefile 的 WITH_ENV 导出）。
 # 这不是「配置文件里写占位符」那种自欺 —— Dagster 真的支持这个语法，值根本不会落到磁盘上。
 #
-# hostname 写死 localhost：本机跑的时候是这样，将来容器里跑要改成服务名（postgres）。
-# 没做成环境变量是故意的 —— 多一个可以配错的地方，而它只有两个取值。
-
+# hostname 走环境变量而不是写死 localhost：同一份配置要同时服务
+# 宿主机上的 `make orchestrate` 和容器里的 `dagster-daemon`（容器里 localhost 是它自己，
+# 连不到宿主机的 PG）。默认值 localhost 写在 .env 里，所以「唯一一份配置」这条没破 ——
+# 破掉的是「唯一一个写死的地址」。
+#
+# 为什么不用两个 dagster.yaml：两份配置 = 两份会各自漂移的真相，这个仓已经为这条
+# 交过学费（.dagster/ 里那份 vs orchestration/ 里那份）。参数化比复制安全。
 storage:
   postgres:
     postgres_db:
       username: contexta_dagster
       password: {env: DAGSTER_DB_PASSWORD}
-      hostname: localhost
+      hostname: {env: DAGSTER_PG_HOST}
       db_name: dagster
       port: 5432
 

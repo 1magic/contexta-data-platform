@@ -1,0 +1,40 @@
+# 编排层常驻进程（dagster-daemon）的镜像。
+#
+# 为什么要有这个镜像：**daemon 得 24 小时活着**。宿主机上用 launchd 是 macOS 的正确答案，
+# 但这台机器上 launchd 域被环境限制了（launchctl bootstrap/submit 全报 EIO），
+# 而「装不上也没验过」的东西等于没有。容器这条路能装、能重启、能验证，而且
+# 项目本来就要求 docker 才能跑（PG / MinIO / Nessie / Trino 全在里面）。
+#
+# 这个镜像里**只有依赖，没有代码**：代码是 bind mount 进去的（见 docker-compose.yml）。
+# 理由和「Dagster 跑在宿主机」那条一样 —— 改一行 SQL 不该等一次镜像构建。
+# 镜像里塞代码的另一个坏处是：改了代码忘了重建，跑的是旧代码而你看不出来。
+#
+# 基础镜像用 3.12（宿主机是 3.13）：这台机器拉不到 3.13-slim —— Docker Hub 的 v2 registry
+# 一直报 Bad Gateway，本地镜像列表里只有 3.12 / 3.11。为了一行 FROM 去折腾镜像源不值得，
+# 而这几个依赖（sqlmesh / pyiceberg / pyarrow）在 3.12 上的 wheel 都是齐的。
+# 代价写清楚：容器里的解释器比宿主机低一个小版本，遇到「只有容器里才失败」的语法问题，
+# 先想这个。真要对齐，把下面这行换成 3.13-slim 并确认能拉到即可。
+
+FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# libpq5 给 psycopg2 用（SQLMesh 的 postgres 适配器硬依赖 psycopg**2**，见 requirements 里的注释）。
+# curl 留着是为了容器里能自查（compose 里没有 healthcheck 用它，但排障时很省事）。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libpq5 curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# 依赖清单来自 infra/requirements-dev.txt —— **同一份**，不另写一份容器专用清单。
+# 两份清单必然漂移，而漂移出来的缺口只会在容器里表现成 ImportError。
+COPY infra/requirements-dev.txt /tmp/requirements-dev.txt
+RUN pip install -r /tmp/requirements-dev.txt
+
+WORKDIR /ctx
+
+# 直接调 run-daemon.sh（和宿主机 launchd 用的是同一个脚本）：
+# 它负责 source .env、桥接 SQLMesh 的 state 密码、补 PATH、把两份配置软链进 DAGSTER_HOME。
+# 三处入口共用一份启动逻辑，正是「本地跑通了、容器里挂了」最不容易发生的形式。
+CMD ["/bin/bash", "/ctx/data-platform/orchestration/run-daemon.sh"]
