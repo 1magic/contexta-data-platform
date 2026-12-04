@@ -3579,3 +3579,21 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 21. ~~**发布控制面（B15）**~~ —— **已做**：`serve/release.py` + `ops.{release_manifest,release_pointer,eval_report}`。
     **`make release` 现在会拒绝**，理由 `no_eval_evidence` —— 这不是 bug，是它在工作。
     补出评测集之前这个项目发不出去新版本，这是刻意的（见 ADR 0006 末尾）。
+22. ~~**评测 runner（C5 / C3）**~~ —— **已做（2026-12-04）**：`serve/evaluate.py` + `data-model/evals/golden_v0.yaml`。
+    三态判分（`hit` / `miss` / **`unlabeled` 不进分母**）+ 无答案类不足 10% 拒收。
+    最有价值的实测：两个库里都不存在的问题 → 词法拒答 100% / **向量 0%** / 融合 100%。
+    **数字还没成**：6 条样本 4 条没填锚点，三个指标只有一个算得出来。
+23. ~~**请求台账 + 坏例回捞（C8 / C10）**~~ —— **已做（2026-12-04）**：`ops.{chat_log,bad_case}`（0011）+ `serve/badcase.py`。
+    核心是 `retrieval` 快照：回放不是「再答一遍」，而是把 chunk_id 序列逐条比，变量减到一个（索引）。
+    三个新指标（P95 / 覆盖率 / 成本）的取数源就是它。**流量还没成**：`origin=api` 现在 n=1。
+24. ~~**回归门（C11）**~~ —— **已做（2026-12-04）**：`serve/eval_gate.py` + `data-model/evals/gate.yaml`。
+    **`make gate` 现在返回 3**（没法比）—— 因为金标集没标注，核心指标是 null。
+    按 ADR 0008-D2，「核心指标不可比」时不降级成 pass。这是实话，不是故障。
+25. ~~**埋点（C9）**~~ —— **已做（2026-12-04）**：`serve/tracing.py` + `verify/m22_trace_spans.py`。
+    三段 span 结构成立，业务 trace_id 与 OTel trace_id 并存。
+    **span 现在会被丢弃**（没装 exporter、没有 collector），这一层目前只把结构定下来。
+26. **P2 剩下的三件，都不是「再写点代码」能推进的**：
+    **B13（rerank 对比）/ B16（错误码 top5 ≥90%）** 等人标注 —— 没有金标集，任何 rerank 的
+    「提升了 X%」都是噪声；**C6（CI 双流水线）** 要 GitHub Actions 真跑一次才算验过，
+    本地写完只能保证 YAML 语法对；**C7（`make gate g1`）** 和现在的 `make verify` 高度重叠，
+    做之前要先想清楚它到底多提供什么。
