@@ -55,6 +55,11 @@ DATA_MODEL = CTX / "data-model"
 COMPOSE = PLATFORM / "infra" / "docker-compose.yml"
 DAEMON_BIN = Path(sys.executable).parent / "dagster-daemon"
 
+# 索引那一组要 import serve.lexical_index（它住在 PLATFORM 根下的包）。
+# 其余 DoD 脚本都做同样的注入，这里的差异只是「本脚本以前不需要跨包读」。
+if str(PLATFORM) not in sys.path:
+    sys.path.insert(0, str(PLATFORM))
+
 SCHEDULE_NAME = "ingest_all_hourly"
 JOB_NAME = "ingest_all"
 EXPECTED_CRON = "0 * * * *"
@@ -71,6 +76,10 @@ EXPECTED_ASSETS = {
     "silver_doc_object", "silver_ticket_current",
     # 解析与切片：只有文档链路有（工单是事件流，没有正文）
     "parse_doc_asset", "silver_doc_chunk",
+    # 索引：挂在链尾、**全局一个**（不按契约拆 —— idx.index_release 上那条
+    # 「同时只有一个 ready」的唯一约束就是全局语义，拆开会让两批索引互相顶替）。
+    # 2026-12-04 加，红了就该这样红。
+    "build_lexical_index",
 }
 # 探针源不该进定时任务（它装的是 m4/m5/m6 写进去的测试对象）
 MUST_NOT_RUN = {"raw_seed_verify"}
@@ -359,6 +368,28 @@ def main() -> int:
                   f"缺 {sorted(EXPECTED_ASSETS - materialized)} / 多 {sorted(materialized - EXPECTED_ASSETS)}")
             check("探针源没被定时任务碰：raw_seed_verify 没物化",
                   not (materialized & MUST_NOT_RUN), "")
+
+            # ── 索引：接进链的真正理由不是「省一次手动跑」，是「配对别过期」──
+            # idx.index_release.data_release_id 钉的是构建时的 Nessie commit。
+            # 语料变了而索引没重建时，服务照样答得好好的，只是答的是**旧版本**内容 ——
+            # 不报错、不降级、无从发现。所以这里断言的是配对，不是「跑过」。
+            try:
+                from serve import lexical_index as _lx
+
+                current_commit = _lx.data_release()
+                with _lx.pg_conn() as pconn:
+                    row = pconn.execute(
+                        "SELECT index_release_id, data_release_id, chunk_count "
+                        "FROM idx.index_release WHERE state = 'ready'"
+                    ).fetchone()
+                ready = dict(zip(("rid", "commit", "chunks"), row)) if row else None
+                check("定时 run 之后索引仍有 ready 批次（没被这次 run 弄挂）",
+                      ready is not None, str(ready))
+                check("ready 批次的 data_release_id == 当前 Nessie main（配对没过期）",
+                      bool(ready) and ready["commit"] == current_commit,
+                      f"索引钉 {(ready or {}).get('commit', '')[:12]} / 当前 {current_commit[:12]}")
+            except Exception as e:  # noqa: BLE001 - 查不了就当这一组失败，别吞
+                check("索引配对可查（PG + Nessie 都通）", False, f"{type(e).__name__}: {e}")
         finally:
             proc.terminate()
             try:

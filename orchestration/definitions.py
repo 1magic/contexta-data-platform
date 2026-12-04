@@ -9,6 +9,9 @@
     raw_seed_s3_apac  ┐
     raw_seed_s3_emea  ├─▶ bronze_doc_asset ─▶ silver_doc_object ─▶ parse_doc_asset ─▶ silver_doc_chunk
     raw_seed_verify   ┘        （契约 doc_asset）      ← 探针源，不进定时任务
+                                                              │
+                                                              ▼
+                                                    build_lexical_index（PG，全局一个）
 
     raw_seed_ticket_apac ┐
                          ├─▶ bronze_ticket_event ─▶ silver_ticket_current
@@ -24,6 +27,10 @@
     （和 raw 对 bronze 是同一个问题）。没人 restate，它就一直停在旧切法上。
 
 两条都比「跑一次命令」多一个「什么时候该跑」的判断，所以归编排层。数据加工本身仍归 data-model。
+
+`build_lexical_index` 是第三种情况：它不需要判断「什么时候该跑」（`build()` 自己幂等，语料没变就空转），
+**但必须跟着数据走**。理由是配对会静默过期 —— 索引批次钉着构建时的 Nessie commit，
+语料变了而索引没重建时，服务照样答得好好的，只是答的是旧版本内容。不报错、不降级、无从发现。
 
 上一版是**一个** `raw_doc_asset` 加上一个 `source` 配置项。能跑，但控制面上是瞎的：
 UI 里看到的是「同一个 asset 被物化了 12 次」，分不出哪个源跑过、哪天跑过；
@@ -141,7 +148,13 @@ from parse import run as parse_run  # noqa: E402
 if str(HERE.parent) not in sys.path:
     sys.path.insert(0, str(HERE.parent))
 
+# serve/ 在 PLATFORM 根下（不是 orchestration 里）。索引构建放在编排链上之后，
+# 这里要 import 它 —— 同一条规则：路径从本文件推，不依赖 pwd 和 PYTHONPATH。
+if str(PLATFORM) not in sys.path:
+    sys.path.insert(0, str(PLATFORM))
+
 from alerts import deliver, from_instance  # noqa: E402
+from serve import lexical_index as lx  # noqa: E402
 
 # SQLMesh 用同一个解释器启动，别去 PATH 里捞：Dagster 可能跑在别的 shell 环境里，
 # PATH 里那个 sqlmesh 未必是 .venv 里这个（版本不同 = state 不兼容 = 全量重建）。
@@ -704,6 +717,70 @@ CHUNK_ASSETS = {
 }
 
 
+# --------------------------------------------------- 索引（全局一个，不按契约拆）
+
+def _make_lexical_index_asset(chunk_asset_names: list[str]):
+    """silver.doc_chunk → idx.chunk_lexical（PG）。**一个 asset 覆盖全库，不按契约拆。**
+
+    为什么不拆：索引是「整个语料的一份快照」，不是「某个契约的索引」。
+    `idx.index_release` 上那条「同时只有一个 ready」的唯一约束，写的就是全局语义 ——
+    按契约拆成两个 asset，它们会互相顶替对方的 ready 批次，直接把索引打回退。
+
+    ── 既然 `build()` 自己幂等，为什么还要挂在链上而不是手动跑 ──
+    手动跑的问题不是麻烦，是**配对会静默过期**：`data_release_id` 钉的是构建时的
+    Nessie commit，语料变了而没人重建索引时，服务照样答得好好的，只是答的是**旧版本**的
+    内容 —— 不报错、不降级、无从发现。挂在链上不会有这个问题，因为它跟着 chunk 走。
+
+    而 `build()` 空转的成本是「从 Trino 读一遍 chunk 行 + 算个哈希」，两秒级。
+    在这里再猜一次「chunk 有没有变」既省不下这两秒，又会在猜错时静默漏建 ——
+    和 parse asset 同一个判断：**把判断交给它自己，比在编排层猜更可靠。**
+    """
+
+    @asset(
+        name="build_lexical_index",
+        group_name="serve",
+        compute_kind="python",
+        deps=[AssetKey(n) for n in chunk_asset_names],
+        retry_policy=RETRY_POLICY,
+    )
+    def _index(context: AssetExecutionContext) -> dict:
+        try:
+            result = lx.build()
+        except Exception as e:  # noqa: BLE001 - 索引建不出来必须让人看见
+            raise Failure(description=f"索引构建失败：{type(e).__name__}: {e}") from e
+
+        context.add_output_metadata(
+            {
+                "state": result.state,
+                "release_id": result.release_id,
+                "data_release_id": result.data_release_id[:16] + "…" if result.data_release_id else "",
+                "chunk_count": result.chunk_count,
+                "superseded": ",".join(result.superseded) if result.superseded else "",
+                "reason": result.reason,
+            }
+        )
+        if result.state == "failed":
+            # build() 用返回值表达失败（它自己会 rollback），这里把它升级成 asset 失败：
+            # 一个「跑完了但索引是坏的」的绿点，比红色难查得多。
+            raise Failure(description=f"索引构建失败：{result.reason}")
+        context.log.info(f"索引：{result.summary()}")
+        return {
+            "state": result.state,
+            "release_id": result.release_id,
+            "chunk_count": result.chunk_count,
+        }
+
+    return _index
+
+
+LEXICAL_INDEX_ASSET = (
+    _make_lexical_index_asset([name for name in (c.replace(".", "_") for c in
+                                                 (CONTRACTS[k]["chunks"] for k in CHUNK_ASSETS))])
+    if CHUNK_ASSETS
+    else None
+)
+
+
 def chain_for(source_id: str) -> list:
     """某个源这一条链的 asset 列表：raw → bronze → (silver) → (parse) → (chunk)。
 
@@ -743,6 +820,7 @@ _ALL = [
     *SILVER_ASSETS.values(),
     *PARSE_ASSETS.values(),
     *CHUNK_ASSETS.values(),
+    *([LEXICAL_INDEX_ASSET] if LEXICAL_INDEX_ASSET else []),
 ]
 
 

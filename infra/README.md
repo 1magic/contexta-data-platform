@@ -110,7 +110,7 @@ make refs-log N=20  # 最近 20 个 commit（message 里能看出是哪张表被
 make tag NAME=xxx   # 打 tag —— 回滚前、发版时、想回看某一点时
 make rollback HASH=xxx YES=1   # ⚠️ 分支级回退，该分支上所有表一起回去
 
-make verify         # 十七项 DoD 一起跑（pg / raw / ingest / bronze / silver / 解析切片 / 证据锚点 / 词法索引 / 编排 / 多源 / 加表 / 工单事实表 / state / run storage / 调度 / 重试告警 / 常驻）
+make verify         # 十八项 DoD 一起跑（pg / raw / ingest / bronze / silver / 解析切片 / 证据锚点 / 词法索引 / RAG 骨架 / 编排 / 多源 / 加表 / 工单事实表 / state / run storage / 调度 / 重试告警 / 常驻）
 ```
 
 ---
@@ -1642,6 +1642,36 @@ DoD 里最硬的一条断言是：**两次响应的 `executed_at` 逐字节相�
 
 ---
 
+### 索引接进链了 —— 理由不是「省一次手动跑」
+
+`build_lexical_index` 现在是 `ingest_all` 的最后一节，挂在 `silver_doc_chunk` 下游。
+它自己幂等（语料没变就空转，两秒），所以接进去**省不下多少时间**。
+
+真正的理由是另一件事：**配对会静默过期。**
+
+`idx.index_release.data_release_id` 钉的是构建时的 Nessie commit。手动跑的时候，
+「今天改了一批文档、忘了重建索引」的后果是：服务照样答得好，只是答的是**旧版本**的内容。
+它不报错、不降级、日志里什么都没有。等到某天有人发现「这段文档明明改了」，
+没人会想到去查索引批次。
+
+接在链上就没有这个窗口 —— 它跟着 chunk 走。
+
+两个设计细节：
+
+- **全局一个 asset，不按契约拆**。`idx.index_release` 上那条「同时只有一个 ready」的
+  唯一约束写的就是全局语义。按契约拆成两个 asset，它们会互相顶替对方的 ready 批次，
+  直接把索引打回退。
+- **不进单源链**（`chain_for` 里没有它）。单源 run 是「只重跑这个源」，索引是全局快照，
+  混进去会让「重跑一个源」变成「重建整个索引」。单源 run 之后索引会滞后，
+  下一次定时补上 —— 这个滞后是**已知且可见**的，比混进去造成的越界好。
+
+m10 为此加了两条断言：run 之后仍有一个 ready 批次，且它的 `data_release_id`
+**等于当前 Nessie main**。断言的是配对，不是「跑过」——「跑过」用 tick 的 SUCCESS 就能证明，
+而那恰恰证明不了配对。
+
+---
+
+
 ## 四十八个坑（都踩过了，别再踩第二遍）
 
 
@@ -2576,9 +2606,11 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     ② **校验做不了就拒答**（Trino 挂 → `anchor_check_unavailable`，不放行）；
     ③ **幂等是唯一约束不是日志**（`INSERT ... ON CONFLICT` 抢，不「先查再写」）。见 ADR 0004。
     **P1 的三段（解析切片 / 索引 / RAG）到此齐了**，剩下的都是 P2：
-15. **索引还没进定时任务**：现在是 `make index` 手动跑。接进 Dagster 之后，
-    `silver_doc_chunk` 有新行才建索引，否则空转（`build()` 已经是幂等的，接进去只是加一条边）。
-    不着急接的理由：P1 要证的是通路，而手动跑一次只要 2 秒；接进调度的收益在 P2 语料变多之后才明显。
+15. ~~**索引还没进定时任务**~~ —— **已做（2026-12-04）**：`build_lexical_index` 挂在
+    `silver_doc_chunk` 下游，全局一个 asset（不按契约拆 —— `ready` 唯一约束是全局语义）。
+    接它的理由不是省事，是**配对会静默过期**：索引批次钉着 Nessie commit，
+    手动跑的时候「改完文档忘了重建索引」不会报错，只会答旧内容。
+    m10 加了两条断言：run 之后仍有 ready 批次，且 `data_release_id == 当前 Nessie main`。
 16. **索引批次会累积**：现在 `superseded` 的批次全留（回滚要用）。触发条件是「批次 > 10 或占用 > 1GB」，
     届时定「保留最近 N 批 + 最近一个 ready」，见 ADR 0003「未决」第 2 条。
 17. **向量路（M3）**：`idx.chunk_embedding` 还没建，`/rag/search` 现在只有词法单路。
