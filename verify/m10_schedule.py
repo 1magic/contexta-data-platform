@@ -62,11 +62,15 @@ EXPECTED_CRON = "0 * * * *"
 # 期望被物化的 asset —— **手写在这里，不从 definitions 推**。
 # 从模块里读同一个常量来对比自己，是循环论证；这里写的是「我认为定时该跑什么」，
 # 模块变了而我没改这里，⑤ 会红，那正是要的。
+# 2026-12-04：加了解析与切片两节（parse_doc_asset / silver_doc_chunk），
+# 这里红了两次 —— 一次因为编排真加了资产，一次因为加完没同步这份清单。两次都红得对。
 EXPECTED_ASSETS = {
     "raw_seed_s3_apac", "raw_seed_s3_emea",
     "raw_seed_ticket_apac", "raw_seed_ticket_emea",
     "bronze_doc_asset", "bronze_ticket_event",
     "silver_doc_object", "silver_ticket_current",
+    # 解析与切片：只有文档链路有（工单是事件流，没有正文）
+    "parse_doc_asset", "silver_doc_chunk",
 }
 # 探针源不该进定时任务（它装的是 m4/m5/m6 写进去的测试对象）
 MUST_NOT_RUN = {"raw_seed_verify"}
