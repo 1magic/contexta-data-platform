@@ -79,7 +79,7 @@ EXPECTED_ASSETS = {
     # 索引：挂在链尾、**全局一个**（不按契约拆 —— idx.index_release 上那条
     # 「同时只有一个 ready」的唯一约束就是全局语义，拆开会让两批索引互相顶替）。
     # 2026-12-04 加，红了就该这样红。
-    "build_lexical_index",
+    "build_index",
 }
 # 探针源不该进定时任务（它装的是 m4/m5/m6 写进去的测试对象）
 MUST_NOT_RUN = {"raw_seed_verify"}

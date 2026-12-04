@@ -1,0 +1,600 @@
+"""DoD：向量索引（计划 B4 的第二张表 / B6 的向量那一半）。
+
+B4 要求「两张索引表」，`0007` 只建了词法那张。这张表补上之后，
+最容易被糊弄过去的地方全在**「索引建出来了」和「索引真的在工作」之间**：
+
+  ① 形状要真对 —— 维度必须是 1024（不是「有个 vector 列就行」）、
+     HNSW 的方法名和 m / ef_construction 必须是计划定的值。
+     写错这两个参数不会报错，只会让召回率悄悄掉，而召回率没人日常监控。
+  ② 两路必须对齐 —— 词法 194 行、向量 194 行，但指向 193 个 chunk 也能通过行数检查。
+     所以查的是**对称差**：两边的 chunk_id 集合必须一模一样。
+  ③ **同进程确定性** —— 同一段文本编码两次逐字节相同。
+     这条太容易过，而它**测不出**真正的问题（见 ④）。
+  ④ **跨进程确定性** —— 两个不同 `PYTHONHASHSEED` 的进程编码同一段文本，
+     必须得到逐字节相同的向量。这条是本文件里最值钱的一条：
+     用 Python 内置 `hash()` 实现特征哈希时，① 全绿、③ 全绿、跑两次构建也看不出问题，
+     只有这一条会红。而它的后果是「同一份语料重建出两批不同的向量」，
+     表现为 B14「重建后结果不一致」偶尔红、偶尔绿，查起来像见了鬼。
+  ⑤ **判别力** —— 相近文本的余弦必须高于无关文本。同时要**承认它的弱项**：
+     同码不同写法（E-1042 / E1042）的相似度，必须高于不同码（E-1042 / E-1043），
+     但两者都远高于「无关」—— 这说明它是**字面**相似而不是语义相似，
+     也正好印证计划 §4.5「向量对标识符是弱项，所以词法不是补充，是另一半」。
+  ⑥ 检索可用且有序 —— 分数落在 [-1, 1]、降序、top-1 确实和查询相关。
+  ⑦ **可重建**（B14 的一半）—— 强制重建后批次号不变，且同一条 chunk 的向量
+     逐字节相同。批次号变了说明哈希里混进了时间戳/uuid；向量变了说明编码不确定。
+  ⑧ **换模型 = 新批次**（计划 §4.5 的硬要求）—— 用另一个编码器建批，
+     批次号必须不同，旧批次必须变成 superseded。否则「换了模型」这句话在库里没有痕迹，
+     而服务会继续用旧向量、却显示新模型名。
+  ⑨ **容量基线**（B4 明确要求的交付物）—— 灌 1 万条，打印插入耗时与查询耗时，
+     并用 EXPLAIN 确认**这个规模下 HNSW 真的被规划器选中**。
+     这一条同时诚实地回答一个当前规模回答不了的问题：194 行时规划器根本不走 HNSW
+     （成本估算让它选了 btree + 排序），所以「HNSW 好用」在这个语料上无法被证明 ——
+     只能用 1 万条的基准表来证明「它在这个维度与规模下是可用的」。
+  ⑩ 权限边界 —— `contexta_model` 对两张 idx 表零授权（新增 idx 表最容易手滑 GRANT）。
+
+退出码：
+  0  全过
+  3  环境没起来（PG / Trino / 索引没建）
+  4  有条目没通过
+  5  链路执行失败（造数 / 清理报错）
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import struct
+import subprocess
+import sys
+import time
+
+PLATFORM = __import__("pathlib").Path(__file__).resolve().parents[1]
+CTX = PLATFORM.parent
+for p in (str(PLATFORM), str(CTX / "data-model")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from serve import lexical_index as lx  # noqa: E402
+from serve import vector_index as vx  # noqa: E402
+from serve.embedding import EMBEDDING_DIM, HashEmbedder, get_embedder  # noqa: E402
+
+BENCH_ROWS = 10_000
+
+results: list[tuple[str, bool, str]] = []
+
+
+def check(label: str, ok: bool, detail: str = "") -> bool:
+    results.append((label, ok, detail))
+    print(f"  {'PASS' if ok else 'FAIL'}  {label}" + (f"\n        {detail}" if detail else ""))
+    return ok
+
+
+def vec_digest(vec: list[float]) -> str:
+    """向量的**逐字节**指纹。
+
+    用 struct 打包成 float64 再做哈希，而不是 `repr(vec)`：
+    repr 会受浮点格式化精度影响，而 `0.1` 和 `0.10000000000000001`
+    在数学上同一个数，repr 出来也可能是同一个串 —— 那样这个断言就测不出细微差异。
+    打包成字节是唯一没有解释空间的比较方式。
+    16 位够用了：这一列全部是 [-1,1] 之间的归一化值。
+    """
+    return hashlib.sha256(b"".join(struct.pack("<d", v) for v in vec)).hexdigest()[:16]
+
+
+def cosine(a: list[float], b: list[float]) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+def pg() -> "object":
+    return lx.pg_conn()
+
+
+def _real_chunk_count(conn) -> int:
+    row = conn.execute(
+        "SELECT chunk_count FROM idx.index_release WHERE state = 'ready'"
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
+# ---------------------------------------------------------------- ① 形状
+
+
+def group_shape() -> bool:
+    print("\n① 表与索引的形状（维度 / HNSW 参数，写错了不报错只是变慢变差）")
+    with pg() as conn:
+        exists = conn.execute(
+            "SELECT to_regclass('idx.chunk_embedding') IS NOT NULL"
+        ).fetchone()[0]
+        if not check("idx.chunk_embedding 存在", exists):
+            return False
+
+        dim = conn.execute(
+            "SELECT atttypmod FROM pg_attribute "
+            "WHERE attrelid = 'idx.chunk_embedding'::regclass AND attname = 'vec'"
+        ).fetchone()[0]
+        check(
+            f"vec 维度 = {EMBEDDING_DIM}（实际 {dim}）",
+            dim == EMBEDDING_DIM,
+            "" if dim == EMBEDDING_DIM else "维度与 embedding.EMBEDDING_DIM 不一致，插入会失败",
+        )
+
+        am, valid = conn.execute(
+            "SELECT am.amname, i.indisvalid FROM pg_index i "
+            "JOIN pg_class c ON c.oid = i.indexrelid "
+            "JOIN pg_am am ON am.oid = c.relam "
+            "WHERE c.relname = 'chunk_embedding_hnsw'"
+        ).fetchone()
+        check("索引用的是 hnsw 而不是 btree/ivfflat", am == "hnsw", f"实际 {am}")
+        check("索引有效（不是 INVALID，建索引中途失败会留下这种）", bool(valid))
+
+        opts = conn.execute(
+            "SELECT reloptions FROM pg_class WHERE relname = 'chunk_embedding_hnsw'"
+        ).fetchone()[0] or []
+        want = {"m=16", "ef_construction=64"}
+        got = set(opts)
+        check(
+            "HNSW 参数 m=16 / ef_construction=64（计划 §4.5 定的值）",
+            want.issubset(got),
+            f"实际 {sorted(got)}",
+        )
+    return True
+
+
+# ---------------------------------------------------------------- ② 两路对齐
+
+
+def group_pairing() -> bool:
+    print("\n② 两路对齐（行数相同不代表指向同一批块，查的是对称差）")
+    with pg() as conn:
+        rid = lx.current_ready(conn) if hasattr(lx, "current_ready") else conn.execute(
+            "SELECT index_release_id FROM idx.index_release WHERE state = 'ready'"
+        ).fetchone()
+        rid = rid[0] if isinstance(rid, tuple) else rid
+        if not check("存在 ready 批次", bool(rid), "先跑 make index"):
+            return False
+
+        lex_n, vec_n = conn.execute(
+            "SELECT (SELECT count(*) FROM idx.chunk_lexical   WHERE index_release_id = %s),"
+            "       (SELECT count(*) FROM idx.chunk_embedding WHERE index_release_id = %s)",
+            (rid, rid),
+        ).fetchone()
+        check(f"两路行数相同（词法 {lex_n} / 向量 {vec_n}）", lex_n == vec_n and lex_n > 0)
+
+        diff = conn.execute(
+            """
+            SELECT count(*) FROM (
+                (SELECT chunk_id FROM idx.chunk_lexical   WHERE index_release_id = %(r)s
+                 EXCEPT
+                 SELECT chunk_id FROM idx.chunk_embedding WHERE index_release_id = %(r)s)
+                UNION ALL
+                (SELECT chunk_id FROM idx.chunk_embedding WHERE index_release_id = %(r)s
+                 EXCEPT
+                 SELECT chunk_id FROM idx.chunk_lexical   WHERE index_release_id = %(r)s)
+            ) t
+            """,
+            {"r": rid},
+        ).fetchone()[0]
+        check(
+            "两路指向完全相同的 chunk 集合（对称差为空）",
+            diff == 0,
+            "" if diff == 0 else f"{diff} 个块只在其中一侧 —— 融合时会各说各话",
+        )
+
+        # 批次上记的模型名要和行上记的对得上。对不上说明「有人手工 UPDATE 过」
+        # 或者「build 中途换过模型」，两种都是 B14 里最难查的成因。
+        row_model, rel_model = conn.execute(
+            "SELECT (SELECT DISTINCT embedding_model FROM idx.chunk_embedding "
+            "         WHERE index_release_id = %s),"
+            "       (SELECT embedding_model FROM idx.index_release WHERE index_release_id = %s)",
+            (rid, rid),
+        ).fetchone()
+        check(
+            "行上的模型名唯一，且与批次记录一致",
+            row_model is not None and row_model == rel_model,
+            f"行 {row_model!r} / 批次 {rel_model!r}",
+        )
+    return True
+
+
+# ---------------------------------------------------------------- ③④ 确定性
+
+
+def group_determinism() -> None:
+    print("\n③ 同进程确定性（容易过，但测不出真正的问题）")
+    emb = get_embedder()
+    text = "重启网关的步骤：先摘流量，再重启进程，最后回放积压消息"
+    a, b = emb.encode_one(text), emb.encode_one(text)
+    check("同一段文本编码两次，逐字节相同", vec_digest(a) == vec_digest(b))
+    check(
+        "向量已 L2 归一化（模长 ≈ 1）",
+        abs(sum(v * v for v in a) ** 0.5 - 1.0) < 1e-9,
+        f"模长 {sum(v * v for v in a) ** 0.5:.12f}",
+    )
+    empty = emb.encode_one("")
+    check(
+        "空文本得到非零向量（零向量会让余弦的分母为零 → NaN 排在最前）",
+        any(v != 0 for v in empty),
+    )
+
+    print("\n④ 跨进程确定性（同一种子不同时，必须一致 —— 这条才抓得住 hash() 随机化）")
+    snippet = (
+        "import sys, hashlib, struct;"
+        f"sys.path.insert(0, {str(PLATFORM)!r});"
+        "from serve.embedding import get_embedder;"
+        f"v = get_embedder().encode_one({text!r});"
+        "print(hashlib.sha256(b''.join(struct.pack('<d', x) for x in v)).hexdigest()[:16])"
+    )
+    digests: dict[str, str] = {}
+    for seed in ("0", "12345"):
+        env = dict(os.environ, PYTHONHASHSEED=seed)
+        out = subprocess.run(
+            [sys.executable, "-c", snippet], capture_output=True, text=True, env=env, check=False
+        )
+        digests[seed] = (out.stdout or "").strip() or f"<失败：{out.stderr[-200:]}>"
+    same = len(set(digests.values())) == 1
+    check(
+        "两个 PYTHONHASHSEED 下向量逐字节相同（内核 hash() 会让它随机地不同）",
+        same,
+        f"seed=0 → {digests['0']} / seed=12345 → {digests['12345']}",
+    )
+    if same and digests["0"] == vec_digest(a):
+        check("子进程算出的值与父进程一致（同一个编码器，不是两套实现）", True)
+    else:
+        check(
+            "子进程算出的值与父进程一致（同一个编码器，不是两套实现）",
+            digests["0"] == vec_digest(a),
+            f"{digests['0']} vs {vec_digest(a)}",
+        )
+
+
+# ---------------------------------------------------------------- ⑤ 判别力
+
+
+def group_discrimination() -> None:
+    print("\n⑤ 判别力（它必须能分对错，也必须承认自己的弱项）")
+    emb = get_embedder()
+    base = "重启网关的步骤：先摘流量，再重启进程"
+    near = "重启网关的步骤：先摘流量再重启进程，最后回放积压"
+    far = "合同约定的付款周期是 30 天"
+
+    d_near = cosine(emb.encode_one(base), emb.encode_one(near))
+    d_far = cosine(emb.encode_one(base), emb.encode_one(far))
+    check(
+        f"相近文本 > 无关文本（{d_near:.4f} > {d_far:.4f}）",
+        d_near > d_far + 0.2,
+        "" if d_near > d_far + 0.2 else "差距太小，说明特征哈希没把字面重叠变成信号",
+    )
+    check("无关文本的相似度接近 0（有符号哈希让碰撞期望为零）", abs(d_far) < 0.15, f"{d_far:.4f}")
+
+    same_code = cosine(
+        emb.encode_one("错误 E-1042 表示鉴权失败"),
+        emb.encode_one("错误 E1042 表示鉴权失败"),
+    )
+    diff_code = cosine(
+        emb.encode_one("错误 E-1042 表示鉴权失败"),
+        emb.encode_one("错误 E-1043 表示限流"),
+    )
+    check(
+        f"同码不同写法 > 不同码（{same_code:.4f} > {diff_code:.4f}）",
+        same_code > diff_code,
+    )
+    # 这一条是「承认弱项」而不是「炫耀能力」：不同错误码之间 0.4+ 的相似度，
+    # 意味着**光靠向量分不开 E-1042 和 E-1043**。计划 §4.5 说的就是这个。
+    check(
+        f"但不同码之间仍显著相似（{diff_code:.4f} > 0.3）—— 向量对标识符是弱项，词法不是补充是另一半",
+        diff_code > 0.3,
+        "若这条失败，说明语料里标识符太稀疏，反而该质疑测试素材而不是实现",
+    )
+
+
+# ---------------------------------------------------------------- ⑥ 检索
+
+
+def group_search() -> bool:
+    print("\n⑥ 向量检索可用且有序")
+    emb = get_embedder()
+    with pg() as conn:
+        hits = vx.search(conn, vx.encode_query(emb, "重启网关"), 5)
+        if not check("向量路检索返回结果", len(hits) > 0, f"{len(hits)} 条"):
+            return False
+
+        scores = [h["score"] for h in hits]
+        check("分数降序（ORDER BY 生效）", scores == sorted(scores, reverse=True), str(scores[:3]))
+        check("分数落在 [-1, 1]（1 - 余弦距离，不是距离本身）", all(-1.001 <= s <= 1.001 for s in scores))
+        check(
+            "top-1 与查询相关（含『重启』或『网关』）",
+            any(k in hits[0]["text"] for k in ("重启", "网关")),
+            hits[0]["text"][:40],
+        )
+
+        # 返回的行必须带齐引用所需的定位信息 —— 融合之后要立刻拼引用，
+        # 少一列就得回词法表 join，而 join 那一下碰上批次切换就会挂错账。
+        need = {
+            "index_release_id", "chunk_id", "asset_id", "object_uri",
+            "anchor_id", "chunk_no", "char_start", "char_end", "text", "score",
+        }
+        missing = need - set(hits[0])
+        check("返回结构与词法路逐列一致（融合层不需要按来源分支）", not missing, f"缺 {sorted(missing)}")
+
+        rids = {h["index_release_id"] for h in hits}
+        cur = conn.execute(
+            "SELECT index_release_id FROM idx.index_release WHERE state = 'ready'"
+        ).fetchone()[0]
+        check("返回的行全部属于当前 ready 批次", rids == {cur}, f"{rids}")
+    return True
+
+
+# ---------------------------------------------------------------- ⑦ 可重建
+
+
+def group_rebuild() -> bool:
+    print("\n⑦ 可重建（B14：清空重灌后结果必须一致）")
+    with pg() as conn:
+        before = conn.execute(
+            """
+            SELECT index_release_id, chunk_id, vec::text
+              FROM idx.chunk_embedding
+             WHERE index_release_id = (SELECT index_release_id FROM idx.index_release WHERE state='ready')
+             ORDER BY chunk_id LIMIT 1
+            """
+        ).fetchone()
+    if not check("能取到当前批次的一条向量作为基准", before is not None):
+        return False
+    rid_before, chunk_before, vec_before = before
+
+    rebuilt = lx.build(force=True)
+    if not check("强制重建成功", rebuilt.state == "built", rebuilt.summary()):
+        return False
+    check(
+        "批次号不变（含时间戳/uuid 的话这里必红）",
+        rebuilt.release_id == rid_before,
+        f"{rebuilt.release_id} vs {rid_before}",
+    )
+
+    with pg() as conn:
+        after = conn.execute(
+            "SELECT vec::text FROM idx.chunk_embedding "
+            "WHERE index_release_id = %s AND chunk_id = %s",
+            (rebuilt.release_id, chunk_before),
+        ).fetchone()
+    check(
+        "同一条 chunk 的向量逐字节相同（编码过程没有不确定性）",
+        after is not None and after[0] == vec_before,
+        "" if after and after[0] == vec_before else "重建后向量变了 —— 编码器不可复现",
+    )
+    return True
+
+
+# ---------------------------------------------------------------- ⑧ 换模型 = 新批次
+
+
+class ProbeEmbedder(HashEmbedder):
+    """只用于本 DoD 的第二个编码器：名字不同、算法相同。
+
+    为什么需要它：要验证「换模型 → 新批次号」，就必须有两个模型名；
+    而引入真模型要联网、要烧额度。名字不同是这件事的**全部充分条件** ——
+    批次号哈希的是名字，不是向量内容。算法相同反而更干净：
+    如果两批的批次号相同，那一定是名字没进哈希，而不是「模型碰巧算出一样的向量」。
+    """
+
+    name = "mock-hash-probe-v1"
+
+
+def group_model_switch() -> None:
+    print("\n⑧ 换模型 = 新批次（计划 §4.5：换 embedding 是一次完整发布，不能新旧混用）")
+    normal = get_embedder()
+    with pg() as conn:
+        rid_normal = conn.execute(
+            "SELECT index_release_id FROM idx.index_release WHERE state = 'ready'"
+        ).fetchone()[0]
+
+    probe = ProbeEmbedder()
+    switched = lx.build(embedder=probe)
+    try:
+        check("换成另一个编码器后构建成功", switched.state in ("built", "skipped"), switched.summary())
+        check(
+            "批次号变了（模型名进了哈希）",
+            switched.release_id != rid_normal,
+            f"{switched.release_id} vs {rid_normal}",
+        )
+        with pg() as conn:
+            ready = conn.execute(
+                "SELECT index_release_id, embedding_model FROM idx.index_release WHERE state='ready'"
+            ).fetchone()
+            old_state = conn.execute(
+                "SELECT state FROM idx.index_release WHERE index_release_id = %s", (rid_normal,)
+            ).fetchone()
+            check(
+                "当前 ready 就是新模型那一批，且记的模型名正确",
+                ready == (switched.release_id, probe.name),
+                str(ready),
+            )
+            check(
+                "旧批次变成 superseded（不是被删掉 —— 回滚要用）",
+                old_state is not None and old_state[0] == "superseded",
+                str(old_state),
+            )
+            still = conn.execute(
+                "SELECT count(*) FROM idx.chunk_lexical WHERE index_release_id = %s", (rid_normal,)
+            ).fetchone()[0]
+            check("旧批次的词法行还在（回滚时数据不需要重建）", still > 0, f"{still} 行")
+    finally:
+        # 无论上面哪一条红了，都要把服务恢复到正常模型那一批 ——
+        # 一个 DoD 把环境改成 probe 批次就走人，下一次 make verify 会以为是数据坏了。
+        back = lx.build(force=True, embedder=normal)
+        print(f"        （已恢复：{back.summary()}）")
+
+
+# ---------------------------------------------------------------- ⑨ 容量基线
+
+
+def group_capacity() -> None:
+    """B4 的交付物：「灌 1 万条打印耗时——这个数字就是后面容量估算的基线」。
+
+    用临时表而不是往真表里塞：真表塞了 1 万条假向量之后，「两路对齐」那一组
+    会因为词法侧只有 194 行而变红 —— 于是 DoD 自己把自己的前提弄坏了。
+    临时表测完就 DROP，它测的是**索引本身的性能**，不是数据。
+
+    这一组也顺带回答一个当前规模回答不了的问题：194 行时规划器根本不走 HNSW
+    （成本估算选了 btree + 排序）。所以「HNSW 好不好用」在这个语料上无法证明，
+    只能证明「它在这个维度、这个规模下会被选中且跑得动」。
+    """
+    print(f"\n⑨ 容量基线（灌 {BENCH_ROWS} 条 —— B4 要求的数字，同时证明这个规模下 HNSW 会被选中）")
+    table = "idx._bench_vec"
+    with pg() as conn:
+        try:
+            conn.execute(f"DROP TABLE IF EXISTS {table}")
+            conn.execute(
+                f"CREATE UNLOGGED TABLE {table} ("
+                "  id integer PRIMARY KEY,"
+                f"  vec vector({EMBEDDING_DIM}) NOT NULL)"
+            )
+
+            # 造确定性数据（不用 random：随机种子变了，每次基线数字就不可比）。
+            # 用带符号的稀疏向量，形状接近真实 embedding（大部分维度接近零）。
+            def bench_vec(i: int) -> str:
+                d = hashlib.blake2b(str(i).encode(), digest_size=64).digest()
+                vals = [0.0] * EMBEDDING_DIM
+                for j in range(0, 64, 2):
+                    idx = int.from_bytes(d[j : j + 2], "big") % EMBEDDING_DIM
+                    vals[idx] = 1.0 if d[j] & 1 else -1.0
+                norm = sum(v * v for v in vals) ** 0.5 or 1.0
+                return "[" + ",".join(f"{v / norm:.5f}" for v in vals) + "]"
+
+            t0 = time.perf_counter()
+            with conn.cursor() as cur, cur.copy(
+                f"COPY {table} (id, vec) FROM STDIN"
+            ) as copy:
+                for i in range(BENCH_ROWS):
+                    copy.write_row((i, bench_vec(i)))
+            insert_ms = (time.perf_counter() - t0) * 1000
+
+            bench_index = table.replace(".", "_") + "_hnsw"
+            t0 = time.perf_counter()
+            conn.execute(
+                f"CREATE INDEX {bench_index} ON {table} "
+                "USING hnsw (vec vector_cosine_ops) WITH (m = 16, ef_construction = 64)"
+            )
+            index_ms = (time.perf_counter() - t0) * 1000
+
+            check(
+                f"灌 {BENCH_ROWS} 条耗时 {insert_ms:.0f} ms（约 {insert_ms / BENCH_ROWS:.3f} ms/条）",
+                insert_ms < 120_000,
+                "这个数字是后续容量估算的基线（B4）",
+            )
+            check(
+                f"建 HNSW 索引耗时 {index_ms:.0f} ms（{index_ms / 1000:.1f} s）",
+                index_ms < 300_000,
+                "m=16/ef_construction=64，1024 维",
+            )
+
+            conn.execute("ANALYZE " + table)
+            probe = bench_vec(0)
+            conn.execute("SET LOCAL hnsw.ef_search = 40")
+            t0 = time.perf_counter()
+            plan = conn.execute(
+                f"EXPLAIN ANALYZE SELECT id FROM {table} ORDER BY vec <=> %s::vector LIMIT 20",
+                (probe,),
+            ).fetchall()
+            query_ms = (time.perf_counter() - t0) * 1000
+            plan_text = "\n".join(str(p[0]) for p in plan)
+
+            check(
+                f"近邻查询耗时 {query_ms:.1f} ms（含 EXPLAIN 开销，只看数量级）",
+                query_ms < 5_000,
+            )
+            # 只认序扫之外的**索引扫描**。写成「计划里含某个表名」是自欺：
+            # 表名出现在 Seq Scan 那一行里，断言照样绿，而它证明的恰恰是反的。
+            used_hnsw = f"Index Scan using {bench_index}" in plan_text
+            check(
+                f"{BENCH_ROWS} 条规模下规划器确实走 HNSW 索引",
+                used_hnsw,
+                (plan_text.splitlines()[1] if len(plan_text.splitlines()) > 1 else plan_text)[:110],
+            )
+
+            # ── 当前真实语料的规模，规划器不走 HNSW。这不是缺陷，写下来是为了 ──
+            # 让下一个人不用重新发现一次：194 行时顺序扫 + 排序比索引还快，
+            # PG 的成本估算选序扫是**对的**。所以「HNSW 好不好用」在现有语料上无法证明，
+            # 上面那组基准才是它可用的证据。
+            real_plan = conn.execute(
+                "EXPLAIN SELECT chunk_id FROM idx.chunk_embedding "
+                "WHERE index_release_id = (SELECT index_release_id FROM idx.index_release "
+                "                          WHERE state = 'ready') "
+                "ORDER BY vec <=> %s::vector LIMIT 5",
+                (probe,),
+            ).fetchall()
+            real_text = "\n".join(str(r[0]) for r in real_plan)
+            real_uses_hnsw = "Index Scan using chunk_embedding_hnsw" in real_text
+            print(
+                f"        事实：当前真实语料（{_real_chunk_count(conn)} 行）"
+                f"规划器{'走' if real_uses_hnsw else '不走'} HNSW"
+                f" —— {'规模已增长到需要它' if real_uses_hnsw else '194 行的规模下顺序扫更快，这是对的'}"
+            )
+        finally:
+            conn.execute(f"DROP TABLE IF EXISTS {table}")
+            conn.commit()
+
+
+# ---------------------------------------------------------------- ⑩ 权限
+
+
+def group_permissions() -> None:
+    print("\n⑩ 权限边界（新增 idx 表最容易手滑 GRANT）")
+    with pg() as conn:
+        for tbl in ("idx.chunk_embedding", "idx.chunk_lexical"):
+            row = conn.execute(
+                "SELECT has_table_privilege('contexta_model', %s, 'SELECT'),"
+                "       has_table_privilege('contexta_model', %s, 'INSERT')",
+                (tbl, tbl),
+            ).fetchone()
+            check(
+                f"contexta_model 对 {tbl} 无读写权限",
+                row == (False, False),
+                f"SELECT={row[0]} INSERT={row[1]}",
+            )
+
+
+def main() -> int:
+    print("=" * 78)
+    print("DoD · 向量索引（B4 第二张表 / B6 向量路）")
+    print("=" * 78)
+
+    try:
+        with pg() as conn:
+            conn.execute("SELECT 1")
+    except Exception as e:  # noqa: BLE001
+        print(f"\n[环境] PG 连不上：{type(e).__name__}: {e}")
+        return 3
+
+    if not group_shape():
+        print("\n[环境] 表/批次没准备好，后面的组没有意义")
+        return 3
+
+    ok_pair = group_pairing()
+    group_determinism()
+    group_discrimination()
+    ok_search = group_search()
+    group_rebuild()
+    group_model_switch()
+    group_capacity()
+    group_permissions()
+
+    total = len(results)
+    passed = sum(1 for _, ok, _ in results if ok)
+    print("\n" + "=" * 78)
+    print(f"{passed}/{total} 通过")
+    if passed != total:
+        print("\n未通过：")
+        for label, ok, detail in results:
+            if not ok:
+                print(f"  ✗ {label}")
+                if detail:
+                    print(f"    {detail}")
+        return 4
+    if not (ok_pair and ok_search):
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

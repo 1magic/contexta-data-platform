@@ -463,7 +463,13 @@ def main() -> int:
         "",
     )
 
-    hits = lx.search(conn, "E1042", limit=10)
+    # limit 取到「比语料还大」而不是 10，理由是这条断言问的是**能不能召回**，
+    # 不是「能不能排进前十」。而历史探针文档会一直累积（每次跑 DoD 造一份同样含
+    # E-1042 的文档），它们同分、靠 object_uri 排序，本次这份的时间戳字典序最大
+    # → 永远排在同分块的最后一个。limit=10 时它会在第 11 位被截掉，
+    # 于是**测试跑得越多，这条越容易红** —— 而索引其实一直是对的。
+    # 一个会随自己被跑的次数而自我摧毁的断言，比没有断言更糟：它会教人忽略红。
+    hits = lx.search(conn, "E1042", limit=500)
     top = hits[0] if hits else None
     # 不断言「首条是本次造的那份」：语料里积累着历史探针文档（同样含 E-1042），
     # 谁排第一取决于 URI 排序，跟索引对不对无关。断言两件与本次有关的事：
@@ -471,7 +477,8 @@ def main() -> int:
     check(
         "本次造的文档被搜到了",
         any(stamp in h["object_uri"] for h in hits),
-        f"命中 {len(hits)} 条，其中本次探针 {[h['object_uri'][-26:] for h in hits if stamp in h['object_uri']]}",
+        f"命中 {len(hits)} 条；本次探针排第 "
+        f"{next((i + 1 for i, h in enumerate(hits) if stamp in h['object_uri']), '—')} 位",
     )
     check(
         "首位是正文里含 E-1042 的那一块（靠标识符命中，不靠子串巧合）",
@@ -480,7 +487,9 @@ def main() -> int:
     )
     # 这条才是「精确」的实质：E10420 的正文里含子串 E1042，所以它**会**被召回 ——
     # 词法检索不假装能做语义排除。它必须做对的是**排序**：精确标识符压过子串巧合。
-    other = [h for h in hits if h is not top and "E10420" in h["text"]]
+    # 只看前 10 名里的 E10420：全量 500 条里它当然在里面，
+    # 而这条断言说的是「排序把它压下去了」，不是「它没被召回」。
+    other = [h for h in hits[:10] if h is not top and "E10420" in h["text"]]
     check(
         "E10420 那块被召回但排在后面（精确命中压过子串巧合）",
         (not other) or other[0]["score"] < top["score"],

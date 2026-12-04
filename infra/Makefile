@@ -184,6 +184,32 @@ api:             ## 起 API 服务（默认 127.0.0.1:8000；PORT=xxxx 换端口
 verify-rag:      ## DoD：RAG 骨架（五字段非空 / 引用可回溯 / 无锚点拒答 / 降级≠拒答 / 幂等只生效一次 / G1 链通）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m14_rag_g1.py
 
+verify-vector:   ## DoD：向量索引（维度/HNSW 参数 / 两路对齐 / 跨进程确定性 / 换模型=新批次 / 1 万条基线）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m15_vector_index.py
+
+verify-hybrid:   ## DoD：RRF 融合（不凭空造 / 两路都中优先 / 噪声门槛 / 顺序无关 / 门槛依据）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m16_hybrid_rrf.py
+
+verify-rebuild:  ## DoD：索引可重建（真清空 idx.* 再重灌，检索结果必须逐条一致 —— B14）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m17_rebuild_index.py
+
+verify-release:  ## DoD：发布控制面（缺评测证据拒发 / 假证据也拒 / 跨仓配对 / 改指针不重启即生效）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m18_release_control.py
+
+## ── 发布控制面（手动操作，不进 make verify）────────────────────────────
+## 这三个目标故意做得很薄：它们是**人做发布决定**的入口，不是自动化流水线。
+## 自动化会在 P3 的 B17 那层长出来，那时它会调用这里同一套函数。
+
+release:         ## 生成 manifest（六组件齐 + 评测证据 + 红线，任一不过就拒绝并说明理由）
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.release make-manifest $(ARGS)
+
+release-current: ## 看服务此刻认为自己在跑哪一版
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.release current
+
+release-switch:  ## 切换/回滚到某一版：make release-switch REL=rel_xxx BY=你的名字
+	@test -n "$(REL)" || (echo "用法：make release-switch REL=rel_xxx [BY=名字]"; exit 2)
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.release switch $(REL) --by "$${BY:-$$USER}"
+
 dagster-home:    ## 准备 DAGSTER_HOME：把 dagster.yaml / workspace.yaml 软链进去（幂等，不覆盖本地运行态）
 	@mkdir -p $(DAGSTER_HOME)
 	@ln -sfn $(ORCHESTRATION)/dagster.yaml $(DAGSTER_HOME)/dagster.yaml
@@ -269,7 +295,7 @@ verify-daemon:   ## DoD：常驻真常驻（容器在跑/kill 后自己回来/�
 race-probe:      ## 取证（不是 DoD）：多个 plan 同时跑会怎样；跑在 state 克隆库上，不碰真库
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/race_probe.py
 
-verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-parse verify-anchor verify-index verify-rag verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 十八项 DoD 都跑
+verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid verify-rebuild verify-release verify-rag verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 二十二项 DoD 都跑
 
 tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
 	@test -n "$(NAME)" || { echo "用法：make tag NAME=release_2026_12_03"; exit 1; }

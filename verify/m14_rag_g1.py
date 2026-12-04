@@ -267,7 +267,18 @@ def main() -> int:
 
         # ── ③ 无锚点必须拒答（判别力） ──────────────────────────────────
         print("\n③ 无锚点必须拒答（B8 的核心，反事实测试）")
-        _, before = http_json("/rag/answer", {"q": PROBE_TOKEN})
+        # **这一组固定在词法模式上跑**（B12 之后检索默认是混合的）。
+        #
+        # 不是为了让断言好过，是因为这一组的攻击面就在词法表：它往 idx.chunk_lexical
+        # 塞一条锚点不存在的行，期望「检索能拿到它、因此拒答」。
+        # 混合模式下向量路会额外带回几块**锚点完好**的内容，于是接口给出了
+        # 有引用的答案 —— 那一组就测不到它本来要测的东西了（B8 说的是
+        # 「锚点不可解析时必须拒答」，不是「只要有一条坏锚点就拒答」）。
+        #
+        # 混合检索下的拒答语义另有归属：verify/m16 第④组
+        # （向量噪声必须被门槛挡住，否则融合等于把噪声搬进答案）。
+        LEX = "lexical"
+        _, before = http_json("/rag/answer", {"q": PROBE_TOKEN, "retrieval_mode": LEX})
         check("塞探针之前，这个独特词查不到东西（说明后面的拒答不是碰巧）",
               before.get("refused") is True and before.get("refusal_reason") == "no_hits",
               f"refused={before.get('refused')} reason={before.get('refusal_reason')}")
@@ -276,14 +287,14 @@ def main() -> int:
         try:
             plant_unanchorable_row(rid)
             planted = True
-            _, after = http_json("/rag/answer", {"q": PROBE_TOKEN})
+            _, after = http_json("/rag/answer", {"q": PROBE_TOKEN, "retrieval_mode": LEX})
             check("塞了坏锚点之后：refused = true", after.get("refused") is True,
                   f"refused={after.get('refused')} reason={after.get('refusal_reason')}")
             check("拒答理由是可区分的那一种（unanchorable，不是 no_hits）",
                   after.get("refusal_reason") == "unanchorable", str(after.get("refusal_reason")))
             check("**没有**返回一条点不开的引用（citations 必须为空）",
                   after.get("citations") == [], f"{len(after.get('citations') or [])} 条")
-            _, searched = http_json("/rag/search", {"q": PROBE_TOKEN})
+            _, searched = http_json("/rag/search", {"q": PROBE_TOKEN, "retrieval_mode": LEX})
             check("对照：/rag/search 仍然能把它当候选返回（检索层不校验，承诺不同）",
                   len(searched.get("items") or []) >= 1, f"{len(searched.get('items') or [])} 条")
         finally:

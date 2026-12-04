@@ -34,7 +34,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from serve import citations as ct
+from serve import fusion
 from serve import lexical_index as lx
+from serve import vector_index as vx
+from serve.embedding import get_embedder
 from serve import llm
 
 TRACE_LOG = os.environ.get("CONTEXTA_TRACE_LOG", "")
@@ -134,29 +137,94 @@ def query_terms(question: str) -> list[tuple[str, str]]:
     return terms
 
 
-def retrieve(question: str, limit: int) -> tuple[list[dict], dict, str]:
+# 检索模式。**单路模式不是调试残留，是必需品**：
+#   · `lexical` —— 有些性质只能在不融合时验证。典型例子：m14 往词法表塞一条坏锚点行，
+#     期望「检索能拿到它、因此拒答」。开了融合之后向量路会带回一堆正常块，
+#     那条坏行被冲淡，断言就测不到原本要测的东西了。
+#   · `vector` —— B12 的验收要求 `hybrid ≥ vector + 5pt`，没有单路向量就没有对照组。
+# `hybrid` 是运行时默认值。
+RETRIEVAL_MODES = ("hybrid", "lexical", "vector")
+DEFAULT_MODE = os.environ.get("CONTEXTA_RETRIEVAL_MODE", "hybrid")
+
+# 每路各召回多少条再融合。计划 §B12 写的是「向量召回 50 条 + 词法召回 50 条 → 融合留 20 条」。
+# 之所以要 50 而不是直接取 top-5：RRF 的价值在于「两路的前 50 名里有多少重叠」，
+# 一路只给 5 条时，重叠的机会太少，融合退化成「把两路的短列表拼起来」。
+PER_ROUTE = 50
+
+
+def _lexical_hits(conn, question: str, limit: int) -> tuple[list[dict], str]:
+    """词法路：从具体往宽泛试，**一命中就停**。
+
+    停的理由：继续往下试只会把更宽的匹配混进来，让「精确命中」和「碰巧含有」并列 ——
+    而并列之后排序分不出它们，用户也就分不出。
+    """
+    for label, term in query_terms(question):
+        hits = lx.search(conn, term, limit)
+        if hits:
+            return hits, label
+    return [], "none"
+
+
+def _vector_hits(conn, question: str, limit: int) -> list[dict]:
+    """向量路。注意它**永远有话说** —— 详见 fusion 模块 docstring 里
+    「向量路没有『没有』这个答案」那一节。相关度门槛在融合层，不在这里：
+    这条路上返回的是「前 k 近」，是不是「命中」由融合层判断。"""
+    emb = get_embedder()
+    return vx.search(conn, vx.encode_query(emb, question), limit)
+
+
+def retrieve(
+    question: str, limit: int, mode: str | None = None
+) -> tuple[list[dict], dict, str]:
     """检索 + 取批次信息。返回 (hits, release, strategy)。
 
     `strategy` 是**必须返回**的，不是调试信息：它让「为什么这条问句查得到 / 查不到」
     变成可观测的事实。没有它，空结果只能靠猜是「语料里没有」还是「查询词切坏了」。
+    融合之后它变成 `hybrid:<词法档位>`，例如 `hybrid:ident` ——
+    「词法靠标识符命中的，并且还融合了向量路」。
 
     连接在这里开、在这里关：P1 是单机低频服务，连接池是 P3 的事。
     但**先写清楚它为什么可以没有池** —— 没有池的前提是「一个请求一次连接」，
     将来加了池，这个函数就是唯一要改的地方。
+
+    两路**共用一个连接**（也是一次事务）。分开两个连接读的话，中间可能发生批次切换，
+    于是词法命中的是 A 批、向量命中的是 B 批，融合出来的顺序既不属于 A 也不属于 B，
+    而两份结果各自都「正确」。
     """
-    terms = query_terms(question)
+    mode = (mode or DEFAULT_MODE).strip().lower()
+    if mode not in RETRIEVAL_MODES:
+        raise ValueError(f"未知检索模式 {mode!r}（可选：{', '.join(RETRIEVAL_MODES)}）")
+
     hits: list[dict] = []
     strategy = "none"
 
     with lx.pg_conn() as conn:
-        for label, term in terms:
-            # 一命中就停：从具体往宽泛试，第一个有结果的就已经是最具体的那个。
-            # 继续往下试只会把更宽的匹配混进来，让「精确命中」和「碰巧含有」并列 ——
-            # 而并列之后，排序分不出它们，用户也就分不出。
-            hits = lx.search(conn, term, limit)
-            if hits:
-                strategy = label
-                break
+        lex_hits: list[dict] = []
+        vec_hits: list[dict] = []
+
+        if mode in ("hybrid", "lexical"):
+            lex_hits, label = _lexical_hits(conn, question, PER_ROUTE if mode == "hybrid" else limit)
+            strategy = label
+
+        if mode == "vector":
+            vec_hits = _vector_hits(conn, question, limit)
+            strategy = "vector"
+        elif mode == "hybrid":
+            vec_hits = _vector_hits(conn, question, PER_ROUTE)
+            strategy = f"hybrid:{strategy}"
+
+        # 三个分支各自赋值，然后在这里统一挑一个 —— 而不是在每个分支里直接写 `hits`。
+        # 这么写的理由是刚踩过：`mode == "vector"` 那个分支最初只顾着设 strategy，
+        # 忘了给 hits 赋值，于是「向量单路永远返回 0 条」——
+        # 接口不报错、不降级，看起来像「这个查询没有结果」。
+        # 把「算出各路」和「挑出结果」分成两步，漏写就会变成 `NameError`（当场炸），
+        # 而不是一个安静的空列表。
+        if mode == "lexical":
+            hits = lex_hits
+        elif mode == "vector":
+            hits = vec_hits
+        else:
+            hits = fusion.fuse({"lexical": lex_hits, "vector": vec_hits}, limit=limit)
 
     release = {}
     if hits:
@@ -230,12 +298,13 @@ def answer(
     top_k: int = 5,
     provider_name: str | None = None,
     trace_id: str | None = None,
+    mode: str | None = None,
 ) -> AnswerResult:
     t0 = time.perf_counter()
     tid = trace_id or new_trace_id()
     result: AnswerResult
 
-    hits, release, strategy = retrieve(question, top_k)
+    hits, release, strategy = retrieve(question, top_k, mode=mode)
 
     # ① 没命中：拒答。这里**先于** provider 判断 —— 没证据的时候连模型都不该调，
     #    否则会拿到一段像模像样的、完全无据的回答，而那正是 B8 要消灭的东西。

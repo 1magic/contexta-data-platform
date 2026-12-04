@@ -1,4 +1,12 @@
-"""词法索引构建：`silver.doc_chunk`（Iceberg）→ `idx.chunk_lexical`（PG）。
+"""索引构建与批次账：`silver.doc_chunk`（Iceberg）→ `idx.chunk_lexical` + `idx.chunk_embedding`（PG）。
+
+**名字带 lexical，但它管的是整批索引。** 保留这个名字是因为改名会打断
+orchestration / verify 里所有既有引用，而收益只是「名字更准」。
+真正的边界写在下面这条：**批次账和事务只在这个文件里**，向量行怎么编码怎么写入
+在 `vector_index.py`，词法行怎么规范化在 `lexical.py` 的 `normalize_idents`。
+
+两路共用一个批次号，不是省事：`idx.index_release` 上的「同时只有一个 ready」
+是一张全局唯一的约束，两个批次号会互相顶替对方，把索引打回退。
 
 这是 P1 里唯一一个**跨存储的写**。它值得独立成一个模块而不是一段 SQL，因为要成立的性质
 有三条，每条都不是「跑一次能看出来」的：
@@ -34,6 +42,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import psycopg
+
+from serve.embedding import Embedder, get_embedder
+from serve import vector_index as vx
 
 PLATFORM = Path(__file__).resolve().parents[1]
 CTX = PLATFORM.parent
@@ -147,13 +158,24 @@ def corpus_fingerprint(rows: list[dict]) -> str:
     return h.hexdigest()
 
 
-def release_id_for(data_release_id: str, fingerprint: str) -> str:
-    """批次号 = 数据版本 + 语料指纹。同样的输入必然是同样的批次号。
+def release_id_for(data_release_id: str, fingerprint: str, embedding_model: str) -> str:
+    """批次号 = 数据版本 + 语料指纹 + 编码器名。同样的输入必然是同样的批次号。
 
     这一条是「可重建」能被断言的前提：如果批次号带 uuid 或时间戳，
     「重建一次得到同一批」就永远为假，B14 只能靠人品。
+
+    **为什么编码器名也要进哈希**：换了 embedding 模型，同一份语料会得到完全不同的向量。
+    如果批次号不含模型名，那「换了模型之后重新构建」会命中旧批次号 → 被 skip 判定为
+    「已经是 ready」→ 服务继续用旧模型的向量，而 `embedding_model` 列上写的却是新模型。
+    这个故障不会报错：检索照常返回，只是结果全错，而且 rollback 也救不了
+    （因为它认的还是那一个批次号）。计划 §4.5「换 embedding = 全量重建索引 = 一次完整发布，
+    不能新旧混用」—— 那条规定就落在这个参数上。
+
+    前缀从 `lxi_` 改成 `irx_`：批次现在同时覆盖词法和向量，`lexical` 前缀会误导人
+    以为「这批只是词法」。旧批次仍以 `lxi_` 存在，它们是 superseded，不影响查询。
     """
-    return "lxi_" + hashlib.md5(f"{data_release_id}:{fingerprint}".encode()).hexdigest()[:16]
+    key = f"{data_release_id}:{fingerprint}:{embedding_model}"
+    return "irx_" + hashlib.md5(key.encode()).hexdigest()[:16]
 
 
 # ------------------------------------------------------------------ PG 侧
@@ -173,6 +195,7 @@ def pg_conn() -> psycopg.Connection:
 class BuildResult:
     release_id: str = ""
     data_release_id: str = ""
+    embedding_model: str = ""
     chunk_count: int = 0
     state: str = "skipped"  # built / skipped / failed
     reason: str = ""
@@ -182,26 +205,57 @@ class BuildResult:
         if self.state == "skipped":
             return f"空转：{self.reason}"
         tail = f"，顶替 {len(self.superseded)} 个旧批次" if self.superseded else ""
-        return f"{self.state}：{self.release_id} / {self.chunk_count} 块{tail}"
+        model = f" / {self.embedding_model}" if self.embedding_model else ""
+        return f"{self.state}：{self.release_id} / {self.chunk_count} 块{model}{tail}"
 
 
-def build(force: bool = False) -> BuildResult:
+def build(force: bool = False, embedder: Embedder | None = None) -> BuildResult:
+    """建一个批次：词法 + 向量，同一个事务、同一个批次号。
+
+    ── 为什么两路必须在同一个事务里 ──
+    分开提交的话，中间那一刻的状态是「词法已经是新的、向量还是旧的」。
+    服务不报错：`/rag/search` 的词法那一半返回新内容，向量那一半返回旧内容，
+    融合出来的顺序既不是新的也不是旧的。这种中间态无法复现（要恰好在几毫秒的窗口里
+    发请求），于是它永远会被归因成「模型不稳定」。
+
+    ── 参数 embedder 为什么要能传进来 ──
+    DoD 要拿两个不同的编码器建两批（验证「换模型 = 新批次」），
+    而 `get_embedder()` 默认读环境变量。传参是给测试用的，不是给生产用的 ——
+    生产的模型名固定，见 `embedding.EMBEDDING_MODEL` 的注释。
+    """
+    emb = embedder or get_embedder()
     data_release_id = data_release()
     rows = read_chunks()
     fingerprint = corpus_fingerprint(rows)
-    rid = release_id_for(data_release_id, fingerprint)
-    result = BuildResult(release_id=rid, data_release_id=data_release_id, chunk_count=len(rows))
+    rid = release_id_for(data_release_id, fingerprint, emb.name)
+    result = BuildResult(
+        release_id=rid,
+        data_release_id=data_release_id,
+        embedding_model=emb.name,
+        chunk_count=len(rows),
+    )
 
     with pg_conn() as conn:
         conn.autocommit = False
         existing = conn.execute(
-            "SELECT state, chunk_count FROM idx.index_release WHERE index_release_id = %s",
+            "SELECT state, chunk_count, embedding_model FROM idx.index_release "
+            "WHERE index_release_id = %s",
             (rid,),
         ).fetchone()
 
-        if not force and existing and existing[0] == "ready" and existing[1] == len(rows):
+        # 空转判定要三种条件全对。**少看 embedding_model 会出事**：
+        # 批次号已经含模型名，所以理论上不会撞上「同号不同模型」——
+        # 但那是「哈希碰撞的概率」，不是「不可能」。而这里的代价是把一次
+        # 全量重建误判成空转，服务继续用旧向量却自称新模型。多查一列，便宜。
+        if (
+            not force
+            and existing
+            and existing[0] == "ready"
+            and existing[1] == len(rows)
+            and existing[2] == emb.name
+        ):
             result.state = "skipped"
-            result.reason = f"{rid} 已是 ready（{existing[1]} 块），数据与语料都没变"
+            result.reason = f"{rid} 已是 ready（{existing[1]} 块，{emb.name}），数据与语料都没变"
             return result
 
         # 先登记成 building，再灌数据，最后一步才 ready。
@@ -211,21 +265,24 @@ def build(force: bool = False) -> BuildResult:
             """
             INSERT INTO idx.index_release
                    (index_release_id, data_release_id, embedding_model, chunk_count, state, built_at)
-            VALUES (%s, %s, NULL, %s, 'building', %s)
+            VALUES (%s, %s, %s, %s, 'building', %s)
             ON CONFLICT (index_release_id) DO UPDATE
                SET state = 'building',
                    chunk_count = EXCLUDED.chunk_count,
                    data_release_id = EXCLUDED.data_release_id,
+                   embedding_model = EXCLUDED.embedding_model,
                    built_at = EXCLUDED.built_at
             """,
-            (rid, data_release_id, len(rows), datetime.now(timezone.utc)),
+            (rid, data_release_id, emb.name, len(rows), datetime.now(timezone.utc)),
         )
 
         # 同批次重建：先清掉自己的旧行。只清自己，不动别人 —— 旧批次是回滚的退路。
-        conn.execute(
-            "DELETE FROM idx.chunk_lexical WHERE index_release_id = %s", (rid,)
-        )
+        # 两张表都要清：新加的向量表如果漏清，`COPY` 会撞主键，而错误信息只会说
+        # 「duplicate key」，不会说「你忘了删向量表的旧行」。
+        conn.execute("DELETE FROM idx.chunk_lexical   WHERE index_release_id = %s", (rid,))
+        conn.execute("DELETE FROM idx.chunk_embedding WHERE index_release_id = %s", (rid,))
 
+        # ── 第一路：词法 ──
         with conn.cursor() as cur, cur.copy(
             """
             COPY idx.chunk_lexical (
@@ -250,13 +307,53 @@ def build(force: bool = False) -> BuildResult:
                     )
                 )
 
-        got = conn.execute(
-            "SELECT count(*) FROM idx.chunk_lexical WHERE index_release_id = %s", (rid,)
-        ).fetchone()[0]
-        if got != len(rows):
+        # ── 第二路：向量 ──
+        # 用**同一个 rows**，不重新读 silver。理由在 vector_index.write 的注释里：
+        # 重读会让「词法有这行、向量没这行」成为一个可能的状态。
+        try:
+            vx.write(conn, rid, rows, emb)
+        except Exception as e:  # noqa: BLE001 - 编码失败必须整批回滚，不能留半批
             conn.rollback()
             result.state = "failed"
-            result.reason = f"灌数后行数 {got} ≠ 语料 {len(rows)}"
+            result.reason = f"向量写入失败：{type(e).__name__}: {e}"
+            return result
+
+        # ── 两路对齐校验 ──
+        # 行数相等只是必要条件，不是充分条件：两表各 194 行但指向 193 个不同的 chunk
+        # 也能过行数检查。所以查的是**对称差**，它必须为空。
+        # 这条一旦红了，说明 build 本身有 bug，而不是数据脏 —— 两者的修法完全不同，
+        # 所以错误信息里要直说「两路不一致」而不是「行数不对」。
+        lex_n, vec_n = conn.execute(
+            """
+            SELECT (SELECT count(*) FROM idx.chunk_lexical   WHERE index_release_id = %(rid)s),
+                   (SELECT count(*) FROM idx.chunk_embedding WHERE index_release_id = %(rid)s)
+            """,
+            {"rid": rid},
+        ).fetchone()
+        if lex_n != len(rows) or vec_n != len(rows):
+            conn.rollback()
+            result.state = "failed"
+            result.reason = f"灌数后词法 {lex_n} / 向量 {vec_n} ≠ 语料 {len(rows)}"
+            return result
+
+        split = conn.execute(
+            """
+            SELECT count(*) FROM (
+                (SELECT chunk_id FROM idx.chunk_lexical   WHERE index_release_id = %(rid)s
+                 EXCEPT
+                 SELECT chunk_id FROM idx.chunk_embedding WHERE index_release_id = %(rid)s)
+                UNION ALL
+                (SELECT chunk_id FROM idx.chunk_embedding WHERE index_release_id = %(rid)s
+                 EXCEPT
+                 SELECT chunk_id FROM idx.chunk_lexical   WHERE index_release_id = %(rid)s)
+            ) t
+            """,
+            {"rid": rid},
+        ).fetchone()[0]
+        if split:
+            conn.rollback()
+            result.state = "failed"
+            result.reason = f"两路 chunk 集合不一致：{split} 个只在其中一侧"
             return result
 
         # 顶替旧批次。放在最后一个事务里，和上面灌数一起提交 ——
@@ -265,7 +362,8 @@ def build(force: bool = False) -> BuildResult:
         old = [
             r[0]
             for r in conn.execute(
-                "SELECT index_release_id FROM idx.index_release WHERE state = 'ready' AND index_release_id <> %s",
+                "SELECT index_release_id FROM idx.index_release "
+                "WHERE state = 'ready' AND index_release_id <> %s",
                 (rid,),
             ).fetchall()
         ]

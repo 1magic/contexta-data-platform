@@ -11,7 +11,7 @@
     raw_seed_verify   ┘        （契约 doc_asset）      ← 探针源，不进定时任务
                                                               │
                                                               ▼
-                                                    build_lexical_index（PG，全局一个）
+                                                    build_index（PG 两路，全局一个）
 
     raw_seed_ticket_apac ┐
                          ├─▶ bronze_ticket_event ─▶ silver_ticket_current
@@ -28,7 +28,7 @@
 
 两条都比「跑一次命令」多一个「什么时候该跑」的判断，所以归编排层。数据加工本身仍归 data-model。
 
-`build_lexical_index` 是第三种情况：它不需要判断「什么时候该跑」（`build()` 自己幂等，语料没变就空转），
+`build_index` 是第三种情况：它不需要判断「什么时候该跑」（`build()` 自己幂等，语料没变就空转），
 **但必须跟着数据走**。理由是配对会静默过期 —— 索引批次钉着构建时的 Nessie commit，
 语料变了而索引没重建时，服务照样答得好好的，只是答的是旧版本内容。不报错、不降级、无从发现。
 
@@ -719,8 +719,8 @@ CHUNK_ASSETS = {
 
 # --------------------------------------------------- 索引（全局一个，不按契约拆）
 
-def _make_lexical_index_asset(chunk_asset_names: list[str]):
-    """silver.doc_chunk → idx.chunk_lexical（PG）。**一个 asset 覆盖全库，不按契约拆。**
+def _make_index_asset(chunk_asset_names: list[str]):
+    """silver.doc_chunk → idx.chunk_lexical + idx.chunk_embedding（PG）。**一个 asset 覆盖全库，不按契约拆。**
 
     为什么不拆：索引是「整个语料的一份快照」，不是「某个契约的索引」。
     `idx.index_release` 上那条「同时只有一个 ready」的唯一约束，写的就是全局语义 ——
@@ -734,10 +734,15 @@ def _make_lexical_index_asset(chunk_asset_names: list[str]):
     而 `build()` 空转的成本是「从 Trino 读一遍 chunk 行 + 算个哈希」，两秒级。
     在这里再猜一次「chunk 有没有变」既省不下这两秒，又会在猜错时静默漏建 ——
     和 parse asset 同一个判断：**把判断交给它自己，比在编排层猜更可靠。**
+
+    ── 为什么名字从 build_lexical_index 改成 build_index ──
+    它现在建两路（词法 + 向量），还叫 lexical 就是在名字上撒谎。
+    asset 名是元数据里最容易被当成文档的部分 —— 一个人看到绿点上写着
+    build_lexical_index，会合理地认为向量那一路没被覆盖。
     """
 
     @asset(
-        name="build_lexical_index",
+        name="build_index",
         group_name="serve",
         compute_kind="python",
         deps=[AssetKey(n) for n in chunk_asset_names],
@@ -755,6 +760,7 @@ def _make_lexical_index_asset(chunk_asset_names: list[str]):
                 "release_id": result.release_id,
                 "data_release_id": result.data_release_id[:16] + "…" if result.data_release_id else "",
                 "chunk_count": result.chunk_count,
+                "embedding_model": result.embedding_model,
                 "superseded": ",".join(result.superseded) if result.superseded else "",
                 "reason": result.reason,
             }
@@ -768,13 +774,14 @@ def _make_lexical_index_asset(chunk_asset_names: list[str]):
             "state": result.state,
             "release_id": result.release_id,
             "chunk_count": result.chunk_count,
+            "embedding_model": result.embedding_model,
         }
 
     return _index
 
 
-LEXICAL_INDEX_ASSET = (
-    _make_lexical_index_asset([name for name in (c.replace(".", "_") for c in
+INDEX_ASSET = (
+    _make_index_asset([name for name in (c.replace(".", "_") for c in
                                                  (CONTRACTS[k]["chunks"] for k in CHUNK_ASSETS))])
     if CHUNK_ASSETS
     else None
@@ -820,7 +827,7 @@ _ALL = [
     *SILVER_ASSETS.values(),
     *PARSE_ASSETS.values(),
     *CHUNK_ASSETS.values(),
-    *([LEXICAL_INDEX_ASSET] if LEXICAL_INDEX_ASSET else []),
+    *([INDEX_ASSET] if INDEX_ASSET else []),
 ]
 
 

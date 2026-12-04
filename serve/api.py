@@ -35,7 +35,8 @@ from fastapi.responses import JSONResponse  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
 from serve import idempotency as idem  # noqa: E402
-from serve import rag, tools  # noqa: E402
+from serve import rag
+from serve import release as rel_mod, tools  # noqa: E402
 
 app = FastAPI(
     title="Contexta API",
@@ -49,11 +50,21 @@ app = FastAPI(
 class SearchRequest(BaseModel):
     q: str = Field(min_length=1, max_length=500)
     top_k: int = Field(default=5, ge=1, le=50)
+    # 检索模式（hybrid / lexical / vector）。默认 hybrid，三个接口都接受它。
+    # 暴露成请求参数不是为了给终端用户用，是为了让「融合到底有没有用」这件事
+    # 能在**同一个服务进程、同一份数据**上被对比出来 ——
+    # 换个环境变量再重启服务，两次测的就不是同一时刻的数据了。
+    retrieval_mode: str | None = None
 
 
 class AnswerRequest(BaseModel):
     q: str = Field(min_length=1, max_length=500)
     top_k: int = Field(default=5, ge=1, le=50)
+    # 检索模式（hybrid / lexical / vector）。默认 hybrid，三个接口都接受它。
+    # 暴露成请求参数不是为了给终端用户用，是为了让「融合到底有没有用」这件事
+    # 能在**同一个服务进程、同一份数据**上被对比出来 ——
+    # 换个环境变量再重启服务，两次测的就不是同一时刻的数据了。
+    retrieval_mode: str | None = None
     # 允许按请求切 provider。存在的理由不是给用户选，是让 DoD 能在**同一个服务进程**里
     # 造出「provider 挂了」这个状态，而不用重启服务换个环境变量。
     provider: str | None = None
@@ -63,6 +74,11 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=500)
     conversation_id: str | None = None
     top_k: int = Field(default=5, ge=1, le=50)
+    # 检索模式（hybrid / lexical / vector）。默认 hybrid，三个接口都接受它。
+    # 暴露成请求参数不是为了给终端用户用，是为了让「融合到底有没有用」这件事
+    # 能在**同一个服务进程、同一份数据**上被对比出来 ——
+    # 换个环境变量再重启服务，两次测的就不是同一时刻的数据了。
+    retrieval_mode: str | None = None
     idempotency_key: str = Field(min_length=8, max_length=128)
 
 
@@ -95,7 +111,31 @@ def healthz():
         "release_id": rel["index_release_id"],
         "data_release_id": rel.get("data_release_id", ""),
         "chunk_count": rel.get("chunk_count", 0),
+        # 发布指针（B15）。**每次请求现查** —— 这里不缓存是刻意的：
+        # 「改了指针但服务还在用旧版」这个状态看起来和正常一模一样。
+        "published_release_id": _published_release_id(),
     }
+
+
+def _published_release_id() -> str:
+    """当前发布版本。查不到就返回空串，不让它影响接口可用性 ——
+    没有发布指针不等于服务坏了（P1 阶段本来就没发布过）。"""
+    try:
+        cur = rel_mod.current_pointer()
+    except Exception:  # noqa: BLE001
+        return ""
+    return (cur or {}).get("release_id", "")
+
+
+@app.get("/release/current")
+def release_current():
+    """看服务此刻认为自己在跑哪一版。
+
+    这个端点是「改指针即生效」的可观测面：回滚之后**调它一次**就能确认，
+    而不是去看进程启动时间或者翻日志。
+    """
+    cur = rel_mod.current_pointer()
+    return {"pointer": cur, "env": rel_mod.DEFAULT_ENV}
 
 
 @app.get("/tools")
@@ -110,8 +150,13 @@ def rag_search(req: SearchRequest, x_request_id: str | None = Header(default=Non
     """返回候选。**带 resolved 提示但不做校验** —— 见 citations.py 的「承诺越重，校验越严」。"""
     trace_id = x_request_id or rag.new_trace_id()
     try:
-        hits, release, strategy = rag.retrieve(req.q, req.top_k)
+        hits, release, strategy = rag.retrieve(req.q, req.top_k, mode=req.retrieval_mode)
     except Exception as e:  # noqa: BLE001
+        # 参数错和依赖挂掉必须分开：前者是调用方的问题（改请求就能好），
+        # 后者是服务的问题（重试或看依赖）。都回 503 会让客户端对「模式名写错了」
+        # 做重试——而重试一百次也不会好，只会把日志刷满。
+        if isinstance(e, ValueError):
+            raise HTTPException(status_code=400, detail=str(e)) from e
         raise HTTPException(status_code=503, detail=f"retrieve_failed:{type(e).__name__}") from e
     return {
         "items": [
@@ -142,7 +187,13 @@ def rag_answer(req: AnswerRequest, x_request_id: str | None = Header(default=Non
     要么在 catch 里把它和服务故障混在一起重试，而重试对拒答毫无用处。
     """
     try:
-        result = rag.answer(req.q, top_k=req.top_k, provider_name=req.provider, trace_id=x_request_id)
+        result = rag.answer(
+            req.q,
+            top_k=req.top_k,
+            provider_name=req.provider,
+            trace_id=x_request_id,
+            mode=req.retrieval_mode,
+        )
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=503, detail=f"answer_failed:{type(e).__name__}") from e
     return JSONResponse(content=result.as_dict(), headers={"X-Trace-Id": result.trace_id})
@@ -164,7 +215,7 @@ def copilot_chat(req: ChatRequest):
     conv = req.conversation_id or f"conv_{req.idempotency_key[:12]}"
 
     def execute() -> dict:
-        res = rag.answer(req.message, top_k=req.top_k)
+        res = rag.answer(req.message, top_k=req.top_k, mode=req.retrieval_mode)
         return {
             "conversation_id": conv,
             "turn": 1,
