@@ -27,6 +27,7 @@
 | **接入作业** | ✅ 成立 | 四段式（fetch→gate→land→record）跑通：门禁拦得住、重跑不重复、锚点读得回、失败不丢批 |
 | **G1 薄切下游** | ✅ 成立 | SQLMesh 从 `raw` 产出 `bronze`：Trino 读得到、去重真的生效、无改动不重刷 |
 | **silver 增量** | ✅ 成立 | `silver.doc_object` 一对象一行：口径对得上 bronze 最新态、upsert 只更新不追加、restate 不丢行 |
+| **解析 + 切片** | ✅ 成立 | 正文第一次进湖仓：`bronze.doc_text` 解出 48 份、60 份 pdf/docx 明确标 `unsupported_format`、196 份历史版本标 `object_missing`（对象已被清理）；`silver.doc_chunk` 按空行切 132 块，**锚点按 char 区间截回原文逐字相同（132/132）**，`block_count` 与 chunk 行数逐份对得上，全量重算后 `chunk_id` 集合不变。编排侧 raw→bronze→parse→chunk 一条 run 走通 |
 | **编排** | ✅ 成立 | Dagster 把 raw → bronze → silver 串成依赖链：落了才触发、上游失败下游不跑、重跑不空转、传播只算一次。**每个源一条自己的链**（`raw_<source>`），可单独重跑 |
 | **Nessie 持久化** | ✅ 已修 | version store 换 JDBC（PG `nessie` 库）；`docker restart` 后 13 个引用 / 37 行 / 41 条 commit 全在，按 tag 仍能读回 18 行 |
 | **多源** | ✅ 成立 | 第二个源（欧非库）只加了一个 YAML：raw/bronze/silver 三层自动容纳、水位各走各的、缺省策略按源生效；跨源同内容不互相吃 |
@@ -82,6 +83,8 @@ make plan           # SQLMesh 只出计划不落库：看它打算做什么
 make transform      # 重算 bronze（数据进了 raw 之后必须显式触发）；会连带重算 silver
 make verify-bronze  # DoD：稳定名字 / 口径 / 去重 / 无改动不重刷
 make verify-silver  # DoD：当前态 / 一对象一行 / upsert 只更新不追加 / 重建不丢行
+make parse          # 解析正文（字节 → bronze.doc_text）并重切（→ silver.doc_chunk）
+make verify-parse   # DoD：失败可见 / 块数同口径 / 锚点逐字回指 / chunk_id 稳定
 
 make orchestrate    # 跑一次编排链 raw → bronze → silver（落盘即触发，silver 由上游传播带下去）
 make dagster        # 起 Dagster UI（http://localhost:3000）：看 asset 图 / run 历史（自带 daemon）
@@ -98,7 +101,7 @@ make refs-log N=20  # 最近 20 个 commit（message 里能看出是哪张表被
 make tag NAME=xxx   # 打 tag —— 回滚前、发版时、想回看某一点时
 make rollback HASH=xxx YES=1   # ⚠️ 分支级回退，该分支上所有表一起回去
 
-make verify         # 十四项 DoD 一起跑（pg / raw / ingest / bronze / silver / 编排 / 多源 / 加表 / 工单事实表 / state / run storage / 调度 / 重试告警 / 常驻）
+make verify         # 十五项 DoD 一起跑（pg / raw / ingest / bronze / silver / 解析切片 / 编排 / 多源 / 加表 / 工单事实表 / state / run storage / 调度 / 重试告警 / 常驻）
 ```
 
 ---
@@ -517,6 +520,95 @@ restate 一律全表重建），**任何存在模型自己表里的「已处理�
 
 `verify-silver` 的第 ⑤ 组是这条的**回归测试**：它 restate 之后断言行数没塌、
 逐对象内容版本仍对得上。谁要是哪天又把水位方案加回来，这组会红。
+
+---
+
+## 解析与切片：正文第一次进湖仓
+
+到 `silver.doc_object` 为止，整条链搬的全是**元数据**：uri、sha256、size、content_type、title。
+正文一直在 S3 里躺着，没有任何一层读过它。这不是漏洞，是刻意的边界（`ingest/fetch.py` 开头第 1 条
+「只取元数据，不取内容」），但**链子到这里就断了**——没有正文，就没有切片；没有切片，就没有索引、
+没有检索、没有答案。计划里 P1 的出门条件正是「raw → chunk → 索引 → answer 全通」。
+
+### 落点：`bronze.doc_text`，而且是 EXTERNAL
+
+同一层里两张表两个写入者，听起来别扭，但这是「能力决定归属」：
+
+| 表 | 谁来算 | 为什么 |
+|---|---|---|
+| `bronze.doc_asset` | SQLMesh | 纯 SQL 能算（ROW_NUMBER 取每个 asset 最新一次）。交给 SQLMesh，白拿血缘和增量 |
+| `bronze.doc_text` | **解析作业**（`python -m parse.run`） | 纯 SQL **算不出来**：要读 S3 字节、解 HTML，P2 还要 OCR。SQLMesh 在 `external_models.yaml` 里只声明、只读 |
+
+这和 raw 两张表的处理方式完全一样（计划 §4.2 原话：「raw 表是 EXTERNAL——由 Dagster 写，
+SQLMesh 只声明、只读」），区别只是这一层的名字叫 bronze。代价必须写在这儿：
+**SQLMesh 看不见 `doc_text` 的内容变化**，所以切片不会自己刷新，必须由编排层的
+`parse_doc_asset → silver_doc_chunk` 那条边 restate。这和「bronze 看不见 raw 的变化」是同一个问题，
+解法也一样。
+
+### 四种「没解出来」，各说各的话
+
+只落成功的行，是最容易犯的错：「这 20 份文档去哪了」立刻变成只能翻日志回答的问题。
+所以失败也落一行，但**不合并成一个 error**——它们的处置方式完全不同：
+
+| `parse_status` | 含义 | 该做什么 |
+|---|---|---|
+| `ok` | 解出来了 | — |
+| `unsupported_format` | P1 只认 markdown / text / html；pdf、docx 明确拒绝 | P2 上 docling 做版面还原 |
+| `object_missing` | 对象已经不在 S3 上（历史版本被清理、验证造数跑完就删） | 去找源重接，不是修代码 |
+| `content_mismatch` | 对象还在，但字节和接入时记录的 sha256 对不上 | **数据事故信号**：同一个 uri 被覆盖过 |
+| `empty` / `error` | 归一化后为空 / 读失败解码失败 | 前者看源，后者修代码 |
+
+`content_mismatch` 是这次顺手补的一道闸：不校验的话，我们会拿**现在**的字节去给**旧**的 asset_id
+造文本，于是 chunk 挂在一个「说自己是 A 版、实际是 B 版内容」的资产下面——而且不报错。
+
+当前真实分布：`ok` 48、`unsupported_format` 60、`object_missing` 196。
+196 这个数不是坏消息，是**历史版本的对象已经被验证脚本清理了**，它被如实数出来而不是静默吞掉。
+
+### 为什么解析作业走 Trino，而不是 PyIceberg
+
+因为 `bronze.doc_asset` 在 Nessie 里**不是表，是视图**：SQLMesh 把物理表写成
+`sqlmesh__bronze.bronze__doc_asset__<指纹>`，再建一个同名视图指过去。所以：
+
+- `catalog.list_tables(('bronze',))` 只看得见 `doc_text`（我们这张真表）
+- Trino 里 `SHOW TABLES` 却看得见 `doc_asset`（视图）
+- PyIceberg 只能 load 表、不能 load 视图，直接调会得到
+  `NoSuchTableException: Table does not exist: bronze.doc_asset` —— **而表明明是有的**
+
+去读 `sqlmesh__bronze.*__<指纹>` 也能行，但那是内部实现：模型一改指纹就变，解析作业会突然读不到表。
+走 Trino 读视图是走公开的那一面。
+
+### 切片为什么按空行，为什么存 char 区间，为什么是 FULL
+
+- **按空行**：P1 只求通。计划把「结构感知切片 + 证据锚点」放在 P2，现在就做标题树切分的代价是
+  具体的——Stage 0 的假数据是一句话一份文档，拿它调「标题层级正确率」等于拿噪声调参。
+  先按空行切，索引/检索/拒答立刻能真跑起来，P2 换切法只换这一张模型。
+- **存 char 区间**：`anchor = <object_uri>#chars=<start>-<end>`。「锚点可解析率 100%」是 P2 的硬指标，
+  它此刻就得成立。只存段序号的话，切分规则一变（P2 换标题树）旧锚点全部失效；char 区间换切法也指得回去。
+  验证脚本第 ⑤ 组就是拿 `substr(原文, char_start+1, char_count)` 和 chunk 正文逐字比，**132/132 相同**。
+- **FULL 不是增量**：切片的正确性依赖「整篇文档一起看」。增量补切片会在文档更新时留下新旧混排的 chunk
+  ——同一份文档既有旧切法的块、又有新切法的块，两种切法的 char 区间互相对不上。
+  几十份文档全量重算几秒钟，用 FULL 换「任何时刻都能重放出一样的结果」是划算的。
+
+### 两处实现必须同口径（这是全链路最易悄悄分叉的地方）
+
+解析层用 Python 算 `block_count`，SQLMesh 用 `split(text, chr(10)||chr(10))` 切块。
+两边一旦不一致，就变成「这份文档应该有 5 块、实际 3 块」——**不会报错**，也没人会主动去查。
+所以 `verify-parse` 第 ④ 组是逐份文档比对这两个数，不是只看总数。
+
+同理，`chunk_id` 里绑了内容（`asset_id + 块序号 + 块内容` 的 md5）。
+切法一改 id 就该变、没改就不许变——变了说明评测集里的引用会静默指错。第 ⑥ 组 restate 一次切片，
+断言前后 id 集合**逐条相同**。
+
+### 编排侧怎么接
+
+```
+raw_<source> → bronze_doc_asset → silver_doc_object → parse_doc_asset → silver_doc_chunk
+```
+
+- `parse_doc_asset` **即使上游 bronze 这次跳过了也照跑**：跑一次的成本只是扫一遍已解析指纹，
+  而且它带自愈能力（上次崩了一半、某个格式后来支持了，这次都会补上）。幂等由 asset_id 保证。
+- `silver_doc_chunk` **只在本次解析真写了新行时才 restate**：FULL 模型重算等于整表重建，
+  文档量上来之后每小时重算一次是纯浪费。
 
 ---
 
@@ -1255,7 +1347,7 @@ dagster-daemon:
 
 ---
 
-## 三十一个坑（都踩过了，别再踩第二遍）
+## 三十五个坑（都踩过了，别再踩第二遍）
 
 
 ### 坑 1：`Cannot obtain metadata` —— 真因在 Nessie，不在 Trino
@@ -1732,6 +1824,47 @@ SQLMesh 默认在那儿建 `logs/sqlmesh_<ts>.log` → 每次 plan 都在最后�
 修法：`AND tick_body::json->>'job_name' = 'ingest_all_hourly'`。
 和坑 23（`count(DISTINCT event_id)`）是同一类事故：**断言没把「这是谁的数据」圈定清楚**。
 
+### 坑 32：`bronze.doc_asset` 在 PyIceberg 眼里不存在 —— 因为它是**视图**
+
+```
+NoSuchTableException: Table does not exist: bronze.doc_asset
+```
+
+而 Trino 里 `SHOW TABLES` 明明看得见。原因：SQLMesh 的物理表叫
+`sqlmesh__bronze.bronze__doc_asset__<指纹>`，`bronze.doc_asset` 是指过去的**视图**。
+`catalog.list_tables(('bronze',))` 只列表不列视图，所以看起来像「表根本没建」。
+
+`information_schema.tables.table_type` 一查就清楚（`VIEW` vs `BASE TABLE`）。
+真要读就用 Trino（`parse.run` 就是这么做的）；去读 `sqlmesh__*__<指纹>` 也能行，
+但那是内部实现，模型一改指纹就变。
+
+### 坑 33：EXTERNAL 表让 SQLMesh **看不见**上游变化 —— 切片不会自己刷新
+
+`bronze.doc_text` 由解析作业写，SQLMesh 只在 `external_models.yaml` 里声明它。
+于是解析写了新文本，SQLMesh 一无所知：`silver.doc_chunk` 不会重算，一直停在旧切法上。
+
+这和「bronze 看不见 raw 的变化」是**同一个问题换了一层**。解法也一样：编排层显式 restate。
+所以 `make parse` 是**两步**（解析 + `--restate-model silver.doc_chunk`），少一步就静默不生效。
+
+### 坑 34：`put_object` 的 key 必须带桶名，否则 `The specified bucket is not valid`
+
+造数时写 `_verify/<stamp>/x.md`，s3fs 会把第一段 `_verify` 当桶名 → `OSError: [Errno 22]`。
+正确写法是 `f"{spec.root}{stamp}/x.md"`（`spec.root` 已经包含 `contexta-landing/_verify/`）。
+报错信息完全不提「少了个桶」，只会让人怀疑 MinIO 挂了。
+
+### 坑 35：新加外部表时，plan 会把它列进「Added Models (Breaking)」—— 但它不会去动表
+
+第一眼很像 SQLMesh 要覆盖掉你刚建好的 Iceberg 表。实际它只是把这张外部表记进 state
+（diff 是从「上次的 state」比出来的，不是从物理表比的）。**验证方式**：
+
+```sql
+SELECT table_name, table_type FROM iceberg.information_schema.tables WHERE table_name = 'doc_text'
+-- 仍然是 BASE TABLE、行数不变，才是真的没被动
+```
+
+`Models needing backfill` 里也只会出现真正的模型（那次只有 `silver.doc_chunk`），
+这行比标题更可信 —— 有 backfill 才是要动数据。
+
 ---
 
 ## 目录
@@ -1794,15 +1927,20 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     ├── seeds/make_seed.py            # 造假数据源（按契约分发：文档 / 事件）
     ├── transforms/                   # SQLMesh 项目：raw → bronze → silver
     │   ├── config.yaml               # Trino 网关 + PG 状态库（sqlmesh 库 / state schema）
-    │   ├── external_models.yaml      # 两张 raw 表的列声明（跨仓只传表 + 列）
+    │   ├── external_models.yaml      # 三张外部表声明（2 raw + 1 bronze.doc_text）—— 跨仓只传表 + 列
     │   └── models/
     │       ├── bronze/doc_asset.sql     # FULL，一 asset 一行，按 ingested_at 取最新
     │       ├── bronze/ticket_event.sql  # FULL，一 event 一行，按 (源, event_id) 收重复接入
     │       ├── silver/doc_object.sql    # 增量 upsert，一对象一行（业务键）
-    │       └── silver/ticket_current.sql # 增量 upsert，一工单一行当前态（迟到事件不回写）
+    │       ├── silver/ticket_current.sql # 增量 upsert，一工单一行当前态（迟到事件不回写）
+    │       └── silver/doc_chunk.sql     # FULL，正文按空行切块 + char 区间锚点（P1 薄切）
+    ├── parse/                        # 解析层：字节 → 归一化文本（纯函数 + 一个作业）
+    │   ├── extract.py                # content_type + bytes → 文本；失败编码成 status，不抛异常
+    │   └── run.py                    # 读 bronze.doc_asset（走 Trino）→ bronze.doc_text，按内容指纹幂等
     ├── lakehouse/
     │   ├── catalog.py                # 唯一的 Iceberg 入口（含三个坑的规避 + ref 支持）
     │   ├── raw_tables.py             # raw 表定义（唯一真相：结构 + 分区 + 幂等键）
+    │   ├── parsed_tables.py          # bronze.doc_text 定义（解析层的出口，EXTERNAL 给 SQLMesh）
     │   ├── rows.py                   # 契约报文 → raw 行（拍平 + 幂等键取值 + Arrow 组装）
     │   └── refs.py                   # tag / log / rollback —— 回看与回退只从这走
     ├── tests/                        # 契约测试：doc_asset 1 正 6 反 / ticket_event 1 正 5 反
@@ -1813,7 +1951,8 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     │   ├── m5_silver.py              # DoD：silver 五组（含重建安全回归）
     │   ├── m6_multi_source.py        # DoD：多源六组（含跨源同内容不互吃的回归）
     │   ├── m7_ticket.py              # DoD：加一张表六条（含「重导出不重复入库」）
-    │   └── m8_ticket_silver.py       # DoD：工单事实表九组（迟到事件 / 重开 / 跨租户）
+    │   ├── m8_ticket_silver.py       # DoD：工单事实表九组（迟到事件 / 重开 / 跨租户）
+    │   └── m9_parse_chunk.py         # DoD：解析与切片八组（失败可见 / 块数同口径 / 锚点逐字回指）
 ```
 
 ---
@@ -1860,3 +1999,13 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
    要真收到，得有一群人愿意被打扰：那是团队约定，不是代码问题；
 10. **tag 清理约定**：`release_*` 长期保留、`pre_rollback_*` 90 天、`seed_*.<batch>.*`
    随批次过期。tag 会堆积，现在只有 main + 几个批次 tag，还来得及定规矩。
+11. ~~**解析 + 切片（P1 的第三截）**~~ —— **已做（2026-12-04）**：正文第一次进湖仓。
+    `bronze.doc_text`（EXTERNAL，解析作业写）+ `silver.doc_chunk`（FULL，按空行切、带 char 区间锚点）。
+    实测 48 份解出正文、60 份 pdf/docx 明确标 `unsupported_format`、196 份历史版本标 `object_missing`；
+    锚点 132/132 逐字回指。编排侧 `parse_doc_asset → silver_doc_chunk` 已接进每小时的链。
+    见「解析与切片：正文第一次进湖仓」；
+12. **P1 还剩两截**（计划的出门条件是「raw → chunk → 索引 → answer 全通（mock-llm）」）：
+    · **索引薄切**：`idx.chunk_lexical` 先能查一条（pg_bigm / GIN），不接 embedding；
+    · **RAG 骨架**：接口给 `answer / citations / evidence_ids / release_id / trace_id`，
+      **无锚点时明确拒答**——这条不依赖模型，现在就能真跑。
+    两者都不等 P2 的真实解析：现在这批 chunk 已经够验通路。

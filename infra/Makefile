@@ -151,6 +151,18 @@ verify-bronze:   ## DoD：薄切下游（稳定名字/口径对/去重真生效/
 verify-silver:   ## DoD：silver 当前态（口径/一对象一行/upsert 不追加/重建不丢）
 	@$(PY) $(DATA_MODEL)/verify/m5_silver.py
 
+parse:           ## 解析正文并重切：字节 → bronze.doc_text → silver.doc_chunk
+	@test -x $(SQLMESH) || (echo "先 make env"; exit 1)
+	@# 第 1 步：解析（按内容指纹幂等，没有新文档时就是 0 行）
+	@$(WITH_ENV) cd $(DATA_MODEL) && $(PY) -m parse.run
+	@# 第 2 步：重切。**必须显式 restate** —— bronze.doc_text 是 EXTERNAL 表，
+	@# SQLMesh 看不见它的内容变化，不 restate 就一直停在旧切法上（和 raw → bronze 同一个问题）。
+	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) plan prod --auto-apply --no-prompts \
+		--restate-model silver.doc_chunk
+
+verify-parse:    ## DoD：解析与切片（失败可见/块数同口径/锚点逐字回指/id 稳定）
+	@$(WITH_ENV) $(PY) $(DATA_MODEL)/verify/m9_parse_chunk.py
+
 dagster-home:    ## 准备 DAGSTER_HOME：把 dagster.yaml / workspace.yaml 软链进去（幂等，不覆盖本地运行态）
 	@mkdir -p $(DAGSTER_HOME)
 	@ln -sfn $(ORCHESTRATION)/dagster.yaml $(DAGSTER_HOME)/dagster.yaml
@@ -236,7 +248,7 @@ verify-daemon:   ## DoD：常驻真常驻（容器在跑/kill 后自己回来/�
 race-probe:      ## 取证（不是 DoD）：多个 plan 同时跑会怎样；跑在 state 克隆库上，不碰真库
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/race_probe.py
 
-verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 十四项 DoD 都跑
+verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-parse verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 十五项 DoD 都跑
 
 tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
 	@test -n "$(NAME)" || { echo "用法：make tag NAME=release_2026_12_03"; exit 1; }

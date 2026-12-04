@@ -7,7 +7,7 @@
 ## 拓扑：**按源一个 raw asset，按契约一个 bronze asset**
 
     raw_seed_s3_apac  ┐
-    raw_seed_s3_emea  ├─▶ bronze_doc_asset ─▶ silver_doc_object
+    raw_seed_s3_emea  ├─▶ bronze_doc_asset ─▶ silver_doc_object ─▶ parse_doc_asset ─▶ silver_doc_chunk
     raw_seed_verify   ┘        （契约 doc_asset）      ← 探针源，不进定时任务
 
     raw_seed_ticket_apac ┐
@@ -15,6 +15,15 @@
     raw_seed_ticket_emea ┘        （契约 ticket_event）
 
     每小时的 schedule 跑「除探针源之外的全部」，见文件末尾「定时」那节。
+
+## 解析与切片这两节为什么在编排层，而不在 data-model 里自己串
+
+因为它们的触发条件不在自己手里：
+  · `parse_doc_asset` 要等「有新文档落进来」—— 那个信号只有编排层看得见（bronze 的落行数）；
+  · `silver_doc_chunk` 的上游 `bronze.doc_text` 是 **EXTERNAL 表**，SQLMesh 看不见它的内容变化
+    （和 raw 对 bronze 是同一个问题）。没人 restate，它就一直停在旧切法上。
+
+两条都比「跑一次命令」多一个「什么时候该跑」的判断，所以归编排层。数据加工本身仍归 data-model。
 
 上一版是**一个** `raw_doc_asset` 加上一个 `source` 配置项。能跑，但控制面上是瞎的：
 UI 里看到的是「同一个 asset 被物化了 12 次」，分不出哪个源跑过、哪天跑过；
@@ -123,6 +132,7 @@ if str(DATA_MODEL) not in sys.path:
     sys.path.insert(0, str(DATA_MODEL))
 
 from ingest import db, registry, run as ingest_run  # noqa: E402
+from parse import run as parse_run  # noqa: E402
 
 # orchestration/ 自己也得在 sys.path 上。Dagster 用 `python_file` 方式加载本文件时，
 # **不保证**把同目录塞进 sys.path（workspace.yaml 里 working_directory 指的是 PLATFORM）。
@@ -141,8 +151,9 @@ SQLMESH_BIN = Path(sys.executable).parent / "sqlmesh"
 # 以及下游该拿哪个模型的输出当证据。契约没登记在这里 = 有源声明了它但编排不知道怎么跑，
 # 下面 _contract_sources() 会当场报错（不静默跳过）。
 # silver 为 None 表示这个契约暂时只到 bronze —— 现在两个契约都到底了。
+# chunks 只有文档才有：工单是事件流，没有「正文」可切。缺这个键 = 这个契约没有解析/切片两节。
 CONTRACTS: dict[str, dict[str, str | None]] = {
-    "doc_asset": {"silver": "silver.doc_object"},
+    "doc_asset": {"silver": "silver.doc_object", "chunks": "silver.doc_chunk"},
     "ticket_event": {"silver": "silver.ticket_current"},
 }
 
@@ -572,6 +583,100 @@ def _make_silver_asset(contract: str, bronze_asset_name: str, silver_model: str)
     return _silver
 
 
+# ------------------------------------------------------- 解析（按契约，只有文档有）
+
+def _make_parse_asset(contract: str, bronze_asset_name: str):
+    """解析：把 bronze 里的「对象引用」变成 bronze.doc_text 里的「正文」。
+
+    为什么不经过 subprocess 调 `python -m parse.run`：解析作业是 data-model 的普通模块，
+    已经在 sys.path 上（和 ingest 一样），直接调函数能拿到结构化结果。
+    走子进程的话，「这批解析了几份、几份没成功」只能靠正则去扒中文输出 ——
+    那种代码一旦输出文案改了就静默失效，而失效之后看起来像「没有新文档」。
+    """
+    @asset(name=f"parse_{contract}", group_name="transform", compute_kind="python",
+           deps=[AssetKey(bronze_asset_name)], retry_policy=RETRY_POLICY)
+    def _parse(context: AssetExecutionContext) -> dict:
+        """**即使上游 bronze 这次跳过了也照跑。**
+
+        和 bronze 的判断不一样：bronze 跳过意味着「没有新数据，重算纯浪费」；
+        而解析跑一次的成本是「扫一遍已解析指纹」，而且它带自愈能力 ——
+        上次跑到一半崩了、或者某个格式后来支持了，这次都会补上。
+        把「有没有新文档」的判断交给它自己（按 asset_id 幂等），比在这里猜更可靠。
+        """
+        try:
+            result = parse_run.parse_all()
+        except Exception as e:  # noqa: BLE001 - 连不上 Trino 之类，必须是失败
+            raise Failure(description=f"解析失败（契约 {contract}）：{type(e).__name__}: {e}") from e
+
+        meta = {
+            "contract": contract,
+            "parsed": result.parsed,
+            "skipped_already_parsed": result.skipped,
+            **{f"status_{k}": v for k, v in sorted(result.by_status.items())},
+            "nessie_commit_hash": (result.commit_hash[:16] + "…") if result.commit_hash else "",
+        }
+        context.add_output_metadata(meta)
+        if result.failures:
+            # 打印但**不 raise**：一份 pdf 解不了不该让整条链停下（P1 认这个格式）。
+            # 但必须让它出现在日志和元数据里 —— 静默跳过会让「解析成功率」变成一个谜。
+            context.log.warning(
+                f"{len(result.failures)} 份未解出正文（不影响本批其它文档）：\n  "
+                + "\n  ".join(result.failures[:5])
+            )
+        context.log.info(f"解析完成：写入 {result.parsed} 行，跳过 {result.skipped} 行，状态 {result.by_status}")
+        return {
+            "parsed": result.parsed,
+            "skipped": result.skipped,
+            "by_status": result.by_status,
+            "commit_hash": result.commit_hash,
+        }
+
+    return _parse
+
+
+# ------------------------------------------------------- 切片（按契约，只有文档有）
+
+def _make_chunk_asset(contract: str, parse_asset_name: str, chunk_model: str):
+    """切片：bronze.doc_text → silver.doc_chunk。**只有解析真写了新行才重算。**
+
+    这张模型是 FULL（切片必须按整篇重算，理由见模型头的注释），所以「每次都重算」
+    在文档量上来之后会变成每小时一次的纯浪费。跳过条件就是这次的 parsed 行数，
+    和 bronze/silver 用 rows_landed 决定跑不跑是同一套逻辑。
+    """
+    name = chunk_model.replace(".", "_")
+
+    @asset(name=name, group_name="transform", compute_kind="sqlmesh",
+           deps=[AssetKey(parse_asset_name)], retry_policy=RETRY_POLICY)
+    def _chunk(context: AssetExecutionContext) -> dict:
+        facts = _upstream_facts(context, [AssetKey(parse_asset_name)])
+        upstream = facts.get(parse_asset_name)
+        if upstream is None:
+            context.log.warning("本 run 没有解析产物 —— 不知道有没有新文档，跳过重算（不猜）。")
+            context.add_output_metadata({"skipped": True, "reason": "上游 parse 未在本 run 物化"})
+            return {"skipped": True, "chunks": None}
+
+        parsed = int(upstream.get("parsed") or 0)
+        if parsed == 0:
+            context.log.info("本次没有新解析的文档 —— 切片不重算（FULL 模型重算=整表重建）。")
+            context.add_output_metadata({"skipped": True, "reason": "本次解析 0 行", "by_status": upstream.get("status_ok", 0)})
+            return {"skipped": True, "chunks": None}
+
+        code, out = _run_plan(context, ["--restate-model", chunk_model])
+        if code != 0:
+            raise Failure(description=f"切片 plan 失败（退出码 {code}）：\n{out[-1500:]}")
+        rows = _backfilled_rows(out, chunk_model)
+        context.add_output_metadata(
+            {
+                "skipped": False,
+                "upstream_parsed": parsed,
+                "chunks": rows if rows is not None else "（plan 输出里没提这个模型，见日志）",
+            }
+        )
+        return {"skipped": False, "chunks": rows}
+
+    return _chunk
+
+
 # ------------------------------------------------------------------------ 装配
 
 _SOURCES_BY_CONTRACT = _contract_sources()
@@ -587,9 +692,20 @@ SILVER_ASSETS = {
     if CONTRACTS[contract]["silver"]
 }
 
+# 解析与切片只给「有 chunks 的契约」（现在是 doc_asset）。工单是事件流，没有正文可切。
+PARSE_ASSETS = {
+    contract: _make_parse_asset(contract, f"bronze_{contract}")
+    for contract in _SOURCES_BY_CONTRACT
+    if CONTRACTS[contract].get("chunks")
+}
+CHUNK_ASSETS = {
+    contract: _make_chunk_asset(contract, f"parse_{contract}", CONTRACTS[contract]["chunks"])
+    for contract in PARSE_ASSETS
+}
+
 
 def chain_for(source_id: str) -> list:
-    """某个源这一条链的 asset 列表：raw → bronze → (silver)。
+    """某个源这一条链的 asset 列表：raw → bronze → (silver) → (parse) → (chunk)。
 
     给 run.py 和 DoD 用。**按源选，不按契约选** —— 一次运行只接一个源，
     所以链条上只需要那个源的 raw 和它契约的 bronze；同契约的其它源不在这次 run 里，
@@ -601,6 +717,10 @@ def chain_for(source_id: str) -> list:
     chain = [RAW_ASSETS[source_id], BRONZE_ASSETS[contract]]
     if contract in SILVER_ASSETS:
         chain.append(SILVER_ASSETS[contract])
+    # 解析/切片挂在 silver 之后：它们消费的是「已落定的内容版本」，不是接入流水。
+    if contract in PARSE_ASSETS:
+        chain.append(PARSE_ASSETS[contract])
+        chain.append(CHUNK_ASSETS[contract])
     return chain
 
 
@@ -617,7 +737,13 @@ def silver_asset_name(contract: str) -> str | None:
     return model.replace(".", "_") if model else None
 
 
-_ALL = [*RAW_ASSETS.values(), *BRONZE_ASSETS.values(), *SILVER_ASSETS.values()]
+_ALL = [
+    *RAW_ASSETS.values(),
+    *BRONZE_ASSETS.values(),
+    *SILVER_ASSETS.values(),
+    *PARSE_ASSETS.values(),
+    *CHUNK_ASSETS.values(),
+]
 
 
 # ------------------------------------------------------------------- 定时
