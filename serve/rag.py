@@ -1,0 +1,330 @@
+"""RAG 编排：一次问答的完整链路，不含 HTTP。
+
+    question ──▶ 检索（PG 词法索引）──▶ 引用校验（Iceberg 锚点）──▶ 生成（provider）──▶ 五字段
+
+## 为什么把「拒绝」和「降级」分成两件事
+
+这两件事在症状上都是「没给出正常答案」，但它们该触发完全不同的运维动作：
+
+  · **拒答**（refused）—— 证据这一侧出了问题：没命中、锚点找不到、锚点表查不了。
+    正确的处置是**修数据或修索引**，重试通常没用。
+  · **降级**（degraded）—— 证据齐了，生成这一侧挂了。
+    正确的处置是**看 provider**，而且用户现在就该拿到证据（把命中原文摆出来，引用照给）。
+
+混成一个 500 的后果是：日志里两件事长一个样，值班的人分不清该翻哪个系统的日志。
+计划 B7 要的「断网返回结构化 fallback，不抛 500」，落点就是这个区分。
+
+## 为什么 release_id 取「命中行自己的批次」
+
+不是另查一次 `idx.index_release`。两次查询之间如果正好发生批次切换，
+答案会挂在 A 批的引用上、却声称自己属于 B 批 —— 这种错配不会报错，
+只会在回滚对账时对不上。**能从同一份数据里读出来的东西，不要分两次读。**
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import time
+import uuid
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+from serve import citations as ct
+from serve import lexical_index as lx
+from serve import llm
+
+TRACE_LOG = os.environ.get("CONTEXTA_TRACE_LOG", "")
+
+
+@dataclass
+class AnswerResult:
+    # ── 计划 B7 点名的五字段 ───────────────────────────────────────────
+    answer: str
+    citations: list[ct.Citation]
+    evidence_ids: list[str]
+    release_id: str
+    trace_id: str
+    # ── 五字段之外：这五个是给运维和 DoD 看的，缺了它们「为什么拒答」就只能猜 ──
+    refused: bool = False
+    refusal_reason: str | None = None
+    degraded: bool = False
+    degraded_reason: str | None = None
+    dropped: list[dict] = field(default_factory=list)
+    data_release_id: str = ""
+    # 这条问句是靠什么命中的（ident / whole / term / none）。
+    # 放响应里而不是只放日志：客户端能据此判断「这次答案是不是靠一个宽泛的词捞出来的」。
+    query_strategy: str = ""
+    provider: str = ""
+    unknown_citation_numbers: list[int] = field(default_factory=list)
+    elapsed_ms: int = 0
+
+    def as_dict(self) -> dict:
+        d = asdict(self)
+        d["citations"] = [c.as_dict() for c in self.citations]
+        return d
+
+
+def new_trace_id() -> str:
+    """16 位十六进制。不用完整 uuid：日志里一眼能跟住一行就够了，
+    而短 id 在 `grep` 和口头沟通里都省事。碰撞概率对单机服务的单次请求而言无关紧要。"""
+    return uuid.uuid4().hex[:16]
+
+
+# ── 问句 → 检索词 ─────────────────────────────────────────────────────────
+# 词法索引只做子串匹配，而接口收到的是**问句**。这两者之间的落差必须在这里补上，
+# 否则「重启网关的步骤是什么」会一条都查不到 —— 因为正文里不会出现「是什么」这三个字。
+#
+# 为什么不把这件事推给 P2 的向量检索：那是召回率的战场，不是可用性的战场。
+# P1 的目标是「链带电」，一条问句查不出东西的接口不叫带电，叫空转。
+#
+# 但也不能退化成「随便切个词去查」：那样随便什么问句都会命中一堆无关块，
+# 接口看起来很灵，实际在撒谎。所以顺序是**从具体到宽泛**，一命中就停：
+#   ① 标识符（E-1042 这种，词法层有专门一条精确路）
+#   ② 整句（短查询 / 直接贴错误码时最准）
+#   ③ 切片（按疑问词和助词切开，长词优先 —— 长词更具体）
+STOPWORDS = re.compile(
+    r"(是什么|为什么|怎么样|怎么办|怎么|如何|哪些|哪个|多少|是否|请问|告诉我|一下|"
+    r"的话|的|了|吗|呢|吧|呀|啊|以及|和|与)"
+)
+PUNCT = re.compile(r"[？?。，,、；;：:！!（）()\[\]【】\"'“”‘’\s]+")
+
+
+def query_terms(question: str) -> list[tuple[str, str]]:
+    """从问句里抽出「值得拿去检索」的片段。返回 [(来源标签, 检索词)]，按具体程度排序。
+
+    标签（ident / whole / term）会原样进响应和日志：它是「这条问句靠什么命中的」。
+    **空列表 = 这条问句没救了**，调用方据此走 no_hits，而不是随便切个字去查。
+    """
+    q = (question or "").strip()
+    if not q:
+        return []
+
+    terms: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def add(label: str, text: str) -> None:
+        if text and text not in seen:
+            seen.add(text)
+            terms.append((label, text))
+
+    # ① 标识符优先：E-1042 这种，词法层有一条专门的精确路（normalized_idents）。
+    #    放在整句前面，是因为「E1042 是什么错误」这种问句里，整句必然查不到，
+    #    而错误码本身是**唯一必须精确**的检索 —— 语义检索在「一模一样的字符串」上是弱项。
+    for tok in lx.normalize_idents(q).strip().split()[:2]:
+        add("ident", tok)
+
+    # ② 整句（去掉标点，保留中间原样）：短查询和直接贴错误码时最准。
+    whole = PUNCT.sub("", q)
+    add("whole", whole)
+
+    # ③ 切片：按疑问词和助词切开，长的在前 —— 长词更具体。
+    parts: list[str] = []
+    for chunk in STOPWORDS.split(whole):
+        piece = PUNCT.sub("", chunk or "")
+        if len(piece) >= 2:
+            parts.append(piece)
+    parts.sort(key=len, reverse=True)
+    for p in parts[:3]:
+        add("term", p)
+
+    return terms
+
+
+def retrieve(question: str, limit: int) -> tuple[list[dict], dict, str]:
+    """检索 + 取批次信息。返回 (hits, release, strategy)。
+
+    `strategy` 是**必须返回**的，不是调试信息：它让「为什么这条问句查得到 / 查不到」
+    变成可观测的事实。没有它，空结果只能靠猜是「语料里没有」还是「查询词切坏了」。
+
+    连接在这里开、在这里关：P1 是单机低频服务，连接池是 P3 的事。
+    但**先写清楚它为什么可以没有池** —— 没有池的前提是「一个请求一次连接」，
+    将来加了池，这个函数就是唯一要改的地方。
+    """
+    terms = query_terms(question)
+    hits: list[dict] = []
+    strategy = "none"
+
+    with lx.pg_conn() as conn:
+        for label, term in terms:
+            # 一命中就停：从具体往宽泛试，第一个有结果的就已经是最具体的那个。
+            # 继续往下试只会把更宽的匹配混进来，让「精确命中」和「碰巧含有」并列 ——
+            # 而并列之后，排序分不出它们，用户也就分不出。
+            hits = lx.search(conn, term, limit)
+            if hits:
+                strategy = label
+                break
+
+    release = {}
+    if hits:
+        # 命中行自带批次号，直接用（理由见模块 docstring）。
+        rid = hits[0]["index_release_id"]
+        release = {"index_release_id": rid}
+        with lx.pg_conn() as conn:
+            row = conn.execute(
+                "SELECT data_release_id, chunk_count FROM idx.index_release WHERE index_release_id = %s",
+                (rid,),
+            ).fetchone()
+        if row:
+            release["data_release_id"] = row[0]
+            release["chunk_count"] = row[1]
+    else:
+        # 没命中时仍然要报「查的是哪一批」：拒答的日志里如果没有批次号，
+        # 「是不是索引还没建」这件事就得去翻 PG 才能回答。
+        release = current_release()
+    return hits, release, strategy
+
+
+def _log(record: dict) -> None:
+    """结构化一行 JSON。**故意不做花哨格式化** —— 它的消费者是 grep 和以后的日志采集，
+    不是人。`CONTEXTA_TRACE_LOG` 指了文件就同时落盘（DoD 靠它断言「trace 真的贯穿」）。"""
+    line = json.dumps(record, ensure_ascii=False)
+    print(line, file=sys.stdout, flush=True)
+    if TRACE_LOG:
+        p = Path(TRACE_LOG)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with p.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+
+def current_release() -> dict:
+    """当前 ready 批次。没有批次时返回空 dict，**不抛** —— 服务要能回答「还没建索引」。"""
+    with lx.pg_conn() as conn:
+        row = conn.execute(
+            "SELECT index_release_id, data_release_id, chunk_count "
+            "FROM idx.index_release WHERE state = 'ready'"
+        ).fetchone()
+    if not row:
+        return {}
+    return {"index_release_id": row[0], "data_release_id": row[1], "chunk_count": row[2]}
+
+
+
+def _refuse(trace_id: str, reason: str, release: dict, strategy: str = "none", **extra) -> AnswerResult:
+    """拒答。`answer` 里放的是**给用户看的理由**，不是空串 ——
+    「为什么没有答案」本身就是信息，空串会让人以为是 bug。"""
+    messages = {
+        "no_hits": "没有检索到与该问题相关的资料。",
+        "unanchorable": "检索到了候选资料，但无法定位到原文，因此不作答。",
+        "anchor_check_unavailable": "暂时无法校验引用来源，为避免给出无法核实的答案，本次不作答。",
+    }
+    return AnswerResult(
+        answer=messages.get(reason, "本次不作答。"),
+        citations=[],
+        evidence_ids=[],
+        release_id=release.get("index_release_id", ""),
+        trace_id=trace_id,
+        refused=True,
+        refusal_reason=reason,
+        data_release_id=release.get("data_release_id", ""),
+        query_strategy=strategy,
+        **extra,
+    )
+
+
+def answer(
+    question: str,
+    top_k: int = 5,
+    provider_name: str | None = None,
+    trace_id: str | None = None,
+) -> AnswerResult:
+    t0 = time.perf_counter()
+    tid = trace_id or new_trace_id()
+    result: AnswerResult
+
+    hits, release, strategy = retrieve(question, top_k)
+
+    # ① 没命中：拒答。这里**先于** provider 判断 —— 没证据的时候连模型都不该调，
+    #    否则会拿到一段像模像样的、完全无据的回答，而那正是 B8 要消灭的东西。
+    if not hits:
+        result = _refuse(tid, "no_hits", release, strategy)
+        result.elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        _log({"trace_id": tid, "event": "answer", "refused": True, "reason": "no_hits",
+              "q": question[:80], "elapsed_ms": result.elapsed_ms})
+        return result
+
+    # ② 引用校验。抛 = 校验本身做不了 → 拒答（fail-closed，理由见 citations.py）。
+    try:
+        validated = ct.validate(hits)
+    except ct.AnchorUnavailable as e:
+        result = _refuse(tid, "anchor_check_unavailable", release, strategy, degraded_reason=e.reason)
+        result.elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        _log({"trace_id": tid, "event": "answer", "refused": True, "reason": "anchor_check_unavailable",
+              "detail": e.reason, "q": question[:80], "elapsed_ms": result.elapsed_ms})
+        return result
+
+    # ③ 全被剔掉 = 这一批命中都指不回原文 → 拒答。局部坏的不拒（见 citations.validate）。
+    if validated.all_dropped:
+        result = _refuse(tid, "unanchorable", release, strategy, dropped=validated.dropped)
+        result.elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        _log({"trace_id": tid, "event": "answer", "refused": True, "reason": "unanchorable",
+              "dropped": len(validated.dropped), "q": question[:80], "elapsed_ms": result.elapsed_ms})
+        return result
+
+    evidence = [
+        llm.Evidence(n=c.n, chunk_id=c.chunk_id, object_uri=c.object_uri, text=c.quote)
+        for c in validated.citations
+    ]
+
+    provider = llm.get_provider(provider_name)
+    degraded = False
+    degraded_reason = None
+    try:
+        text_answer = provider.generate(question, evidence)
+    except llm.ProviderUnavailable as e:
+        # 证据在，生成挂了 → **降级**，把原文交出去。这不是拒答：
+        # 用户拿到的每条引用都是可点开的，只是没有人替他把话说圆。
+        degraded = True
+        degraded_reason = e.reason
+        text_answer = _fallback_answer(question, validated.citations)
+
+    unknown = _unknown_citation_numbers(text_answer, validated.citations)
+
+    result = AnswerResult(
+        answer=text_answer,
+        citations=validated.citations,
+        evidence_ids=[c.evidence_id for c in validated.citations],
+        release_id=release.get("index_release_id", ""),
+        trace_id=tid,
+        degraded=degraded,
+        degraded_reason=degraded_reason,
+        dropped=validated.dropped,
+        data_release_id=release.get("data_release_id", ""),
+        provider=provider.name,
+        unknown_citation_numbers=unknown,
+        query_strategy=strategy,
+    )
+    result.elapsed_ms = int((time.perf_counter() - t0) * 1000)
+
+    _log({
+        "trace_id": tid, "event": "answer", "refused": False, "degraded": degraded,
+        "degraded_reason": degraded_reason, "citations": len(validated.citations),
+        "dropped": len(validated.dropped), "unknown_citation_numbers": unknown,
+        "release_id": result.release_id, "strategy": strategy, "q": question[:80], "elapsed_ms": result.elapsed_ms,
+        "at": datetime.now(timezone.utc).isoformat(),
+    })
+    return result
+
+
+def _fallback_answer(question: str, cites: list[ct.Citation]) -> str:
+    """生成不可用时的兜底。**只摆证据，不谈结论** —— 一旦它开始总结，
+    它就成了一个没人验证过的模型，而它恰恰是在主模型不可用时顶上的那个。"""
+    lines = [f"（生成服务暂不可用，以下为检索到的原文，共 {len(cites)} 条）"]
+    for c in cites:
+        lines.append(f"- [{c.n}] {c.quote}")
+    return "\n".join(lines)
+
+
+def _unknown_citation_numbers(text: str, cites: list[ct.Citation]) -> list[int]:
+    """答案里出现、但引用表里没有的编号。
+
+    P1 只检测不处置：mock 是抽取式的，永远合规，所以这个检查在 P1 **恒为空** ——
+    它的价值要到接真模型那天才兑现。现在就写，是因为那时改它要同时改 DoD 和契约；
+    而空集合也是可断言的（「编号幻觉为零」本身就是一条断言）。
+    """
+    valid = {c.n for c in cites}
+    seen = {int(m) for m in re.findall(r"\[(\d+)\]", text or "")}
+    return sorted(seen - valid)

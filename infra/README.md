@@ -30,6 +30,7 @@
 | **解析 + 切片** | ✅ 成立 | 正文第一次进湖仓：`bronze.doc_text` 解出 48 份、60 份 pdf/docx 明确标 `unsupported_format`、196 份历史版本标 `object_missing`（对象已被清理）；`silver.doc_chunk` 按空行切 132 块，**锚点按 char 区间截回原文逐字相同（132/132）**，`block_count` 与 chunk 行数逐份对得上，全量重算后 `chunk_id` 集合不变。编排侧 raw→bronze→parse→chunk 一条 run 走通 |
 | **证据锚点** | ✅ 成立 | 锚点从 chunk 里拆成独立表 `silver.evidence_anchor`（locator 存 JSON）：147 个 chunk 全被覆盖、无孤儿锚点；`resolved` 是**算出来的不是标的**——区间偏移一位 / 长度减一 / 改成 0-based 三种改坏方式都全部失配；locator 结构受控（恰 3 个 key、kind=chars）；Python 独立解析 locator 回原文与 SQL 判定互为证据（147/147 逐字相同） |
 | **词法索引** | ✅ 成立 | `idx.chunk_lexical` 158 块可检索，两个 GIN 都挂在 `gin_bigm_ops` 上：中文两字词索引返回的候选数**正好等于真命中数**（两万行实验里 200/200，堆块只读 3 个）；`pg_trgm` 在同样数据上索引返回**全部 20000 行**、规划器干脆放弃它；`E1042` 能命中 `E-1042` 且排在 `E10420` 之前；批次号由内容算出（重建两次同号同哈希），`data_release_id` 钉在 Nessie commit 上，切换后 `ready` 恰好一个 |
+| **RAG 骨架** | ✅ 成立 | 一条命中三种结局，各自可区分：**正常**五字段齐全（`release_id` 等于当前 ready 批次、`evidence_ids` 与 citations 逐条对齐）；**降级**（provider 挂了）摆原文 + 引用、`degraded:true` 而不是拒答；**拒答**三种原因分得开（`no_hits` / `unanchorable` / `anchor_check_unavailable`）。引用真能回溯：每条按 locator 字符区间截回原文与 `quote` 对齐。三段反事实：索引里塞一条锚点不存在的行 → 拒答（塞之前是 `no_hits`，说明不是碰巧）；Trino 指到不存在的端口 → fail-closed 而不是放行；同幂等键发两次 → 库里 1 行且 `executed_at` 逐字节相同。G1 门通：`chat → retrieve → generate → citations` 一条链，假数据也带引用 |
 | **编排** | ✅ 成立 | Dagster 把 raw → bronze → silver 串成依赖链：落了才触发、上游失败下游不跑、重跑不空转、传播只算一次。**每个源一条自己的链**（`raw_<source>`），可单独重跑 |
 | **Nessie 持久化** | ✅ 已修 | version store 换 JDBC（PG `nessie` 库）；`docker restart` 后 13 个引用 / 37 行 / 41 条 commit 全在，按 tag 仍能读回 18 行 |
 | **多源** | ✅ 成立 | 第二个源（欧非库）只加了一个 YAML：raw/bronze/silver 三层自动容纳、水位各走各的、缺省策略按源生效；跨源同内容不互相吃 |
@@ -1516,7 +1517,132 @@ dagster-daemon:
 
 ---
 
-## 四十四个坑（都踩过了，别再踩第二遍）
+## RAG 骨架：一条命中的三种结局
+
+前面几节证明的是「数据对、锚点准、索引快」。这一节要证明的是另一件事：
+**用户点发送的那一刻，这些性质还在不在。**
+
+一次检索命中可以走向三种结局。它们看起来都是「接口回了一个 JSON」，
+但该做的事完全不同：
+
+| 结局 | 触发条件 | 响应长什么样 | 该被叫醒的是谁 |
+|---|---|---|---|
+| 正常 | 证据齐 + 生成成功 | 五字段齐全，`refused: false` | 没人 |
+| 降级 | 证据齐 + **生成挂了** | 摆出原文 + 完整引用，`degraded: true` | 看 provider |
+| 拒答 | **证据不成立** | `refused: true` + 可区分的原因 | 看数据 / 看索引 / 看 Trino |
+
+混成一个 500 的后果很具体：日志里这三件事长一个样，值班的人分不清该翻哪个系统的日志。
+所以 `degraded` 和 `refused` 是两个独立的布尔，而不是一个 `ok: false`。
+
+### 拒答用 200，不用 4xx
+
+「没有答案」不是传输层错误，是一个**有理由的结果**。用 4xx 表达它的后果：
+客户端要么把「没找到资料」当成 bug 抛给用户，要么在 `catch` 里把它和服务故障一起重试 ——
+而重试对拒答毫无用处（数据没变，结论不会变）。
+
+拒答的理由是三个，不是「一个失败」：
+
+- `no_hits` —— 语料里没有。修法是补文档，不是修代码；
+- `unanchorable` —— 命中了，但指不回原文。修法是查索引和锚点的一致性；
+- `anchor_check_unavailable` —— 校验本身做不了（Trino 挂了 / 超时）。修法是看 Iceberg 那一侧。
+
+第三个是这一节里最值钱的一条。
+
+### 校验做不了的时候，答案是「不答」
+
+`/rag/answer` 在返回之前，会把每条引用的 `evidence_id` 拿去 `silver.evidence_anchor`
+批量查一次，要求「找得到 + `resolved = true`」。
+
+查不了的时候有两条路：放行（相信索引）或者拒答。**选拒答。**
+
+因为「这次没答案」是可恢复的（重试就好），而「引用是假的」不会报错 ——
+它看起来完全正常，用户点开才发现文档里没这段。到那一步，毁掉的不是这一次答案，
+是以后所有引用都不被信任。
+
+验证这一条的办法是把 `TRINO_PORT` 指到 1（必然连不上），期望 `refused: true`
+且理由是 `anchor_check_unavailable`。**它证明的是「查不了」不会被当成「没问题」。**
+
+### 为什么只有 `/rag/answer` 回查，`/rag/search` 不查
+
+两个接口的承诺不同：
+
+- `search` 返回**候选**，明说「这些可能相关」。它不构成断言，不为引用担责；
+  给它加一次跨存储查询，等于让检索接口跟着 Iceberg 一起慢、一起挂。
+- `answer` 返回**结论**，每条都挂着引用。这里必须回查。
+
+一句话：**承诺越重，校验越严。** 这一条同时解释了为什么 `/rag/search` 允许返回锚点已坏的块
+（DoD ③ 组故意造了一条，它确实能被搜到），而同一个东西走到 `/answer` 就会被拒。
+
+### 索引不是真相 —— 这一条被造出来了
+
+`idx.chunk_lexical.anchor_id` 是构建时抄过去的一个字符串。它**自称**指向一个锚点，
+索引本身证明不了这一点。
+
+DoD 的 ③ 组往当前 ready 批次里插了一行，锚点指向一个不存在的 id，
+然后拿一个独特词去查。期望的结果不是「查不到」，而是：
+
+- 塞之前：`no_hits`（说明后面的拒答不是碰巧）；
+- 塞之后：`unanchorable`，且 `citations` 为空数组。
+
+**「索引说它有锚点」和「锚点真的存在」是两件事**，这句话只有在有人故意把它们拆开过一次之后，
+才算被验证过。
+
+### 幂等：唯一约束，不是日志
+
+计划 B9 要求 `idempotency_key` 落库，但表清单里没给它位置（见 ADR 0004）。
+落成 `ops.idempotency_key`，主键就是 key。
+
+不用 `ops.audit_event` 查重，理由只有一条：**那是个唯一约束问题，不是日志问题。**
+
+```python
+if not _audited(key):   # ← 两个并发请求同时在这里得到 False
+    do_side_effect()
+    _audit(key)
+```
+
+中间那段空白没有任何东西能拦住它们。给审计表加 `UNIQUE(key)` 又和它的语义冲突
+（审计要如实记录，包括重复）。所以裁决交给数据库：`INSERT ... ON CONFLICT DO NOTHING RETURNING`，
+抢到的那一个才执行。
+
+DoD 里最硬的一条断言是：**两次响应的 `executed_at` 逐字节相同**。
+重跑必然产生新的 `now()`，所以时间戳没变就是「没重跑」的证据 —— 不需要看日志。
+
+同 key 不同请求体一律 409。只按 key 去重会得到一个很难查的行为：
+**改了参数重试，却拿到上一次的结果**，而且它不报错。
+
+### 问句和子串之间，还差一层
+
+词法索引只做子串匹配，而接口收到的是问句。「重启网关的步骤是什么」在语料里有答案，
+但整句作为 `LIKE` 模式一条都查不到 —— 因为正文里不会出现「是什么」这三个字。
+
+所以检索前先把问句拆成候选词，**从具体往宽泛试，一命中就停**：
+
+1. 标识符（`E1042` / `INC0012345`）—— 词法层有专门的精确路；
+2. 整句（去掉标点）—— 短查询和直接贴错误码时最准；
+3. 切片（按疑问词和助词切开，长词优先）—— 兜底。
+
+响应里带 `query_strategy`（`ident` / `whole` / `term` / `none`），
+因为它让「为什么这条问句查得到 / 查不到」变成可观测的事实。
+没有它，空结果只能靠猜是「语料里没有」还是「查询词切坏了」——
+而这两种情况的修法完全相反。
+
+### 取证
+
+`verify/m14_rag_g1.py` 九组 **41 项**全绿：
+
+- 五字段逐个断言非空，且 `release_id` 必须**等于**当前 ready 批次（不是随便一个字符串）；
+- 每条引用按 locator 的字符区间截回原文，和 `quote` 对齐；
+- 无锚点拒答（带反事实：塞之前 `no_hits`，塞之后 `unanchorable`）；
+- 降级不拒答（`degraded: true` 且 citations 仍在）；
+- Trino 不可达 → fail-closed；
+- 幂等三次（重放 / 计数 / 409）；
+- `trace_id` 能在日志里按 id 找到同一行；
+- G1 门：`chat → retrieve → generate → citations` 一条链，`citations ≥ 1`；
+- 权限边界：`contexta_model` 在新表上零授权。
+
+---
+
+## 四十八个坑（都踩过了，别再踩第二遍）
 
 
 ### 坑 1：`Cannot obtain metadata` —— 真因在 Nessie，不在 Trino
@@ -2207,6 +2333,68 @@ restate bronze → parse（写 doc_text）→ restate chunk → restate anchor
 这条和坑 40、坑 38 是同一条主线上的第三次：**上游留下的状态，在下游报错**。
 判据很简单——一个测试脚本跑完，应该和跑之前状态一致；不一致的地方就是下一个人的坑。
 
+### 坑 45：整句当子串查，一条都查不到 —— 而它长得像「语料里没有」
+
+`/rag/answer` 问「重启网关的步骤是什么」，返回 `refused: true, reason: no_hits`。
+而语料里明明躺着「重启网关的步骤：先摘流量，再重启进程，最后回放积压消息」。
+
+真因：`lx.search()` 是 `LIKE '%查询串%'`，整句包含「是什么」，正文里当然没有这三个字。
+**词法检索没有「问句」这个概念，它只认子串。**
+
+这个坑危险的地方不在 bug 本身，在于**症状和「语料缺失」一模一样**：
+都是零命中。区别只在查询串。
+
+修法是检索前拆词（见上一节），但真正值钱的修法是**把 `query_strategy` 返回出去**：
+`none` 说明拆词后仍然查不到（可能真没语料），`term` 说明是靠一个宽泛的词兜住的。
+没有这一列，你分不清该去补文档还是改查询。
+
+### 坑 46：同一段文字出现在三份文档里 —— 展示去重，证据别去重
+
+DoD 每跑一次就造一份探针文档，语料里于是有三份内容一模一样的 `lexprobe.md`。
+`/rag/answer` 于是返回三条一模一样的引用，答案里同一句话重复三遍。
+
+第一反应是给 citations 去重。**别这么做。** 那三条引用指向的是**三个不同的对象**，
+去重会抹掉「这段话在另外两处也出现过」这个事实 —— 而「引用要指回原文」的全部意义就在这。
+
+正确的切法是分两层：
+
+- `citations` **不去重**（契约层：三条命中就是三个 source，各自可点开）；
+- 生成时按正文合并编号（展示层：`- [1][2][3] 正文`）。
+
+一句话：**去重是排版问题，不是证据问题。** 把它做在错的那一层，数据会静默变少。
+
+### 坑 47：`&` 起的服务会随 shell 退出消失 —— 所以 DoD 必须自己起服务
+
+手工调试时用 `python -m serve.api &` 起服务，下一条命令里 `curl` 还好用，
+再下一条就 `curl: (7) Failed to connect`，而 `lsof -i :8000` 干干净净。
+
+原因：那个后台进程挂在刚才那个 shell 上，shell 一退它就被带走。
+**它死得没有任何日志**，看起来就像服务自己崩了。
+
+推论不是「下次记得用 nohup」，而是：**DoD 不许有「你先把服务起着」这种前置条件。**
+`verify/m14` 自己 `Popen` 一个 uvicorn、自己等 `/healthz`、`finally` 里 terminate。
+一条需要人工准备的服务，迟早会在 CI 里被跳过，然后被遗忘。
+
+顺手记一个判据：`wait_ready()` 里要 `poll()` 子进程 —— 只看 HTTP 的话，
+进程已经死了还得傻等满 40 秒才报错。
+
+### 坑 48：Trino 客户端连不上时往 **stderr** 打一行，`redirect_stdout` 拦不住
+
+测 fail-closed 时把 `TRINO_PORT` 指到 1，期望只是一次拒答。实际输出最上面多了一行：
+
+```
+EXECUTE IMMEDIATE not available for localhost:1; defaulting to legacy prepared statements
+(failed to execute: ... Connection refused)
+```
+
+它不影响任何断言，但它出现在 DoD 输出的**第一行**，读起来像是这一组失败了。
+
+这是 Trino 客户端在做能力探测（`EXECUTE IMMEDIATE` 是 Trino 的语法扩展），
+探测失败后降级到 legacy 模式，然后把这件事打到 logger 上 —— 而 logger 默认走 stderr。
+
+所以包 `rag.answer()` 时要 `redirect_stdout` **和** `redirect_stderr` 一起用。
+只包一个的话，噪音会从另一个口子漏出来，位置还更靠前（stderr 不缓冲）。
+
 ---
 
 ## 目录
@@ -2232,9 +2420,16 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 │   │       ├── 0004_roles.sql      # 受限角色 contexta_model
 │   │       ├── 0005_nessie_anchor.sql  # 锚点列 last_ref/last_commit_hash + 约束
 │   │       ├── 0006_revoke_public_connect.sql  # 业务库对 PUBLIC 关掉 CONNECT（边界补齐）
-│   │       └── 0007_lexical_index.sql  # 词法索引：pg_bigm + 两张 idx 表 + 唯一 ready
-│   ├── serve/                      # 服务态：索引构建与（后续）对外接口
-│   │   └── lexical_index.py        # silver.doc_chunk → idx.chunk_lexical；批次记账 + 查询
+│   │       ├── 0007_lexical_index.sql  # 词法索引：pg_bigm + 两张 idx 表 + 唯一 ready
+│   │       └── 0008_idempotency.sql    # 幂等键（B9 要求，表清单原来漏了这张，见 ADR 0004）
+│   ├── serve/                      # 服务态：索引构建 + 对外接口
+│   │   ├── lexical_index.py        # silver.doc_chunk → idx.chunk_lexical；批次记账 + 唯一查询入口
+│   │   ├── rag.py                  # 一次问答的链路：检索 → 引用校验 → 生成 → 五字段
+│   │   ├── citations.py            # 命中 → 可点开的引用；锚点查不到就 fail-closed
+│   │   ├── llm.py                  # provider 抽象：mock（确定性抽取）/ failing（断网注入点）
+│   │   ├── idempotency.py          # 抢-执行-回填：唯一约束问题，不是日志问题
+│   │   ├── tools.py                # 只读工具（P1 只注册 get_ticket），白名单字段 + 不返 PII
+│   │   └── api.py                  # FastAPI：healthz / rag/search / rag/answer / copilot/chat / tool/call
 │   ├── orchestration/              # 编排层：Dagster asset 定义
 │   │   ├── dagster.yaml            # DAGSTER_HOME 的唯一一份配置：run storage = PG + 并发 1
 │   │   ├── workspace.yaml          # daemon 靠它找到代码位置（缺了会静默什么都不做）
@@ -2253,6 +2448,7 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 │       ├── m11_retry_alert.py      # DoD：失败之后（重试真发生 / 产告警 / 成功不产 / webhook 真发出）
 │       ├── m12_daemon_persist.py   # DoD：常驻真常驻（打死自动回来 / 人为停不擅自起来）
 │       ├── m13_lexical_index.py    # DoD：词法索引（opclass / bigm 缩小候选 / 精确排序 / 可重建）
+│       ├── m14_rag_g1.py           # DoD：RAG 骨架九组（五字段 / 引用回溯 / 拒答 / 降级 / 幂等 / G1 链）
 │       └── race_probe.py           # 不是 DoD：并发取证（多个 plan 同时跑会怎样）
 └── data-model/        (git)
     ├── contracts/data/
@@ -2372,14 +2568,19 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     `data_release_id` 钉在 Nessie commit 上。见「词法索引：中文查得到，而且索引真的在干活」。
     一个只有两组数字值得记：两万行里索引返回的候选数 **200（= 真命中）** vs pg_trgm 的 **20000（= 全表）**；
     以及 `ILIKE` 会让索引**静默失效**（结果全对、速度全无）。
-14. **P1 只剩最后一截：RAG 骨架**（计划的出门条件是「raw → chunk → 索引 → answer 全通（mock-llm）」）：
-    接口给 `answer / citations / evidence_ids / release_id / trace_id`，**无锚点时明确拒答**。
-    这条不依赖模型，现在就能真跑：命中走 `serve/lexical_index.search()`（它已经是唯一的查询入口），
-    `evidence_ids` 取 `evidence_anchor.anchor_id`，**不碰 `doc_chunk.anchor` 那个字符串列**（已废弃）。
-    拒答的输入是「取不到锚点或 resolved=false 的 hit」——现在这类块**根本没进索引**（ADR 0003-D6），
-    所以拒答逻辑要能处理「索引里没有、但用户问了」这种情况，不能假设「查不到就一定有锚点」。
+14. ~~**P1 的最后一截：RAG 骨架**~~ —— **已做（2026-12-04）**：`serve/{rag,citations,llm,idempotency,tools,api}.py`。
+    五字段（`answer / citations / evidence_ids / release_id / trace_id`）+ mock provider + 无锚点拒答。
+    G1 门通：`chat → retrieve → generate → citations`，假数据也带引用。见「RAG 骨架：一条命中的三种结局」。
+    落地的三个判断值得记：
+    ① **拒答用 200 不用 4xx**（它不是错误，是有理由的结果，重试对它没用）；
+    ② **校验做不了就拒答**（Trino 挂 → `anchor_check_unavailable`，不放行）；
+    ③ **幂等是唯一约束不是日志**（`INSERT ... ON CONFLICT` 抢，不「先查再写」）。见 ADR 0004。
+    **P1 的三段（解析切片 / 索引 / RAG）到此齐了**，剩下的都是 P2：
 15. **索引还没进定时任务**：现在是 `make index` 手动跑。接进 Dagster 之后，
     `silver_doc_chunk` 有新行才建索引，否则空转（`build()` 已经是幂等的，接进去只是加一条边）。
     不着急接的理由：P1 要证的是通路，而手动跑一次只要 2 秒；接进调度的收益在 P2 语料变多之后才明显。
 16. **索引批次会累积**：现在 `superseded` 的批次全留（回滚要用）。触发条件是「批次 > 10 或占用 > 1GB」，
     届时定「保留最近 N 批 + 最近一个 ready」，见 ADR 0003「未决」第 2 条。
+17. **向量路（M3）**：`idx.chunk_embedding` 还没建，`/rag/search` 现在只有词法单路。
+    接的时候索引批次记账那套可以整批复用（`index_release_id` / `data_release_id` / 唯一 ready），
+    要加的是「同一个 chunk 在两条路上各一行」和 RRF 融合 —— 那是 P2 的 B11–B12。

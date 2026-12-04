@@ -37,3 +37,10 @@ dagster-webserver>=1.13,<1.14
 # Dagster 的 run storage 适配器。0.29.x 配对 dagster 1.13.x —— 这两个包**版本号不同步**，
 # 统一钉 dagster 版本会装到不匹配的适配器（Dagster 自己会打版本不兼容警告，但只在运行时报）。
 dagster-postgres>=0.29,<0.30
+
+# ── data-platform（服务侧：RAG 骨架） ───────────────────────────────
+# P1 的 API 只做三件事：检索、引用校验、生成。FastAPI + uvicorn 足够；
+# 不引 gunicorn/多进程：索引查询是 PG 单条 SQL，多进程解决不了它，只会让
+# 「哪个进程读了哪批索引」变成新问题。
+fastapi>=0.115
+uvicorn>=0.32

@@ -303,6 +303,11 @@ def search(conn: psycopg.Connection, query: str, limit: int = 10) -> list[dict]:
     代价：正文匹配大小写敏感。所以标识符走 normalized_idents（构建时已小写），
     那条路不受影响 —— 而中文没有大小写，P1 的语料里这个代价接近零。
     英文语料为主时再加 text_lc 列，索引本来就可以整批重建，不欠债。
+
+    返回行里带 `index_release_id`（虽然查询已经按当前 ready 批次过滤过）：
+    RAG 层要用它作为响应的 release_id。**让批次号跟着行一起回来，而不是另查一次** ——
+    另查的那一次发生在两次查询之间，如果中间正好有批次切换，答案就会挂在 A 批的引用上
+    却声称自己是 B 批，而这种错配**永远不会报错**，只会让回滚时对不上账。
     """
     # 注意**不 strip**：normalize_idents 返回的是 " e1042 "（前后带空格），
     # 那两个空格就是精确性的全部来源 —— 去掉就变成 "%e1042%"，E10420 也会命中。
@@ -318,8 +323,8 @@ def search(conn: psycopg.Connection, query: str, limit: int = 10) -> list[dict]:
         WITH current AS (
             SELECT index_release_id FROM idx.index_release WHERE state = 'ready'
         )
-        SELECT c.chunk_id, c.asset_id, c.object_uri, c.anchor_id, c.chunk_no,
-               c.char_start, c.char_end, c.text,
+        SELECT c.index_release_id, c.chunk_id, c.asset_id, c.object_uri, c.anchor_id,
+               c.chunk_no, c.char_start, c.char_end, c.text,
                CASE WHEN c.normalized_idents LIKE %(ident)s THEN 2 ELSE 0 END
              + CASE WHEN c.text LIKE %(like)s THEN 1 ELSE 0 END AS score
           FROM idx.chunk_lexical c

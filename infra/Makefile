@@ -178,6 +178,12 @@ index-stats:     ## 看索引批次账：哪批 ready、从哪版数据建的、
 verify-index:    ## DoD：词法索引（opclass 对 / 中文查得到 / 代码查得准 / 可重建 / 与数据配对）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m13_lexical_index.py
 
+api:             ## 起 API 服务（默认 127.0.0.1:8000；PORT=xxxx 换端口）
+	@$(WITH_ENV) cd $(PLATFORM) && CONTEXTA_API_PORT=$${PORT:-8000} $(PY) -m serve.api
+
+verify-rag:      ## DoD：RAG 骨架（五字段非空 / 引用可回溯 / 无锚点拒答 / 降级≠拒答 / 幂等只生效一次 / G1 链通）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m14_rag_g1.py
+
 dagster-home:    ## 准备 DAGSTER_HOME：把 dagster.yaml / workspace.yaml 软链进去（幂等，不覆盖本地运行态）
 	@mkdir -p $(DAGSTER_HOME)
 	@ln -sfn $(ORCHESTRATION)/dagster.yaml $(DAGSTER_HOME)/dagster.yaml
@@ -263,7 +269,7 @@ verify-daemon:   ## DoD：常驻真常驻（容器在跑/kill 后自己回来/�
 race-probe:      ## 取证（不是 DoD）：多个 plan 同时跑会怎样；跑在 state 克隆库上，不碰真库
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/race_probe.py
 
-verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-parse verify-anchor verify-index verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 十七项 DoD 都跑
+verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-parse verify-anchor verify-index verify-rag verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 十八项 DoD 都跑
 
 tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
 	@test -n "$(NAME)" || { echo "用法：make tag NAME=release_2026_12_03"; exit 1; }

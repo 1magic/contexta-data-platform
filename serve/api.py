@@ -1,0 +1,246 @@
+"""对外 HTTP 接口：检索、问答、最小会话、只读工具。
+
+四个接口的责任边界，按「承诺的重量」排：
+
+    /healthz       不说业务，只说「我还活着、我看的是哪一批」
+    /rag/search    给**候选**。不构成断言，所以不校验引用（理由见 citations.py）
+    /rag/answer    给**结论**，每条带可点开的引用。证据不成立就拒答
+    /copilot/chat  单轮会话：把 answer 包一层会话外壳。P1 不做多轮上下文
+    /tool/call     结构化工具，有副作用概念 → **必须带幂等键**
+
+## 为什么分成四个接口而不是一个「/ask」
+
+因为它们失败的方式不一样，而运维要能根据失败方式判断该修哪里：
+search 挂了是索引问题，answer 拒答是数据问题，chat 挂了是会话层，tool 挂了是上游系统。
+合成一个接口，所有失败都长成 500。
+
+## 为什么幂等键只对 tool/call 和 copilot/chat 是必填
+
+读接口重放一次无害（最坏多算一次），强制带 key 只会让客户端多写一堆没用的字符串。
+判据是**有没有副作用**，不是「接口重不重要」。
+"""
+
+from __future__ import annotations
+
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+_PLATFORM = Path(__file__).resolve().parents[1]
+if str(_PLATFORM) not in sys.path:
+    sys.path.insert(0, str(_PLATFORM))
+
+from fastapi import FastAPI, Header, HTTPException  # noqa: E402
+from fastapi.responses import JSONResponse  # noqa: E402
+from pydantic import BaseModel, Field  # noqa: E402
+
+from serve import idempotency as idem  # noqa: E402
+from serve import rag, tools  # noqa: E402
+
+app = FastAPI(
+    title="Contexta API",
+    version="0.1.0",
+    description="P1 骨架：检索 → 引用校验 → 生成。mock provider 默认开启。",
+)
+
+
+# ────────────────────────────────────────────────────────── 请求模型
+
+class SearchRequest(BaseModel):
+    q: str = Field(min_length=1, max_length=500)
+    top_k: int = Field(default=5, ge=1, le=50)
+
+
+class AnswerRequest(BaseModel):
+    q: str = Field(min_length=1, max_length=500)
+    top_k: int = Field(default=5, ge=1, le=50)
+    # 允许按请求切 provider。存在的理由不是给用户选，是让 DoD 能在**同一个服务进程**里
+    # 造出「provider 挂了」这个状态，而不用重启服务换个环境变量。
+    provider: str | None = None
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=500)
+    conversation_id: str | None = None
+    top_k: int = Field(default=5, ge=1, le=50)
+    idempotency_key: str = Field(min_length=8, max_length=128)
+
+
+class ToolCallRequest(BaseModel):
+    tool: str
+    params: dict = Field(default_factory=dict)
+    idempotency_key: str = Field(min_length=8, max_length=128)
+
+
+# ────────────────────────────────────────────────────────── 健康与自述
+
+@app.get("/healthz")
+def healthz():
+    """**不返回 500**。一个健康检查在依赖挂掉时返回 500，会让编排器以为容器死了，
+    然后重启一个本来好好的进程 —— 而真正的问题是它依赖的东西。
+
+    所以这里永远 200，把「哪一项不健康」写在 body 里。
+    """
+    try:
+        rel = rag.current_release()
+    except Exception as e:  # noqa: BLE001
+        return {"status": "degraded", "pg": f"error:{type(e).__name__}", "release_id": ""}
+    if not rel:
+        # 没索引不是「死了」，是「还没建」。这两种状态要分开：
+        # 前者要修，后者跑一次 `make index` 就好。
+        return {"status": "no_index", "pg": "ok", "release_id": "", "chunk_count": 0}
+    return {
+        "status": "ok",
+        "pg": "ok",
+        "release_id": rel["index_release_id"],
+        "data_release_id": rel.get("data_release_id", ""),
+        "chunk_count": rel.get("chunk_count", 0),
+    }
+
+
+@app.get("/tools")
+def list_tools():
+    return {"tools": tools.list_tools()}
+
+
+# ────────────────────────────────────────────────────────── 检索
+
+@app.post("/rag/search")
+def rag_search(req: SearchRequest, x_request_id: str | None = Header(default=None)):
+    """返回候选。**带 resolved 提示但不做校验** —— 见 citations.py 的「承诺越重，校验越严」。"""
+    trace_id = x_request_id or rag.new_trace_id()
+    try:
+        hits, release, strategy = rag.retrieve(req.q, req.top_k)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=503, detail=f"retrieve_failed:{type(e).__name__}") from e
+    return {
+        "items": [
+            {
+                "chunk_id": h["chunk_id"],
+                "asset_id": h["asset_id"],
+                "object_uri": h["object_uri"],
+                "evidence_id": h["anchor_id"],
+                "chunk_no": h["chunk_no"],
+                "locator": {"kind": "chars", "start": h["char_start"], "end": h["char_end"]},
+                "text": h["text"],
+            }
+            for h in hits
+        ],
+        "release_id": release.get("index_release_id", ""),
+        "query_strategy": strategy,
+        "trace_id": trace_id,
+    }
+
+
+# ────────────────────────────────────────────────────────── 问答
+
+@app.post("/rag/answer")
+def rag_answer(req: AnswerRequest, x_request_id: str | None = Header(default=None)):
+    """五字段回答。拒答也是 200 —— 它不是错误，是一个**有理由的结果**。
+
+    用 4xx 表达拒答的后果：客户端要么把「没找到资料」当成 bug 报给用户，
+    要么在 catch 里把它和服务故障混在一起重试，而重试对拒答毫无用处。
+    """
+    try:
+        result = rag.answer(req.q, top_k=req.top_k, provider_name=req.provider, trace_id=x_request_id)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=503, detail=f"answer_failed:{type(e).__name__}") from e
+    return JSONResponse(content=result.as_dict(), headers={"X-Trace-Id": result.trace_id})
+
+
+# ────────────────────────────────────────────────────────── 会话（单轮）
+
+@app.post("/copilot/chat")
+def copilot_chat(req: ChatRequest):
+    """最小会话：单轮。
+
+    `conversation_id` 由客户端给（没给就按幂等键生成一个稳定的），**不落库** ——
+    P1 没有会话表，也不该有：多轮上下文要的是消息序列 + 截断策略 + 引用累积，
+    那是一个独立的设计，塞进幂等表只会让两边都变形。
+
+    副作用 = 幂等表里那一行。同一 key 连发两次，落到表里的只有一行，
+    且第二次返回的响应里 `executed_at` 与第一次**逐字节相同** —— 那就是「没重跑」的证据。
+    """
+    conv = req.conversation_id or f"conv_{req.idempotency_key[:12]}"
+
+    def execute() -> dict:
+        res = rag.answer(req.message, top_k=req.top_k)
+        return {
+            "conversation_id": conv,
+            "turn": 1,
+            "idempotency_key": req.idempotency_key,
+            "answer": res.answer,
+            "citations": [c.as_dict() for c in res.citations],
+            "evidence_ids": res.evidence_ids,
+            "release_id": res.release_id,
+            "trace_id": res.trace_id,
+            "refused": res.refused,
+            "refusal_reason": res.refusal_reason,
+            "degraded": res.degraded,
+            # 这一列就是「副作用只生效一次」的证据：重放时它不变。
+            "executed_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    return _idempotent("copilot.chat", req.idempotency_key, req.model_dump(), execute)
+
+
+# ────────────────────────────────────────────────────────── 工具
+
+@app.post("/tool/call")
+def tool_call(req: ToolCallRequest):
+    """只读工具调用。**带幂等键** —— 现在它只读，但接口形状要能撑住以后写的那一天。
+
+    先按读接口设计、以后再加 key 是行不通的：那意味着所有客户端都要改调用方式，
+    而改的原因（「现在有副作用了」）恰恰是最不该被忽略的那一次。
+    """
+    spec = tools.TOOLS.get(req.tool)
+    if spec is None:
+        raise HTTPException(status_code=404, detail=f"unknown_tool:{req.tool}")
+
+    missing = [p for p in spec.params if not req.params.get(p)]
+    if missing:
+        raise HTTPException(status_code=422, detail=f"missing_params:{','.join(missing)}")
+
+    def execute() -> dict:
+        try:
+            out = tools.get_ticket(**{p: req.params[p] for p in spec.params})
+        except tools.ToolUnavailable as e:
+            # 降级成结构化错误而不是 500：调用方（copilot）要能继续对话，
+            # 说「工单系统暂时不可用」比整轮失败好。
+            out = {"found": False, "error": "tool_unavailable", "detail": str(e)}
+        return {
+            "tool": spec.name,
+            "result": out,
+            "executed_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    return _idempotent("tool.call", req.idempotency_key, req.model_dump(), execute)
+
+
+# ────────────────────────────────────────────────────────── 公共
+
+def _idempotent(scope: str, key: str, payload: dict, fn):
+    try:
+        outcome = idem.run_once(key, scope, payload, fn)
+    except idem.IdempotencyConflict as e:
+        # 409 而不是 200 + 空结果：同 key 不同请求是**客户端 bug**，
+        # 悄悄返回旧结果会让它一直存在，直到某天它以「数据不对」的形式出现在别处。
+        raise HTTPException(status_code=409, detail={"code": e.code, "detail": e.detail}) from e
+    body = dict(outcome.response)
+    body["replayed"] = outcome.replayed
+    return body
+
+
+def main() -> int:
+    import os
+
+    import uvicorn
+
+    host = os.environ.get("CONTEXTA_API_HOST", "127.0.0.1")
+    port = int(os.environ.get("CONTEXTA_API_PORT", "8000"))
+    uvicorn.run(app, host=host, port=port, log_level=os.environ.get("CONTEXTA_API_LOG", "info"))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
