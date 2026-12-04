@@ -28,6 +28,7 @@
 | **G1 薄切下游** | ✅ 成立 | SQLMesh 从 `raw` 产出 `bronze`：Trino 读得到、去重真的生效、无改动不重刷 |
 | **silver 增量** | ✅ 成立 | `silver.doc_object` 一对象一行：口径对得上 bronze 最新态、upsert 只更新不追加、restate 不丢行 |
 | **解析 + 切片** | ✅ 成立 | 正文第一次进湖仓：`bronze.doc_text` 解出 48 份、60 份 pdf/docx 明确标 `unsupported_format`、196 份历史版本标 `object_missing`（对象已被清理）；`silver.doc_chunk` 按空行切 132 块，**锚点按 char 区间截回原文逐字相同（132/132）**，`block_count` 与 chunk 行数逐份对得上，全量重算后 `chunk_id` 集合不变。编排侧 raw→bronze→parse→chunk 一条 run 走通 |
+| **证据锚点** | ✅ 成立 | 锚点从 chunk 里拆成独立表 `silver.evidence_anchor`（locator 存 JSON）：147 个 chunk 全被覆盖、无孤儿锚点；`resolved` 是**算出来的不是标的**——区间偏移一位 / 长度减一 / 改成 0-based 三种改坏方式都全部失配；locator 结构受控（恰 3 个 key、kind=chars）；Python 独立解析 locator 回原文与 SQL 判定互为证据（147/147 逐字相同） |
 | **编排** | ✅ 成立 | Dagster 把 raw → bronze → silver 串成依赖链：落了才触发、上游失败下游不跑、重跑不空转、传播只算一次。**每个源一条自己的链**（`raw_<source>`），可单独重跑 |
 | **Nessie 持久化** | ✅ 已修 | version store 换 JDBC（PG `nessie` 库）；`docker restart` 后 13 个引用 / 37 行 / 41 条 commit 全在，按 tag 仍能读回 18 行 |
 | **多源** | ✅ 成立 | 第二个源（欧非库）只加了一个 YAML：raw/bronze/silver 三层自动容纳、水位各走各的、缺省策略按源生效；跨源同内容不互相吃 |
@@ -85,6 +86,7 @@ make verify-bronze  # DoD：稳定名字 / 口径 / 去重 / 无改动不重刷
 make verify-silver  # DoD：当前态 / 一对象一行 / upsert 只更新不追加 / 重建不丢行
 make parse          # 解析正文（字节 → bronze.doc_text）并重切（→ silver.doc_chunk）
 make verify-parse   # DoD：失败可见 / 块数同口径 / 锚点逐字回指 / chunk_id 稳定
+make verify-anchor  # DoD：双向覆盖 / resolved 有判别力 / locator 结构受控 / 跨实现取证
 
 make orchestrate    # 跑一次编排链 raw → bronze → silver（落盘即触发，silver 由上游传播带下去）
 make dagster        # 起 Dagster UI（http://localhost:3000）：看 asset 图 / run 历史（自带 daemon）
@@ -101,7 +103,7 @@ make refs-log N=20  # 最近 20 个 commit（message 里能看出是哪张表被
 make tag NAME=xxx   # 打 tag —— 回滚前、发版时、想回看某一点时
 make rollback HASH=xxx YES=1   # ⚠️ 分支级回退，该分支上所有表一起回去
 
-make verify         # 十五项 DoD 一起跑（pg / raw / ingest / bronze / silver / 解析切片 / 编排 / 多源 / 加表 / 工单事实表 / state / run storage / 调度 / 重试告警 / 常驻）
+make verify         # 十六项 DoD 一起跑（pg / raw / ingest / bronze / silver / 解析切片 / 证据锚点 / 编排 / 多源 / 加表 / 工单事实表 / state / run storage / 调度 / 重试告警 / 常驻）
 ```
 
 ---
@@ -609,6 +611,77 @@ raw_<source> → bronze_doc_asset → silver_doc_object → parse_doc_asset → 
   而且它带自愈能力（上次崩了一半、某个格式后来支持了，这次都会补上）。幂等由 asset_id 保证。
 - `silver_doc_chunk` **只在本次解析真写了新行时才 restate**：FULL 模型重算等于整表重建，
   文档量上来之后每小时重算一次是纯浪费。
+
+---
+
+## 证据锚点：`resolved` 必须是算出来的，不是标的
+
+`silver.doc_chunk` 里原本有一列 `anchor`：`object_uri#chars=0-186`。拿它去原文截，
+能逐字截回来，`verify-parse` 的 132/132 就是这么过的。
+
+**但它是错的终态，错在两处。**
+
+**第一处**：字符偏移不是所有格式的正确锚点。markdown / html 归一化成纯文本之后全局偏移是对的；
+PDF 不是——它的正确锚点是**页码 + 页面坐标**。「第 186 个字符」取决于提取器怎么排的阅读顺序，
+换个提取器就变了。
+
+**第二处**：**一个 chunk 可能需要多个锚点**。一个 chunk 跨 PDF 两页时需要两个（每页一个 bbox），
+才谈得上完整定位。字符串单列在结构上表达不了 N:1——真要表达只能塞 JSON 数组进字符串，
+那就是在 VARCHAR 里重新发明 jsonb。
+
+所以拆成 `silver.evidence_anchor`：一个 chunk 一个（P1）或多个（P2）锚点。
+
+```
+anchor_id  chunk_id      kind   locator                              resolved  object_uri
+anc_8f2a…  chk_b371…     chars  {"kind":"chars","start":40,"end":47}  true      s3://…
+```
+
+`resolved` 是这张表存在的理由：**此刻这个锚点能不能解析回原文**。
+它不是一个状态标记，是一个每轮重算都会重新算一遍的判断题。
+
+### 为什么 locator 是 VARCHAR，而不是计划里写的 jsonb
+
+计划 §4.3 写 `locator(jsonb)`——**那是 PG 的语法，而这张表在 Iceberg 上**。
+Iceberg 的类型系统里没有 json，只有 string / struct / list / map。
+
+三个选项，选了第三个：
+
+| 方案 | 为什么不用 |
+|---|---|
+| PG 的 `jsonb` | 这张表不在 PG。PG 只放服务态，明细在 Iceberg |
+| Iceberg `struct` | 类型安全，但 P2 加 `page`/`bbox` 就得 `ALTER TABLE`，违背「加 key 不改表结构」的初衷 |
+| Iceberg `string` | 存 JSON 文本。采用 |
+
+代价是没有类型安全：写错 key（`"strat"`）不报错，只会静默变成「解析不了」。用两道闸兜住：
+写入侧只有 `silver/evidence_anchor.sql` 一个模型，以及 verify 里断言 key 集合。
+**没有闸的裸 JSON 才是坑。**
+
+### 最难的一条：证明 `resolved` 不是装饰
+
+`resolved` 的定义是可执行的：按 locator 的区间截回原文，逐字相同。原文就在
+`bronze.doc_text`（归一化正文）里，所以纯 SQL 算得出来，不用回 S3。
+
+跑出来 147/147 全是 true。**问题恰恰在这里：全 true 很可能是它根本没在检查什么。**
+
+所以 `verify-anchor` 第 ④ 组做了三个反事实——把区间故意改坏，看它会不会失败：
+
+| 改坏方式 | 仍然匹配 |
+|---|---|
+| 起点偏移 +1（`char_start + 2`） | **0 / 147** |
+| 长度减一（`char_count - 1`） | **0 / 147** |
+| 改成 0-based（用 `char_start`，不加 1） | **0 / 147** |
+
+第三条是顺手捡的，但它最值钱：它证明 `substr(…, char_start + 1, …)` 里那个 `+1`
+**是被验证过的，不是习惯写法**。如果两种写法都过，说明这批数据里根本分不出 1-based 和 0-based，
+那 `resolved` 的判别力就是假的。
+
+### 再跨一次实现
+
+第 ⑦ 组不用 SQL：Python 拿 `json.loads(locator)` 解出 start/end，再 `doc_text[start:end]` 切片，
+和 chunk 正文逐字比。147/147 一致。
+
+两种语言对「字符索引」各有隐含约定（Python 左闭右开、Trino 1-based + 长度），
+**两边都错成一样的概率，比一边错低得多**。
 
 ---
 
@@ -1347,7 +1420,7 @@ dagster-daemon:
 
 ---
 
-## 三十五个坑（都踩过了，别再踩第二遍）
+## 三十八个坑（都踩过了，别再踩第二遍）
 
 
 ### 坑 1：`Cannot obtain metadata` —— 真因在 Nessie，不在 Trino
@@ -1865,6 +1938,63 @@ SELECT table_name, table_type FROM iceberg.information_schema.tables WHERE table
 `Models needing backfill` 里也只会出现真正的模型（那次只有 `silver.doc_chunk`），
 这行比标题更可信 —— 有 backfill 才是要动数据。
 
+### 坑 36：Iceberg 没有 json 类型 —— 计划写的 `jsonb` 是 PG 语法
+
+按计划 §4.3 建 `evidence_anchor` 时，`locator JSONB` 直接过不了：**Iceberg 的类型系统里
+只有 string / struct / list / map**，没有 json，也没有 jsonb。
+
+`jsonb` 是 PostgreSQL 的类型。这句话听起来像废话，但它踩中的正是分权的模糊地带：
+§4.1 说「索引和状态放 PG」，而 `evidence_anchor` 是**数据**（它描述的是原文在哪），
+所以它在 Iceberg 上——一条线上的两个决定，落地时撞在一起。
+
+修法：用 `VARCHAR` 存 JSON 文本，代价是没有类型安全。用两道闸兜：写入侧只有
+`silver/evidence_anchor.sql` 一个模型，以及 verify 里
+`json_size(json_parse(locator),'$') = 3 AND json_extract_scalar(locator,'$.kind') = 'chars'`。
+**裸 JSON 没有闸才是坑，有闸的只是不方便。**
+
+### 坑 37：用 Trino CLI 的 TSV 输出读多行文本，会被行分隔符切碎
+
+`verify-anchor` 第 ⑦ 组要拿原文做跨实现校验（Python 切片 vs SQL 判定）。第一版照着
+`verify/m9` 的老路走 `docker compose exec trino trino --output-format TSV`，
+结果 chunk 正文里带换行，**TSV 一按行切，一条记录被劈成好几行**。
+
+它不会报「解析失败」，它会报**逐字不一致**——指向的是完全错误的方向：
+看起来像「锚点算错了」，实际是「读数方式错了」。
+
+修法：改成走 `trino.dbapi` 客户端。这不只是顺手，是**这一项能不能成立的前提**：
+跨实现取证的价值全在「两边独立」，如果取数环节就把数据弄坏了，
+那测的既不是 SQL 也不是 Python，是 TSV。
+
+### 坑 38：模型里写 `NOW()`，会让**每次 apply 都重建它** —— 而且红的是别人的断言
+
+`evidence_anchor` 第一版有一列 `located_at = NOW()`。加全量回归时红的是 `m3_bronze`：
+
+```
+⑥ 没有改动时，SQLMesh 不该重刷
+  FAIL  Nessie main 没动（state 记住了「无事可做」）
+        ab664fe015f2 → 325d23bc0058；若变了，说明状态库没起作用，每次都在全量重刷
+```
+
+这条失败是在怀疑 **state 库坏了**——一个和锚点毫无关系的地方。查 Nessie 的 commit 历史才看清：
+
+```
+325d23bc0058 | Update ICEBERG_VIEW silver.evidence_anchor
+130ddb39ce66 | Update ICEBERG_VIEW silver.evidence_anchor
+46296bdde668 | Update ICEBERG_VIEW silver.evidence_anchor
+```
+
+**每次 apply 都在重建这一个视图**，而数据一行没变（行数 349 → 349）。
+
+原因：非确定性函数每次渲染得到不同的 SQL 文本 → 指纹每次都变 → SQLMesh 认为需要重算。
+它做的是对的，是我们给了它错误的输入。
+
+修法不是换 `@execution_time`（那只是把「每次不同」包装起来），而是**删掉这列** ——
+锚点的建立时间没有消费者，chunk 表同样没有「切分时间」。
+
+**这个坑真正难的地方不在 SQL，在于它的症状长在别处**：一个模型的非确定性，
+伪装成了另一个模块的「状态库失效」。看到「无事可做却没有 state 起来」时，
+除了查 state，还要**去看 commit 历史里到底是哪张表在动**。
+
 ---
 
 ## 目录
@@ -1933,7 +2063,13 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     │       ├── bronze/ticket_event.sql  # FULL，一 event 一行，按 (源, event_id) 收重复接入
     │       ├── silver/doc_object.sql    # 增量 upsert，一对象一行（业务键）
     │       ├── silver/ticket_current.sql # 增量 upsert，一工单一行当前态（迟到事件不回写）
-    │       └── silver/doc_chunk.sql     # FULL，正文按空行切块 + char 区间锚点（P1 薄切）
+    │       ├── silver/doc_chunk.sql     # FULL，正文按空行切块 + char 区间（P1 薄切）
+    │       └── silver/evidence_anchor.sql  # FULL，锚点独立成表：locator 是 JSON，resolved 真算
+    ├── docs/
+    │   ├── table-catalog.md          # ← 表清单（契约冻结）：改表先改它，顺序不能反
+    │   └── adr/
+    │       ├── 0001-table-catalog-and-naming.md  # 命名规范 / PG 12 张 / bronze 用 FULL 的理由
+    │       └── 0002-evidence-anchor.md           # 锚点为什么必须独立成表
     ├── parse/                        # 解析层：字节 → 归一化文本（纯函数 + 一个作业）
     │   ├── extract.py                # content_type + bytes → 文本；失败编码成 status，不抛异常
     │   └── run.py                    # 读 bronze.doc_asset（走 Trino）→ bronze.doc_text，按内容指纹幂等
@@ -1952,7 +2088,8 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     │   ├── m6_multi_source.py        # DoD：多源六组（含跨源同内容不互吃的回归）
     │   ├── m7_ticket.py              # DoD：加一张表六条（含「重导出不重复入库」）
     │   ├── m8_ticket_silver.py       # DoD：工单事实表九组（迟到事件 / 重开 / 跨租户）
-    │   └── m9_parse_chunk.py         # DoD：解析与切片八组（失败可见 / 块数同口径 / 锚点逐字回指）
+    │   ├── m9_parse_chunk.py         # DoD：解析与切片八组（失败可见 / 块数同口径 / 锚点逐字回指）
+    │   └── m10_evidence_anchor.py    # DoD：证据锚点七组（双向覆盖 / resolved 判别力 / 跨实现）
 ```
 
 ---
@@ -2004,8 +2141,18 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     实测 48 份解出正文、60 份 pdf/docx 明确标 `unsupported_format`、196 份历史版本标 `object_missing`；
     锚点 132/132 逐字回指。编排侧 `parse_doc_asset → silver_doc_chunk` 已接进每小时的链。
     见「解析与切片：正文第一次进湖仓」；
-12. **P1 还剩两截**（计划的出门条件是「raw → chunk → 索引 → answer 全通（mock-llm）」）：
+12. ~~**证据锚点独立成表**~~ —— **已做（2026-12-04）**：`silver.evidence_anchor`（FULL），
+    locator 存 JSON，`resolved` 按区间截回原文真算而不是填占位。147 个 chunk 全覆盖、
+    无孤儿锚点，三种改坏方式（偏移 / 长度 / 0-based）都全部失配。
+    这一步排在索引和 RAG 之前做，理由只有一句：**上层一旦建在「锚点内联」的窄版形态上，
+    P2 就要连着改四处**（表、API、索引 evidence 字段、评测集 id 格式）。
+    见「证据锚点：resolved 必须是算出来的，不是标的」。
+    顺带把 P0 一直没做的第三件事补了：**表清单与 ADR（`data-model/docs/`）**——
+    那里现在是改表的入口，改表先改它，顺序不能反；
+13. **P1 还剩两截**（计划的出门条件是「raw → chunk → 索引 → answer 全通（mock-llm）」）：
     · **索引薄切**：`idx.chunk_lexical` 先能查一条（pg_bigm / GIN），不接 embedding；
     · **RAG 骨架**：接口给 `answer / citations / evidence_ids / release_id / trace_id`，
       **无锚点时明确拒答**——这条不依赖模型，现在就能真跑。
     两者都不等 P2 的真实解析：现在这批 chunk 已经够验通路。
+    接的时候注意：`evidence_ids` 从第一天就取 `silver.evidence_anchor.anchor_id`，
+    **不碰 `doc_chunk.anchor` 那个字符串列**——它已标废弃，P2 拆完删。
