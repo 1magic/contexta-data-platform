@@ -36,6 +36,7 @@ from pathlib import Path
 from serve import citations as ct
 from serve import fusion
 from serve import lexical_index as lx
+from serve import tracing
 from serve import vector_index as vx
 from serve.embedding import get_embedder
 from serve import llm
@@ -336,85 +337,131 @@ def answer(
     tid = trace_id or new_trace_id()
     result: AnswerResult
 
-    hits, release, strategy = retrieve(question, top_k, mode=mode)
-    # 快照**在这里就拍**，不是等到最后。理由：拒答那三条分支也要有快照 ——
-    # 「这个问句当时一条都没召回」正是最该被复现的一类坏例，
-    # 而如果只在成功路径上拍，它恰恰是唯一拍不到的。
-    snap = _snapshot(hits)
+    # 根 span 开在 `answer` 上，不开在 HTTP 层：CLI / 评测 / DoD 也会调这个函数，
+    # 挂 HTTP 层的话那三条路径的三段 span 会各自散成独立的 trace，关联不起来。
+    # HTTP 那边再包一层 http.request 就自然成为父 span（OTel 按当前 context 嵌套）。
+    with tracing.span("rag.answer", **{
+        tracing.TRACE_ID_ATTR: tid,
+        "rag.mode": mode or DEFAULT_MODE,
+        "rag.top_k": top_k,
+    }) as root:
+        with tracing.span("retrieve") as sp_ret:
+            hits, release, strategy = retrieve(question, top_k, mode=mode)
+            tracing.annotate(sp_ret, **{
+                "retrieval.strategy": strategy,
+                "retrieval.hits": len(hits),
+                "index.release_id": release.get("index_release_id") or "none",
+            })
+        # 快照**在这里就拍**，不是等到最后。理由：拒答那三条分支也要有快照 ——
+        # 「这个问句当时一条都没召回」正是最该被复现的一类坏例，
+        # 而如果只在成功路径上拍，它恰恰是唯一拍不到的。
+        snap = _snapshot(hits)
 
-    # ① 没命中：拒答。这里**先于** provider 判断 —— 没证据的时候连模型都不该调，
-    #    否则会拿到一段像模像样的、完全无据的回答，而那正是 B8 要消灭的东西。
-    if not hits:
-        result = _refuse(tid, "no_hits", release, strategy, retrieved=snap)
+        # ① 没命中：拒答。这里**先于** provider 判断 —— 没证据的时候连模型都不该调，
+        #    否则会拿到一段像模像样的、完全无据的回答，而那正是 B8 要消灭的东西。
+        if not hits:
+            result = _refuse(tid, "no_hits", release, strategy, retrieved=snap)
+            result.elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            tracing.annotate(root, **{"answer.refused": True, "answer.refusal_reason": "no_hits",
+                                      "answer.elapsed_ms": result.elapsed_ms})
+            _log({"trace_id": tid, "event": "answer", "refused": True, "reason": "no_hits",
+                  "q": question[:80], "elapsed_ms": result.elapsed_ms})
+            return result
+
+        # ② 引用校验。抛 = 校验本身做不了 → 拒答（fail-closed，理由见 citations.py）。
+        with tracing.span("validate") as sp_val:
+            try:
+                validated = ct.validate(hits)
+            except ct.AnchorUnavailable as e:
+                # 校验做不了要标成 error（它真的是故障），但**拒答不是错误** ——
+                # 拒答是这套系统按设计给出的结果，标成 ERROR 会让告警天天响。
+                tracing.mark_error(sp_val, f"anchor_check_unavailable: {e.reason}")
+                result = _refuse(tid, "anchor_check_unavailable", release, strategy,
+                                 degraded_reason=e.reason, retrieved=snap)
+                result.elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                tracing.annotate(root, **{"answer.refused": True,
+                                          "answer.refusal_reason": "anchor_check_unavailable"})
+                _log({"trace_id": tid, "event": "answer", "refused": True,
+                      "reason": "anchor_check_unavailable",
+                      "detail": e.reason, "q": question[:80], "elapsed_ms": result.elapsed_ms})
+                return result
+            tracing.annotate(sp_val, **{
+                "citations.kept": len(validated.citations),
+                "citations.dropped": len(validated.dropped),
+            })
+
+        # ③ 全被剔掉 = 这一批命中都指不回原文 → 拒答。局部坏的不拒（见 citations.validate）。
+        if validated.all_dropped:
+            result = _refuse(tid, "unanchorable", release, strategy,
+                             dropped=validated.dropped, retrieved=snap)
+            result.elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            tracing.annotate(root, **{"answer.refused": True, "answer.refusal_reason": "unanchorable",
+                                      "answer.dropped": len(validated.dropped)})
+            _log({"trace_id": tid, "event": "answer", "refused": True, "reason": "unanchorable",
+                  "dropped": len(validated.dropped), "q": question[:80],
+                  "elapsed_ms": result.elapsed_ms})
+            return result
+
+        evidence = [
+            llm.Evidence(n=c.n, chunk_id=c.chunk_id, object_uri=c.object_uri, text=c.quote)
+            for c in validated.citations
+        ]
+
+        provider = llm.get_provider(provider_name)
+        degraded = False
+        degraded_reason = None
+        with tracing.span("generate") as sp_gen:
+            tracing.annotate(sp_gen, **{"llm.provider": provider.name,
+                                        "llm.evidence": len(evidence)})
+            try:
+                text_answer = provider.generate(question, evidence)
+            except llm.ProviderUnavailable as e:
+                # 证据在，生成挂了 → **降级**，把原文交出去。这不是拒答：
+                # 用户拿到的每条引用都是可点开的，只是没有人替他把话说圆。
+                #
+                # span 上标的是 `llm.degraded=true`，**不是 error status**：
+                # 降级是这套系统设计好的第二条路，它该被统计（有多少次走到这条路），
+                # 但不该和「检索挂了」「校验挂了」混在同一个 ERROR 计数里。
+                degraded = True
+                degraded_reason = e.reason
+                tracing.annotate(sp_gen, **{"llm.degraded": True,
+                                            "llm.degraded_reason": e.reason})
+                text_answer = _fallback_answer(question, validated.citations)
+
+        unknown = _unknown_citation_numbers(text_answer, validated.citations)
+
+        result = AnswerResult(
+            answer=text_answer,
+            citations=validated.citations,
+            evidence_ids=[c.evidence_id for c in validated.citations],
+            release_id=release.get("index_release_id", ""),
+            trace_id=tid,
+            degraded=degraded,
+            degraded_reason=degraded_reason,
+            dropped=validated.dropped,
+            data_release_id=release.get("data_release_id", ""),
+            provider=provider.name,
+            unknown_citation_numbers=unknown,
+            query_strategy=strategy,
+            retrieved=snap,
+        )
         result.elapsed_ms = int((time.perf_counter() - t0) * 1000)
-        _log({"trace_id": tid, "event": "answer", "refused": True, "reason": "no_hits",
-              "q": question[:80], "elapsed_ms": result.elapsed_ms})
+        tracing.annotate(root, **{
+            "answer.refused": False,
+            "answer.degraded": degraded,
+            "answer.citations": len(validated.citations),
+            "answer.elapsed_ms": result.elapsed_ms,
+        })
+
+        _log({
+            "trace_id": tid, "event": "answer", "refused": False, "degraded": degraded,
+            "degraded_reason": degraded_reason, "citations": len(validated.citations),
+            "dropped": len(validated.dropped), "unknown_citation_numbers": unknown,
+            "release_id": result.release_id, "strategy": strategy, "q": question[:80],
+            "elapsed_ms": result.elapsed_ms,
+            "at": datetime.now(timezone.utc).isoformat(),
+        })
         return result
-
-    # ② 引用校验。抛 = 校验本身做不了 → 拒答（fail-closed，理由见 citations.py）。
-    try:
-        validated = ct.validate(hits)
-    except ct.AnchorUnavailable as e:
-        result = _refuse(tid, "anchor_check_unavailable", release, strategy,
-                         degraded_reason=e.reason, retrieved=snap)
-        result.elapsed_ms = int((time.perf_counter() - t0) * 1000)
-        _log({"trace_id": tid, "event": "answer", "refused": True, "reason": "anchor_check_unavailable",
-              "detail": e.reason, "q": question[:80], "elapsed_ms": result.elapsed_ms})
-        return result
-
-    # ③ 全被剔掉 = 这一批命中都指不回原文 → 拒答。局部坏的不拒（见 citations.validate）。
-    if validated.all_dropped:
-        result = _refuse(tid, "unanchorable", release, strategy,
-                         dropped=validated.dropped, retrieved=snap)
-        result.elapsed_ms = int((time.perf_counter() - t0) * 1000)
-        _log({"trace_id": tid, "event": "answer", "refused": True, "reason": "unanchorable",
-              "dropped": len(validated.dropped), "q": question[:80], "elapsed_ms": result.elapsed_ms})
-        return result
-
-    evidence = [
-        llm.Evidence(n=c.n, chunk_id=c.chunk_id, object_uri=c.object_uri, text=c.quote)
-        for c in validated.citations
-    ]
-
-    provider = llm.get_provider(provider_name)
-    degraded = False
-    degraded_reason = None
-    try:
-        text_answer = provider.generate(question, evidence)
-    except llm.ProviderUnavailable as e:
-        # 证据在，生成挂了 → **降级**，把原文交出去。这不是拒答：
-        # 用户拿到的每条引用都是可点开的，只是没有人替他把话说圆。
-        degraded = True
-        degraded_reason = e.reason
-        text_answer = _fallback_answer(question, validated.citations)
-
-    unknown = _unknown_citation_numbers(text_answer, validated.citations)
-
-    result = AnswerResult(
-        answer=text_answer,
-        citations=validated.citations,
-        evidence_ids=[c.evidence_id for c in validated.citations],
-        release_id=release.get("index_release_id", ""),
-        trace_id=tid,
-        degraded=degraded,
-        degraded_reason=degraded_reason,
-        dropped=validated.dropped,
-        data_release_id=release.get("data_release_id", ""),
-        provider=provider.name,
-        unknown_citation_numbers=unknown,
-        query_strategy=strategy,
-        retrieved=snap,
-    )
-    result.elapsed_ms = int((time.perf_counter() - t0) * 1000)
-
-    _log({
-        "trace_id": tid, "event": "answer", "refused": False, "degraded": degraded,
-        "degraded_reason": degraded_reason, "citations": len(validated.citations),
-        "dropped": len(validated.dropped), "unknown_citation_numbers": unknown,
-        "release_id": result.release_id, "strategy": strategy, "q": question[:80], "elapsed_ms": result.elapsed_ms,
-        "at": datetime.now(timezone.utc).isoformat(),
-    })
-    return result
 
 
 def _fallback_answer(question: str, cites: list[ct.Citation]) -> str:

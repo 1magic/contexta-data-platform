@@ -44,3 +44,7 @@ dagster-postgres>=0.29,<0.30
 # 「哪个进程读了哪批索引」变成新问题。
 fastapi>=0.115
 uvicorn>=0.32
+# 埋点（计划 C9）。**只装 SDK 不装 exporter**：exporter 要 grpc/protobuf 一大坨，
+# 而现在没有 collector 可发。装 SDK 的收益是 span 结构、父子关系、ID 生成都是标准件，
+# 将来接 Jaeger/Tempo 只加一个 exporter + 一行 setup —— 不用改调用点。
+opentelemetry-sdk>=1.27

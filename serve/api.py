@@ -30,7 +30,7 @@ _PLATFORM = Path(__file__).resolve().parents[1]
 if str(_PLATFORM) not in sys.path:
     sys.path.insert(0, str(_PLATFORM))
 
-from fastapi import FastAPI, Header, HTTPException  # noqa: E402
+from fastapi import FastAPI, Header, HTTPException, Request  # noqa: E402
 from fastapi.responses import JSONResponse  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
@@ -38,12 +38,54 @@ from serve import badcase as bc  # noqa: E402
 from serve import idempotency as idem  # noqa: E402
 from serve import rag
 from serve import release as rel_mod, tools  # noqa: E402
+from serve import tracing  # noqa: E402
+
+# 模块加载时就初始化（幂等）。没有 exporter 时它只是把结构备好，不产生 IO ——
+# 真接 Tempo 那天只需在 `main()` 里多传一个 exporter，调用点一行不改。
+TRACING_ON = tracing.setup()
 
 app = FastAPI(
     title="Contexta API",
     version="0.1.0",
     description="P1 骨架：检索 → 引用校验 → 生成。mock provider 默认开启。",
 )
+
+
+@app.middleware("http")
+async def _trace_middleware(request, call_next):
+    """HTTP 入口开 span，并**在这里生成业务 trace_id**。
+
+    为什么 id 要在入口生成、再往下传，而不是让 `rag.answer` 自己生成：
+    后者会导致「HTTP 那一层的 span 上没有这个 id」—— 因为 span 在业务 id 产生之前
+    就已经开着了。症状是：按 trace_id 去后端查，查得到三段业务 span，
+    查不到那次请求的入口 —— 而排障时第一个要看的恰恰是入口。
+
+    id 生成后放进 `request.state`，端点取它传给 `rag.*`。`X-Request-Id` 头优先
+    （客户端带了自己的 id 就尊重它，这也让「用户报的 trace_id」和日志能对上）。
+
+    框架自己也会产生 span（FastAPI/Starlette 的 endpoint span），所以 `rag.answer`
+    的父不一定是这一层 —— 中间可能夹着 `fastapi.endpoint`。这不是问题，
+    只要它们在**同一棵 trace** 上，面包屑就连得起来。
+    """
+    tid = request.headers.get("x-request-id") or rag.new_trace_id()
+    request.state.trace_id = tid
+    with tracing.span("http.request", **{
+        tracing.TRACE_ID_ATTR: tid,
+        "http.method": request.method,
+        "http.path": request.url.path,
+    }) as sp:
+        response = await call_next(request)
+        tracing.annotate(sp, **{"http.status_code": response.status_code})
+        # 响应头里回写同一个 id：客户端拿着它来对日志/台账，这是回捞的入口。
+        if "x-trace-id" not in {k.lower() for k in response.headers}:
+            response.headers["X-Trace-Id"] = tid
+        return response
+
+
+def _tid(request) -> str | None:
+    """取中间件生成的业务 trace_id。拿不到就返回 None，让下游自己生成 ——
+    埋点挂了不该让请求答不出来。"""
+    return getattr(getattr(request, "state", None), "trace_id", None)
 
 
 # ────────────────────────────────────────────────────────── 请求模型
@@ -126,6 +168,9 @@ def healthz():
         # 发布指针（B15）。**每次请求现查** —— 这里不缓存是刻意的：
         # 「改了指针但服务还在用旧版」这个状态看起来和正常一模一样。
         "published_release_id": _published_release_id(),
+        # 埋点状态（C9）。**没有这一行，运维要靠猜「到底有没有埋点」** ——
+        # 而「日志里没看到 span」和「根本没装 SDK」在症状上一模一样。
+        "tracing": "on" if TRACING_ON else "off",
     }
 
 
@@ -158,9 +203,12 @@ def list_tools():
 # ────────────────────────────────────────────────────────── 检索
 
 @app.post("/rag/search")
-def rag_search(req: SearchRequest, x_request_id: str | None = Header(default=None)):
+def rag_search(req: SearchRequest, request: Request,
+               x_request_id: str | None = Header(default=None)):
     """返回候选。**带 resolved 提示但不做校验** —— 见 citations.py 的「承诺越重，校验越严」。"""
-    trace_id = x_request_id or rag.new_trace_id()
+    # trace_id 取中间件生成的那个（它已经挂在 http.request span 上了）。
+    # 拿不到才自己生成 —— 埋点挂了不该让检索答不出来。
+    trace_id = _tid(request) or x_request_id or rag.new_trace_id()
     try:
         hits, release, strategy = rag.retrieve(req.q, req.top_k, mode=req.retrieval_mode)
     except Exception as e:  # noqa: BLE001
@@ -192,7 +240,8 @@ def rag_search(req: SearchRequest, x_request_id: str | None = Header(default=Non
 # ────────────────────────────────────────────────────────── 问答
 
 @app.post("/rag/answer")
-def rag_answer(req: AnswerRequest, x_request_id: str | None = Header(default=None)):
+def rag_answer(req: AnswerRequest, request: Request,
+               x_request_id: str | None = Header(default=None)):
     """五字段回答。拒答也是 200 —— 它不是错误，是一个**有理由的结果**。
 
     用 4xx 表达拒答的后果：客户端要么把「没找到资料」当成 bug 报给用户，
@@ -203,7 +252,7 @@ def rag_answer(req: AnswerRequest, x_request_id: str | None = Header(default=Non
             req.q,
             top_k=req.top_k,
             provider_name=req.provider,
-            trace_id=x_request_id,
+            trace_id=_tid(request) or x_request_id,
             mode=req.retrieval_mode,
         )
     except Exception as e:  # noqa: BLE001
@@ -273,7 +322,7 @@ def _record(question: str, result, top_k: int, mode: str | None) -> None:
 # ────────────────────────────────────────────────────────── 会话（单轮）
 
 @app.post("/copilot/chat")
-def copilot_chat(req: ChatRequest):
+def copilot_chat(req: ChatRequest, request: Request):
     """最小会话：单轮。
 
     `conversation_id` 由客户端给（没给就按幂等键生成一个稳定的），**不落库** ——
@@ -286,7 +335,8 @@ def copilot_chat(req: ChatRequest):
     conv = req.conversation_id or f"conv_{req.idempotency_key[:12]}"
 
     def execute() -> dict:
-        res = rag.answer(req.message, top_k=req.top_k, mode=req.retrieval_mode)
+        res = rag.answer(req.message, top_k=req.top_k, mode=req.retrieval_mode,
+                         trace_id=_tid(request))
         # 记账放在 execute 里，所以**重放不会重复记** —— 幂等层在重放时压根不调它。
         # 这正是想要的：重放不是一次新请求，它没有产生新的观测事实。
         _record(req.message, res, top_k=req.top_k, mode=req.retrieval_mode)
