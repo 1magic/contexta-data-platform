@@ -1,0 +1,305 @@
+"""回归门（计划 C11）：拿上一版的分数当基线，跌超阈值就 fail。
+
+计划的 C11 原文：
+
+    以上一个 release 的分数为基线，跌超阈值即 fail；阈值写进配置，不写进代码
+    python -m verify.m4_eval_gate_sensitivity → 把 top_k 从 5 调到 3，门禁必须 fail
+
+## 这个模块的全部价值在「它会 fail」
+
+一个永远 pass 的门禁比没有门禁更糟 —— 它提供了一种「有保护」的错觉，
+而项目管理里最难撤销的决定就是「这个门禁一直绿，我们把它调宽一点吧」。
+
+所以这里的重点不是比较逻辑（三个指标各减一下而已），是**三种必须区分的结局**：
+
+    pass                    跌在允许范围内，或者压根没跌
+    fail                    某条指标跌超阈值，或跌破下限
+    insufficient_evidence   **没法比** —— 基线里那条指标是 null，或者根本没有基线
+
+第三种最容易被写成 pass。写成 pass 的后果不是当下的错，是**长期**的错：
+基线一直是 null（比如一直没标注集），门禁天天绿，半年后所有人都认为
+「我们的回归门一直在保护我们」，而它一次都没比较过。
+
+写成 fail 也不对：第一次跑评测当然没有基线，把它判失败会让第一次跑的人第一件事
+就是去改门禁。
+
+所以它必须是一个**能被读到的第三种状态**，且退出码要能区分（见 main）。
+
+## 阈值为什么在 YAML 里
+
+写在代码里的阈值，改一次要走一次代码评审；而阈值本来就是**会随基线变化调整**的东西。
+写进代码的实际后果是：没人改它。然后它就一直是一个不合适的数，
+而每个不合适的门禁都会教人一个习惯 —— 忽略门禁。
+
+配置文件：`data-model/evals/gate.yaml`（和金标集放在一起，它们是同一件事的两半：
+一把尺子和它的容差）。
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+PLATFORM = Path(__file__).resolve().parents[1]
+CTX = PLATFORM.parent
+DATA_MODEL = CTX / "data-model"
+for p in (str(PLATFORM), str(DATA_MODEL)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from serve import lexical_index as lx  # noqa: E402
+
+DEFAULT_GATE = DATA_MODEL / "evals" / "gate.yaml"
+
+# 三个现在算得出来的指标。另外三个（p95 / 成本 / 覆盖率）等真模型和真流量 ——
+# 它们**不在门禁里**：一个分母都不稳定的指标进不了门禁，进去只会变成随机红绿灯。
+GATED_METRICS = ("top_k_hit_rate", "citation_accuracy", "refusal_accuracy")
+
+# 核心指标：它不可比时，整份结论就不能是 pass。
+#
+# 为什么要有这条：现在只比 `refusal_accuracy`（2 条无答案题）就能得出一个「pass」——
+# 那个 pass 说的是「拒答能力没退化」，而它**一个字都没说检索质量**。
+# 让人看见一行绿就很危险，因为大多数人只看颜色不看列名。
+#
+# 判据是「这个指标缺了，结论还成立吗」。top_k_hit_rate 缺了，结论不成立。
+REQUIRED_FOR_VERDICT = ("top_k_hit_rate",)
+
+# 「跌」的方向：这三个都是越高越好。将来如果有「越低越好」的指标（延迟就是），
+# 要在这里登记方向，而不是在比较函数里写 if metric == "..."。
+HIGHER_IS_BETTER = {"top_k_hit_rate": True, "citation_accuracy": True, "refusal_accuracy": True}
+
+
+class GateConfigError(Exception):
+    """配置文件坏了。**和「门禁没过」是两件事** —— 前者要改配置，后者要改系统。"""
+
+
+def load_config(path: str | Path | None = None) -> dict:
+    """读阈值配置。缺文件时用一份内置默认值并**明确告知** ——
+    不静默取默认：静默默认意味着「配置丢了也能过」，而配置丢了恰恰说明有人在瞎动。"""
+    import yaml
+
+    p = Path(path or DEFAULT_GATE)
+    if not p.exists():
+        raise GateConfigError(f"找不到阈值配置 {p}。回归门没有阈值就是块橡皮图章。")
+    raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    metrics = raw.get("metrics") or {}
+    if not metrics:
+        raise GateConfigError(f"{p} 里没有 metrics 段 —— 空的阈值集合等于没有门禁")
+    for name, spec in metrics.items():
+        if name not in GATED_METRICS:
+            raise GateConfigError(f"{p}: 未知指标 {name!r}（可选：{', '.join(GATED_METRICS)}）")
+        for key in ("max_drop", "min_value"):
+            if key not in spec:
+                raise GateConfigError(f"{p}: {name} 缺 {key}。两个都要 —— 只看跌幅会放过低分，只看下限会放过跳水")
+    return raw
+
+
+def baseline(
+    exclude: str | None = None, name: str = "default"
+) -> dict | None:
+    """取基线：最近一份**该指标非空**且 `passed` 的评测报告。
+
+    为什么要求 `passed`：拿一份本来就没过的报告当基线，等于把及格线画在不及格上，
+    下一次只要不比它更差就算通过 —— 那是「退步空间」而不是「基线」。
+
+    为什么排除 `exclude`：拿自己做基线，永远是 pass。这种门禁在断掉的那天
+    也不会发出任何声音（和坑 56「两边是同一个变量」同源）。
+    """
+    with lx.pg_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT eval_report_id, golden_set_size, metrics, created_at
+              FROM ops.eval_report
+             WHERE passed AND (%s::text IS NULL OR eval_report_id <> %s)
+             ORDER BY created_at DESC
+             LIMIT 20
+            """,
+            (exclude, exclude),
+        ).fetchall()
+    for rid, size, metrics, created in rows:
+        if size and metrics and any(metrics.get(m) is not None for m in GATED_METRICS):
+            return {"eval_report_id": rid, "golden_set_size": size,
+                    "metrics": metrics, "created_at": str(created)}
+    return None
+
+
+def compare(report: dict, base: dict | None, config: dict) -> dict:
+    """逐指标比。返回结构化的结论，**不打印、不退出** —— 判据和展示分开，
+    这样 DoD 能直接断言结论，而不用去解析打印出来的表格。"""
+    metrics = report.get("metrics") or {}
+    cfg = config.get("metrics") or {}
+
+    if base is None:
+        return {
+            "verdict": "insufficient_evidence",
+            "reason": "no_baseline",
+            "detail": "库里没有可作为基线的评测报告（要求 passed 且至少一条指标非空）",
+            "metrics": {},
+            "failures": [],
+        }
+
+    base_metrics = base.get("metrics") or {}
+    rows: dict[str, dict] = {}
+    failures: list[str] = []
+    compared = 0
+
+    for name in GATED_METRICS:
+        now = metrics.get(name)
+        was = base_metrics.get(name)
+        spec = cfg.get(name) or {}
+        if now is None or was is None:
+            # 单条指标算不出来不等于整份报告作废 —— 但要如实写进结论里。
+            rows[name] = {"status": "insufficient_evidence", "now": now, "was": was}
+            continue
+        compared += 1
+        drop = was - now
+        max_drop = float(spec.get("max_drop", 0.0))
+        min_value = float(spec.get("min_value", 0.0))
+        status = "ok"
+        if drop > max_drop + 1e-9:
+            status = "fail"
+            failures.append(f"{name} 跌 {drop:.1%} > 允许 {max_drop:.1%}")
+        elif now < min_value - 1e-9:
+            # 「跌得不多但本来就很低」也要拦。只看跌幅的门禁在连续小幅下滑时全绿，
+            # 而那正是最常见的退化方式 —— 没有哪一天特别糟，只是每天差一点。
+            status = "fail"
+            failures.append(f"{name} = {now:.1%} < 下限 {min_value:.1%}")
+        rows[name] = {
+            "status": status, "now": now, "was": was, "drop": round(drop, 4),
+            "max_drop": max_drop, "min_value": min_value,
+        }
+
+    if compared == 0:
+        return {
+            "verdict": "insufficient_evidence",
+            "reason": "no_overlapping_metric",
+            "detail": "基线与本次没有任何一条可比的指标（两边都是 null）",
+            "metrics": rows, "failures": [],
+        }
+
+    # 核心指标不可比 → 结论只能是「没法比」，哪怕别的指标比过且没跌。
+    # 只看 `refusal_accuracy` 得出的 pass，说的是「拒答能力没退化」，
+    # 而它一个字都没说检索质量 —— 而大多数看门禁的人只看颜色，不看列名。
+    missing_core = [m for m in REQUIRED_FOR_VERDICT
+                    if rows.get(m, {}).get("status") == "insufficient_evidence"]
+    if missing_core:
+        return {
+            "verdict": "insufficient_evidence",
+            "reason": "core_metric_missing",
+            "detail": f"核心指标 {', '.join(missing_core)} 两边至少一边是 null，"
+                      f"其余 {compared} 条指标就算比过也不足以给出结论",
+            "baseline": base.get("eval_report_id"),
+            "metrics": rows, "failures": [],
+        }
+
+    return {
+        "verdict": "fail" if failures else "pass",
+        "reason": "",
+        "detail": "",
+        "baseline": base.get("eval_report_id"),
+        "metrics": rows,
+        "failures": failures,
+    }
+
+
+def gate(report: dict, config: dict | None = None, exclude: str | None = None) -> dict:
+    """一步到位：读配置 → 取基线 → 比。`report` 是 `evaluate.run()` 的返回值。"""
+    cfg = config or load_config()
+    base = baseline(exclude=exclude or report.get("eval_report_id"))
+    out = compare(report, base, cfg)
+    out["report"] = report.get("label") or report.get("eval_report_id") or "?"
+    return out
+
+
+def render(out: dict) -> str:
+    """压成一张人能一眼看完的表。"""
+    lines = []
+    width = 78
+    lines.append("=" * width)
+    lines.append(f"回归门 · {out.get('report', '?')}")
+    lines.append("=" * width)
+
+    if out["verdict"] == "insufficient_evidence":
+        lines.append(f"⚠  无法比较：{out['reason']}")
+        lines.append(f"   {out['detail']}")
+        if out.get("metrics"):
+            lines.append("   各指标状态：")
+            for name, row in out["metrics"].items():
+                lines.append(f"     {name:20s} {row['status']}")
+        lines.append("")
+        lines.append("   **这不是通过。** 没有基线时门禁没有判断过任何东西，")
+        lines.append("   把它当绿会让「一直绿」变成一种习惯，而它一次都没比过。")
+        return "\n".join(lines)
+
+    lines.append(f"基线：{out.get('baseline')}")
+    lines.append("")
+    lines.append(f"{'指标':22s} {'本次':>8s} {'基线':>8s} {'变化':>8s}  结论")
+    for name, row in out["metrics"].items():
+        if row["status"] == "insufficient_evidence":
+            lines.append(f"{name:22s} {'—':>8s} {'—':>8s} {'—':>8s}  无数据")
+            continue
+        mark = "  ✗" if row["status"] == "fail" else "  ✓"
+        lines.append(
+            f"{name:22s} {row['now']:>8.1%} {row['was']:>8.1%} {row['drop']:>+8.1%}{mark}"
+        )
+    lines.append("")
+    if out["verdict"] == "pass":
+        lines.append("通过：没有指标跌超允许范围，也没有跌破下限。")
+    else:
+        lines.append("**未通过：**")
+        for f in out["failures"]:
+            lines.append(f"  · {f}")
+    return "\n".join(lines)
+
+
+def main() -> int:  # pragma: no cover - CLI
+    import argparse
+
+    from serve import evaluate as ev
+
+    ap = argparse.ArgumentParser(description="回归门（C11）：拿上一版的分数当基线")
+    ap.add_argument("--golden", default=None, help="评测集路径")
+    ap.add_argument("--mode", default="hybrid", choices=("hybrid", "lexical", "vector"))
+    ap.add_argument("--top-k", type=int, default=5)
+    ap.add_argument("--config", default=None, help=f"阈值配置（默认 {DEFAULT_GATE}）")
+    ap.add_argument("--baseline-id", default=None, help="指定基线报告（默认取最近一份）")
+    ap.add_argument("--json", action="store_true", help="输出 JSON")
+    args = ap.parse_args()
+
+    try:
+        cfg = load_config(args.config)
+    except GateConfigError as e:
+        print(f"[配置错] {e}")
+        return 2
+
+    report = ev.run(args.golden, mode=args.mode, top_k=args.top_k, label=f"{args.mode}@{args.top_k}")
+    base = baseline(exclude=None) if args.baseline_id is None else _by_id(args.baseline_id)
+    out = compare(report, base, cfg)
+    out["report"] = report["label"]
+
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print(render(out))
+
+    # 退出码要能区分三件事：过、没过、没法比。
+    # 把「没法比」并到 0 里是这一层最容易犯的错（见模块 docstring）。
+    return {"pass": 0, "fail": 1, "insufficient_evidence": 3}[out["verdict"]]
+
+
+def _by_id(eval_report_id: str) -> dict | None:
+    with lx.pg_conn() as conn:
+        row = conn.execute(
+            "SELECT eval_report_id, golden_set_size, metrics, created_at "
+            "FROM ops.eval_report WHERE eval_report_id = %s",
+            (eval_report_id,),
+        ).fetchone()
+    if not row:
+        return None
+    return {"eval_report_id": row[0], "golden_set_size": row[1],
+            "metrics": row[2], "created_at": str(row[3])}
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

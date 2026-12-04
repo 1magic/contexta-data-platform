@@ -202,6 +202,17 @@ verify-eval:     ## DoD：评测 runner（三态判分 / 未标注不进分母 /
 verify-ledger:   ## DoD：请求台账 + 坏例回捞（快照带得住 / 回放真在比 / 捞取幂等 / 指标分母说得清）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m20_chat_log.py
 
+verify-gate:     ## DoD：回归门（坏配置 ≠ 门禁没过 / 没法比是第三种状态 / 阴跌要拦 / 阈值真在起作用）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m21_eval_gate.py
+
+## ── 回归门（手动，不进 make verify）─────────────────────────────────
+## 退出码是这台门禁的输出：0 过 / 1 没过 / 3 没法比。
+## **3 和 0 必须分开** —— 并进去就等于「没比过也算绿」，而那是这一层最容易犯的错。
+gate:            ## 跑回归门：make gate [MODE=hybrid] [K=5] [BASELINE=eval_xxx] [JSON=1]
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.eval_gate \
+		--mode $(or $(MODE),hybrid) --top-k $(or $(K),5) \
+		$(if $(BASELINE),--baseline-id $(BASELINE),) $(if $(JSON),--json,)
+
 ## ── 台账 / 坏例（手动，不进 make verify）──────────────────────────────
 ## 台账是**线上流量**的事，DoD 造的是 verify 流量。两个口径混着看会得出误区结论，
 ## 所以这几个入口和 verify-ledger 分开：一个验机制，一个看真实发生了什么。
@@ -328,7 +339,7 @@ verify-daemon:   ## DoD：常驻真常驻（容器在跑/kill 后自己回来/�
 race-probe:      ## 取证（不是 DoD）：多个 plan 同时跑会怎样；跑在 state 克隆库上，不碰真库
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/race_probe.py
 
-verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid verify-rebuild verify-release verify-eval verify-ledger verify-rag verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 二十四项 DoD 都跑
+verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid verify-rebuild verify-release verify-eval verify-ledger verify-gate verify-rag verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 二十五项 DoD 都跑
 
 tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
 	@test -n "$(NAME)" || { echo "用法：make tag NAME=release_2026_12_03"; exit 1; }
