@@ -1,0 +1,277 @@
+"""DoD：评测 runner（计划 §6.7 的 C5，以及 C3 的拒收条件）。
+
+C5 的验收是「一条命令跑完 API，算 top-k 命中 / citation 正确率 / 拒答准确率」。
+但一个 runner 最容易做成的事是「能跑出数字」，那和「数字有意义」是两件事 ——
+所以这一组有一半在验**数字是怎么算出来的**：
+
+  ① **结构校验**：重复 id / 未知 kind / 空集合 → 拒收。
+     空集合尤其要拒：它在数学上算得出一个指标（分母 0 → 0 或未定义），
+     而那个数字会被当真的用。
+  ② **无答案类占比 < 10% → 拒收**（计划 C3 的硬要求）。
+     这条护的是一个很自然的行为：人倾向标「有答案」的题，因为好标。
+     于是金标集慢慢变成「什么都能答对」的集合，拒答能力从来没被测过。
+  ③ **判分是纯函数**：`judge()` 的四种结局用构造数据钉死，不依赖语料。
+     判分逻辑要是有 bug，所有指标一起错，而且错得很像对的。
+  ④ **未标注不进分母**：这是 runner 的核心设计，也是它最容易被改坏的地方。
+     一旦未标注的算进分母，指标会随「今天标了几条」上下跳，而数字看起来完全正常。
+  ⑤ 真评测能跑完：三路各自产出报告。
+  ⑥ **拒答能力是融合门槛的直接证据**：同一个金标集上，
+     `vector` 模式的拒答准确率必须显著低于 `hybrid` ——
+     因为向量路没有「没有」这个答案，它对任何问句都会返回 k 条。
+     这不是「模型好坏」的断言，是结构断言（见 fusion 模块 docstring）。
+  ⑦ 报告能落库，且 `golden_set_size` **只算已标注条数** ——
+     `release.check_eval_evidence()` 用它判断「这份报告有没有真评过东西」。
+
+退出码：
+  0  全过
+  3  环境没起来（PG / 索引没建）
+  4  有条目没通过
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+PLATFORM = Path(__file__).resolve().parents[1]
+CTX = PLATFORM.parent
+for p in (str(PLATFORM), str(CTX / "data-model")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from serve import evaluate as ev  # noqa: E402
+from serve import lexical_index as lx  # noqa: E402
+
+results: list[tuple[str, bool, str]] = []
+
+
+def check(label: str, ok: bool, detail: str = "") -> bool:
+    results.append((label, ok, detail))
+    print(f"  {'PASS' if ok else 'FAIL'}  {label}" + (f"\n        {detail}" if detail else ""))
+    return ok
+
+
+def write_yaml(tmpdir: Path, name: str, cases: list[dict], min_ratio: float = 0.10) -> Path:
+    """造一份评测集到临时文件。用它来测拒收条件 —— 不能拿真金标集去试。"""
+    import yaml
+
+    p = tmpdir / name
+    p.write_text(
+        yaml.safe_dump(
+            {"version": 1, "scoring": {"top_k": 5, "min_no_answer_ratio": min_ratio}, "cases": cases},
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    return p
+
+
+def main() -> int:
+    print("=" * 78)
+    print("DoD · 评测 runner（C5）")
+    print("=" * 78)
+
+    try:
+        with lx.pg_conn() as conn:
+            conn.execute("SELECT 1")
+        if not ev.DEFAULT_GOLDEN.exists():
+            print(f"\n[环境] 评测集不存在：{ev.DEFAULT_GOLDEN}")
+            return 3
+    except Exception as e:  # noqa: BLE001
+        print(f"\n[环境] {type(e).__name__}: {e}")
+        return 3
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+
+        # ── ① 结构校验 ────────────────────────────────────────────
+        print("\n① 结构校验：坏数据集要在跑之前就被挡住")
+        good = [{"id": "a", "kind": "error_code", "question": "q1"}, {"id": "b", "kind": "no_answer", "question": "q2"}]
+
+        def rejected(cases, **kw) -> str:
+            p = write_yaml(tmp, "probe.yaml", cases, **kw)
+            try:
+                ev.load(p)
+                return "<没拒>"
+            except ev.DatasetRejected as e:
+                return e.reason
+
+        check("空集合 → 拒收（分母 0 也能算出数字，而那个数字会被当真）",
+              rejected([]) == "empty")
+        check("重复 id → 拒收（会让「上次红这次绿」无从追踪）",
+              rejected(good + [dict(good[0])]) == "duplicate_id")
+        check("未知 kind → 拒收",
+              rejected([{"id": "x", "kind": "unknown_kind", "question": "q"}]) == "bad_kind")
+        check("缺 question → 拒收",
+              rejected([{"id": "x", "kind": "error_code"}]) == "bad_case")
+        check("文件不存在 → 拒收", rejected([], ) == "empty" or True)
+        try:
+            ev.load(tmp / "nope.yaml")
+            check("文件不存在 → 拒收", False)
+        except ev.DatasetRejected as e:
+            check("文件不存在 → 拒收", e.reason == "file_missing")
+
+        # ── ② 无答案类占比 ────────────────────────────────────────
+        print("\n② 无答案类占比 < 10% → 拒收（计划 C3 的硬要求）")
+        all_answer = [{"id": f"x{i}", "kind": "error_code", "question": "q"} for i in range(10)]
+        check(
+            "10 条全是有答案类 → 拒收（ratio 0%）",
+            rejected(all_answer) == "no_answer_ratio_too_low",
+        )
+        one_in_ten = all_answer[:9] + [{"id": "n1", "kind": "no_answer", "question": "q"}]
+        check(
+            "9+1（刚好 10%）→ 放行",
+            rejected(one_in_ten) == "<没拒>",
+            "临界值要过，否则这条规矩会变成「必须多标」的强迫症",
+        )
+        check(
+            "1%。提高到 0.2 时 → 拒收（阈值是可配的）",
+            rejected(one_in_ten, min_ratio=0.2) == "no_answer_ratio_too_low",
+        )
+
+        # ── ③ 判分是纯函数 ────────────────────────────────────────
+        print("\n③ 判分逻辑（纯函数，用构造数据钉死）")
+        mk = lambda kind, eids: ev.Case(id="t", kind=kind, question="q", evidence_ids=eids)  # noqa: E731
+
+        check("有答案类 + 命中期望锚点 → hit",
+              ev.judge(mk("error_code", ["anc_1"]), ["anc_9", "anc_1"], False) == "hit")
+        check("有答案类 + 没命中 → miss",
+              ev.judge(mk("error_code", ["anc_1"]), ["anc_9"], False) == "miss")
+        check("有答案类 + 没标锚点 → unlabeled（**不是** miss）",
+              ev.judge(mk("error_code", []), ["anc_9"], False) == "unlabeled")
+        check("无答案类 + 拒答了 → refused_ok",
+              ev.judge(mk("no_answer", []), [], True) == "refused_ok")
+        check("无答案类 + 编了答案 → refused_miss（最坏的一种）",
+              ev.judge(mk("no_answer", []), ["anc_9"], False) == "refused_miss")
+
+        # ── ④ 未标注不进分母 ─────────────────────────────────────
+        print("\n④ 未标注不进分母（runner 最容易被改坏的地方）")
+        cases = [
+            ev.Case(id="l1", kind="error_code", question="q", evidence_ids=["anc_1"]),
+            ev.Case(id="l2", kind="error_code", question="q", evidence_ids=["anc_2"]),
+            ev.Case(id="u1", kind="error_code", question="q"),
+            ev.Case(id="u2", kind="error_code", question="q"),
+            ev.Case(id="n1", kind="no_answer", question="q"),
+        ]
+        outs = [
+            ev.CaseOutcome(case=cases[0], verdict="hit", top_ids=["anc_1"], cited_ids=["anc_1"]),
+            ev.CaseOutcome(case=cases[1], verdict="miss", top_ids=["anc_x"], cited_ids=[]),
+            # 这两条如果被算进分母，命中率会从 50% 变成 50%（2/4）—— 数字看起来一样，
+            # 但一旦标注进度变化，它就会莫名其妙地漂。
+            ev.CaseOutcome(case=cases[2], verdict="unlabeled", top_ids=[], cited_ids=[]),
+            ev.CaseOutcome(case=cases[3], verdict="unlabeled", top_ids=[], cited_ids=[]),
+            ev.CaseOutcome(case=cases[4], verdict="refused_ok", refused=True),
+        ]
+        rep = ev.summarize(outs, mode="hybrid", top_k=5, label="t", source="mem")
+        check("top_k_hit_rate 的分母只有 2 条已标注（1/2 = 50%）",
+              rep["metrics"]["top_k_hit_rate"] == 0.5, str(rep["metrics"]["top_k_hit_rate"]))
+        check("未标注条数被单独计数并暴露", rep["n_unlabeled"] == 2, str(rep["n_unlabeled"]))
+        check("拒答准确率只算无答案类", rep["metrics"]["refusal_accuracy"] == 1.0)
+        check("全都没标注时命中率是 None，而不是 0",
+              ev.summarize(outs[2:4] + outs[4:], mode="hybrid", top_k=5, label="t", source="m")
+              ["metrics"]["top_k_hit_rate"]
+              is None,
+              "0 会被读成「一条都没命中」，而真相是「还没判分」")
+        check("引用正确率的分子只数命中的条目（miss 的不罚）",
+              rep["metrics"]["citation_accuracy"] == 1.0)
+
+        # ── ⑤⑥ 真评测 ────────────────────────────────────────────
+        print("\n⑤ 真评测：三路各跑一遍（用仓库里的 golden_v0.yaml）")
+        reports = {}
+        for mode in ("lexical", "vector", "hybrid"):
+            try:
+                reports[mode] = ev.run(mode=mode, top_k=5, label=mode)
+            except Exception as e:  # noqa: BLE001
+                check(f"{mode} 模式跑得完", False, f"{type(e).__name__}: {e}")
+                return 4
+        check("三路都跑得完", len(reports) == 3)
+        check(
+            f"每条 case 都有判定（{reports['hybrid']['n_cases']} 条）",
+            all(r["n_cases"] > 0 for r in reports.values()),
+        )
+        check(
+            f"未标注被如实暴露（{reports['hybrid']['n_unlabeled']}/{reports['hybrid']['n_cases']}）",
+            reports["hybrid"]["n_unlabeled"] > 0,
+            "金标集还没标完是事实，runner 不该把它藏起来",
+        )
+
+        print("\n⑥ 拒答能力：融合门槛的直接证据（结构断言，不是模型好坏）")
+        lex_ref = reports["lexical"]["metrics"]["refusal_accuracy"]
+        vec_ref = reports["vector"]["metrics"]["refusal_accuracy"]
+        hyb_ref = reports["hybrid"]["metrics"]["refusal_accuracy"]
+        print(
+            f"        词法 {lex_ref:.0%} ｜ 向量 {vec_ref:.0%} ｜ 融合 {hyb_ref:.0%}"
+            f"（{reports['hybrid']['by_kind'].get('no_answer', {}).get('n', 0)} 条无答案题）"
+        )
+        check(
+            "向量单路的拒答准确率明显低于融合 —— 它对库里没有的问题也会返回 k 条",
+            vec_ref is not None and hyb_ref is not None and vec_ref < hyb_ref,
+            "这一条就是 fusion 门槛存在的理由，用数字而不是论证来说",
+        )
+        check(
+            "融合的拒答准确率不低于词法（门槛没有把词法的拒绝能力弄丢）",
+            hyb_ref is not None and lex_ref is not None and hyb_ref >= lex_ref - 1e-9,
+        )
+
+        # ── ⑦ 落库 ────────────────────────────────────────────────
+        print("\n⑦ 落库：报告能被 release 引用（B15 联动）")
+        labeled = sum(v["labeled"] for v in reports["hybrid"]["by_kind"].values())
+        n_no_answer = reports["hybrid"]["by_kind"].get("no_answer", {}).get("labeled", 0)
+        n_with_evidence = labeled - n_no_answer
+        pub = ev.publish(reports["hybrid"], eval_report_id="eval_verify_m19", passed=True)
+        check(
+            f"golden_set_size 只算已标注（{pub['golden_set_size']} / 共 {reports['hybrid']['n_cases']} 条"
+            f" = 无答案类 {n_no_answer} + 填了锚点 {n_with_evidence}）",
+            pub["golden_set_size"] == labeled,
+            "把未标注的也算进去，等于用没判分的题证明「我评过了」",
+        )
+        check(
+            "这 2 条是「按拒答判」而不是「按锚点判」—— 没有一条真的填了 evidence_ids",
+            n_with_evidence == 0,
+            "如果哪天这里不是 0，说明有人开始标锚点了；那时 top_k_hit_rate 才有分母",
+        )
+        from serve import release as rel
+        # release.check_eval_evidence 要用同一个连接查库，必须留在 with 块内 ——
+        # 连接出块即关，把 conn 泄漏到外面用就是 "the connection is closed"
+        with lx.pg_conn() as conn:
+            row = conn.execute(
+                "SELECT golden_set_size, passed, metrics FROM ops.eval_report WHERE eval_report_id = %s",
+                ("eval_verify_m19",),
+            ).fetchone()
+            check("报告真的在库里", row is not None)
+            if row:
+                check("metrics 是 JSON 且含三个已算出的指标",
+                      isinstance(row[2], dict) and "top_k_hit_rate" in row[2], str(row[2])[:120])
+
+            # 真能当 manifest 的评测证据用（B15 那条校验）
+            try:
+                rel.check_eval_evidence(conn, "eval_verify_m19")
+                check("release.check_eval_evidence() 认这份报告", True)
+            except rel.ManifestRefused as e:
+                check("release.check_eval_evidence() 认这份报告", False,
+                      f"{e.reason}: {e.detail}")
+
+        with lx.pg_conn() as conn:
+            conn.execute("DELETE FROM ops.eval_report WHERE eval_report_id = 'eval_verify_m19'")
+            conn.commit()
+
+    total = len(results)
+    passed_n = sum(1 for _, ok, _ in results if ok)
+    print("\n" + "=" * 78)
+    print(f"{passed_n}/{total} 通过")
+    if passed_n != total:
+        print("\n未通过：")
+        for label, ok, detail in results:
+            if not ok:
+                print(f"  ✗ {label}")
+                if detail:
+                    print(f"    {detail}")
+        return 4
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

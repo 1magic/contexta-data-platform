@@ -166,13 +166,13 @@ verify-parse:    ## DoD：解析与切片（失败可见/块数同口径/锚点�
 verify-anchor:   ## DoD：证据锚点（双向覆盖 / resolved 有判别力 / locator 结构受控 / 跨实现取证）
 	@$(WITH_ENV) $(PY) $(DATA_MODEL)/verify/m10_evidence_anchor.py
 
-index:           ## 建词法索引：silver.doc_chunk → idx.chunk_lexical（语料没变就空转）
+index:           ## 建两路索引：silver.doc_chunk → idx.chunk_lexical + idx.chunk_embedding（语料没变就空转）
 	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.lexical_index
 
-index-force:     ## 强制重建索引（改了抽取/规范化逻辑后用）
+index-force:     ## 强制重建索引（改了抽取/规范化逻辑 / 换了编码器之后用）
 	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.lexical_index --force
 
-index-stats:     ## 看索引批次账：哪批 ready、从哪版数据建的、多少块
+index-stats:     ## 看索引批次账：哪批 ready、从哪版数据建的、多少块、用的哪个编码器
 	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.lexical_index --stats
 
 verify-index:    ## DoD：词法索引（opclass 对 / 中文查得到 / 代码查得准 / 可重建 / 与数据配对）
@@ -195,6 +195,18 @@ verify-rebuild:  ## DoD：索引可重建（真清空 idx.* 再重灌，检索�
 
 verify-release:  ## DoD：发布控制面（缺评测证据拒发 / 假证据也拒 / 跨仓配对 / 改指针不重启即生效）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m18_release_control.py
+
+verify-eval:     ## DoD：评测 runner（三态判分 / 未标注不进分母 / 引用对得上 / 拒答能区分 / 落库可引用）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m19_eval_runner.py
+
+## ── 评测（手动跑，不进 make verify）──────────────────────────────────
+## verify-eval 验的是「判分机制对不对」，这里跑的是「这一版到底答得怎么样」。
+## 两者会一起变绿：把 runner 写错和把系统改坏，都可能让 verify 过而分数掉 ——
+## 所以分数要看这张表，门槛要看 C11（回归门，还没做）。
+
+eval:            ## 跑一遍评测：make eval [MODE=hybrid] [K=5]；加 CMP=1 三路对比
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.evaluate \
+		--mode $(or $(MODE),hybrid) --top-k $(or $(K),5) $(if $(CMP),--compare,)
 
 ## ── 发布控制面（手动操作，不进 make verify）────────────────────────────
 ## 这三个目标故意做得很薄：它们是**人做发布决定**的入口，不是自动化流水线。
@@ -295,7 +307,7 @@ verify-daemon:   ## DoD：常驻真常驻（容器在跑/kill 后自己回来/�
 race-probe:      ## 取证（不是 DoD）：多个 plan 同时跑会怎样；跑在 state 克隆库上，不碰真库
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/race_probe.py
 
-verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid verify-rebuild verify-release verify-rag verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 二十二项 DoD 都跑
+verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid verify-rebuild verify-release verify-eval verify-rag verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 二十三项 DoD 都跑
 
 tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
 	@test -n "$(NAME)" || { echo "用法：make tag NAME=release_2026_12_03"; exit 1; }
