@@ -30,7 +30,7 @@
 | **解析 + 切片** | ✅ 成立 | 正文第一次进湖仓：`bronze.doc_text` 解出 48 份、60 份 pdf/docx 明确标 `unsupported_format`、196 份历史版本标 `object_missing`（对象已被清理）；`silver.doc_chunk` 按空行切 132 块，**锚点按 char 区间截回原文逐字相同（132/132）**，`block_count` 与 chunk 行数逐份对得上，全量重算后 `chunk_id` 集合不变。编排侧 raw→bronze→parse→chunk 一条 run 走通 |
 | **证据锚点** | ✅ 成立 | 锚点从 chunk 里拆成独立表 `silver.evidence_anchor`（locator 存 JSON）：147 个 chunk 全被覆盖、无孤儿锚点；`resolved` 是**算出来的不是标的**——区间偏移一位 / 长度减一 / 改成 0-based 三种改坏方式都全部失配；locator 结构受控（恰 3 个 key、kind=chars）；Python 独立解析 locator 回原文与 SQL 判定互为证据（147/147 逐字相同） |
 | **词法索引** | ✅ 成立 | `idx.chunk_lexical` 158 块可检索，两个 GIN 都挂在 `gin_bigm_ops` 上：中文两字词索引返回的候选数**正好等于真命中数**（两万行实验里 200/200，堆块只读 3 个）；`pg_trgm` 在同样数据上索引返回**全部 20000 行**、规划器干脆放弃它；`E1042` 能命中 `E-1042` 且排在 `E10420` 之前；批次号由内容算出（重建两次同号同哈希），`data_release_id` 钉在 Nessie commit 上，切换后 `ready` 恰好一个 |
-| **发布控制面** | ✅ 成立 | manifest 不可变 + 指针 upsert（回滚 = 改指针，不改历史）。**缺评测证据时拒绝生成** —— 而这条现在就在生效：本项目还没有标注评测集，所以 `make release` 会一直拒。拒绝理由分十种（空报告 / 没过 / 红线缺项 / 跨仓不一致…），因为对应十种不同的处置。跨仓配对：`data_snapshot` 取 Nessie main **此刻**的 commit，与索引批次钉的值不等即拒。指针每请求现查，DoD 断言的是「改前改后两次响应不同」——只断言「是新值」的话，启动时读一次的实现也会绿 |
+| **发布控制面** | ✅ 成立 | manifest 不可变 + 指针 upsert（**发布控制面这一层**的回滚 = 改指针，不改历史；但「改指针」只对了一半，索引批次是第二个读者 —— 见下一行的「索引回滚」）。**缺评测证据时拒绝生成** —— 而这条现在就在生效：本项目还没有标注评测集，所以 `make release` 会一直拒。拒绝理由分十种（空报告 / 没过 / 红线缺项 / 跨仓不一致…），因为对应十种不同的处置。跨仓配对：`data_snapshot` 取 Nessie main **此刻**的 commit，与索引批次钉的值不等即拒。指针每请求现查，DoD 断言的是「改前改后两次响应不同」——只断言「是新值」的话，启动时读一次的实现也会绿 |
 | **向量索引** | ✅ 成立 | `vector(1024)` + HNSW（m=16 / ef_construction=64），与词法**同一个批次、同一个事务**。跨进程逐字节可复现（换 `PYTHONHASHSEED` 也一样 —— 用 `blake2b` 不用内置 `hash()`）；换编码器自动得到新批次、旧批次留作回滚；清空重灌后批次号与向量逐字节不变。**已知限制**：194 行时规划器不走 HNSW（顺序扫更快，这是对的），用 1 万条临时基准表证明该规模下会被选中：灌 1 万条 1.8 s / 建索引 14.5 s / 近邻查询 4.7 ms |
 | **评测 runner** | ⚠️ 机制成立，数字未成 | 一条命令跑完 API，三态判分：`hit` / `miss` / **`unlabeled` 不进任何分母**（把「没标锚点」当「没命中」算，指标会随「今天标了几条」漂，而那个数字看起来完全正常）。无答案类占比 < 10% 直接拒收（计划 C3）。落库时 `golden_set_size` 只数已标注，否则等于用没判分的题证明「我评过了」。**实测得很硬的一条**：两个库里都不存在的问题 → 词法拒答 100% / 向量拒答 **0%** / 融合 100%，与前面那道门槛互为证据。**没成的是数字本身**：6 条样本 4 条没填锚点，三个指标只有一个算得出来（`refusal_accuracy=1.0`），`top_k_hit_rate` / `citation_accuracy` 是 `null` 不是 `0` |
 | **标注辅助** | ⚠️ 工具成立，**卡在语料** | `serve/labelkit.py`：`make label` 摆候选、`make label-pick` 写回、`make label-check` 体检。**它不产出标注** —— 锚点必须是人看过原文认定的位置，用检索结果去标「检索该返回什么」等于让被考的人自己出题。它接手的是三件「机械、出错又不报错」的活：抄 16 位 hex、漏填同文副本（判分是交集，漏填 = 假 miss）、把 YAML 注释搞丢（`fill` 是文本手术，不是 `safe_dump`）。**副本问题已压住**：最大同文副本 22 → 2（退役 43 个探针资产），且探针正文现在带时间戳，不再随回归次数累加。**没变的是语料本身**：真文档还是占位文本（待办 18） |
@@ -38,6 +38,7 @@
 | **埋点** | ✅ 结构成立，span 能落地 | `retrieve / validate / generate` 三段 span + `rag.answer` 根 + `http.request` 入口。**三条路径三种形状**：正常四段齐；拒答只有 `retrieve`（**没有 `generate`**，这是「没证据不调模型」的结构证据）；降级四段齐但 `generate` 上标 `llm.degraded=true` 且 status **不是 ERROR**（降级是设计好的第二条路，标 ERROR 会让告警天天响；真故障才标，m22 有对照用例）。业务 `trace_id` 16 位（给人）与 OTel 32 位（给系统）并存，前者挂在**每一个** span 上。**span 现在有去处**：`CONTEXTA_OTEL_EXPORT=file|console|otlp`，默认仍是不导出（没有 collector，开了也只是往不存在的端口发，而那种失败静默）—— `file` 这一档不依赖新包，m22 第⑨组用干净子进程 + 对照组验「设了变量就落地、不设就不生成」。`/healthz` 的 `tracing` 改为三态（`off` / `on:discarded` / `on:file:…`）：`on` 本身不是答案 |
 | **回归门** | ⚠️ 机制成立，**现在返回 3** | `make gate` 拿上一版分数当基线，跌超阈值即 fail。三种结局必须分开：`pass` / `fail` / **`insufficient_evidence`**（没法比）—— 把第三种写成 pass 的后果不是当下的错，是长期的：基线一直 null、门禁天天绿，半年后所有人都以为「它在保护我们」，而它一次都没比过。**核心指标 `top_k_hit_rate` 不可比时整体不给 pass**（只看 `refusal_accuracy` 得出的 pass 一个字都没说检索质量，而大多数人只看颜色不看列名）。两个阈值缺一不可：`max_drop` 防跳水、`min_value` 防阴跌（只留前者，连续小幅下滑三个月后 95%→70% 全绿）。**现在的真结论是 3**：金标集 4/6 未标注，核心指标是 null —— 这是实话，不是故障 |
 | **上线清单** | ⚠️ 机制成立，**1 项阻断** | `make checklist`：五项都带**判据 + 证据 + 结论**，不接受「已确认」这种字 —— 一个写着「数据对账：已确认」的清单，读者分不出「真对过」「以为对过」「没对但不想被问」。三态 `ok / warn / blocked`，**warn 是「现在判断不了」，不是「差不多通过」**。现在的真实结论：2 通过 / 2 待定 / 1 阻断（评测证据 blocked —— 一份报告都没有，`make release` 会拒）。它**故意不进 `make verify`**：它现在必然有阻断项，一个天天红的 DoD 只会教育所有人「红是正常的」 |
+| **索引回滚** | ✅ 成立（数据侧未退，已知缺口） | `serve/rollback.py` + `make rollback` + `verify/m25_rollback.py`。**写它之前，「superseded 批次是回滚的退路」是七处注释里的一句话，没有一行代码能把 ready 切回去。** 核心是「两个读者」：发布指针（`ops.release_pointer → manifest.components.index_release`）和检索（`idx.index_release WHERE state='ready'`）是两个独立的读者，只改一个**两边都不报错** —— 指针说 A 版、检索用 B 版。所以回滚必须一个事务同时写 `idx` 和 `ops`。DoD 的实证：只调 `switch_pointer` 改指针 → 体检判 `drifted`，且此刻 `ready` 仍是新批次（不是笔误，是真没退）；`rollback_to()` 之后 `lx.search()` 返回的行**带的是旧批次号** —— 只看 state 字段的话，把 UPDATE 写反了也会过。四条拒绝各自可区分（`release_not_found` / `index_release_missing` / `index_release_empty` / `already_ready`），且每条都额外断言「库一行没动」。**回滚的单位是发布版本不是批次**：没有 manifest 的批次不列进目标，回到一个没人评过的版本不算回滚。**已知缺口**：数据没退（索引钉旧 commit、Nessie main 还在新的那个上），体检用 `data_lag` 单独一档显示，不并进 verdict |
 | **请求台账** | ✅ 机制成立，流量未成 | `ops.chat_log`（append-only，一次问答一行）+ `ops.bad_case`（待办，可流转）。**核心是快照**：每次检索的 `chunk_id`+分数存进 `retrieval` jsonb，所以「用 trace_id 复现当次检索」不是再跑一遍，而是逐条比 —— 四种 verdict 指向四个不同的人（检索没变 / 确定性坏了 / 批次换了 / 语料里真没有）。回放只跑到 `retrieve()` 不重答，变量减到一个：索引。`origin` 必填无默认（评测 60 条 + DoD 20 条 + 线上 200 条混着算 P95 得到的是第四个数）。**修掉了一条自己造的错**：DoD 走真接口，`_record()` 曾把 origin 写死 `api`，于是 33 行测试流量冒充线上流量、把 P95/覆盖率/成本一起拉偏且看起来完全正常。现在写入侧读 `CONTEXTA_RECORD_ORIGIN`（DoD 设成 `verify`），清理侧 `purge()` 硬拒 `api`，`make verify` 开头先清 verify。**没成的是流量**：`origin=api` 现在是 0 行 —— 这个项目还没有用户，而 0 比伪装成 33 更可信 |
 | **混合检索** | ✅ 成立 | RRF 融合（k=60，只看排名，分数不混用）。**向量路没有「没有」这个答案** —— 它永远返回 k 条，所以融合前每路要过相关度门槛（实测噪声上界 0.1326 / 真实下界 0.3078，门槛取 0.20；换编码器忘了重量，DoD 会红）。反事实：语料里不存在的概念 → 词法 0 条 / 向量 5 条 / **融合 0 条**，关掉门槛则 10 条。**未验**：计划的 `hybrid ≥ vector + 5pt` —— 语料是合成的、没有标注集，不假装能测 |
 | **RAG 骨架** | ✅ 成立 | 一条命中三种结局，各自可区分：**正常**五字段齐全（`release_id` 等于当前 ready 批次、`evidence_ids` 与 citations 逐条对齐）；**降级**（provider 挂了）摆原文 + 引用、`degraded:true` 而不是拒答；**拒答**三种原因分得开（`no_hits` / `unanchorable` / `anchor_check_unavailable`）。引用真能回溯：每条按 locator 字符区间截回原文与 `quote` 对齐。三段反事实：索引里塞一条锚点不存在的行 → 拒答（塞之前是 `no_hits`，说明不是碰巧）；Trino 指到不存在的端口 → fail-closed 而不是放行；同幂等键发两次 → 库里 1 行且 `executed_at` 逐字节相同。G1 门通：`chat → retrieve → generate → citations` 一条链，假数据也带引用 |
@@ -110,7 +111,7 @@ make verify-rebuild # DoD：真 TRUNCATE 再重灌，检索结果逐条一致（
 
 make release        # 发一次版：组件齐全 + 有评测证据 + 红线达标才写 manifest；不达标直接拒
 make release-current  # 现在指针指向哪个 manifest
-make release-switch REL=rmf_xxx  # 回滚 = 改指针，不动历史
+make release-switch REL=rmf_xxx  # 只改发布指针（不动历史）；真要回滚请用 make rollback，它会连索引批次一起改
 make verify-release # DoD：缺评测证据拒发 / 假证据也拒 / 跨仓配对 / 改指针不重启即生效
 
 make eval           # 跑一遍评测：make eval [MODE=hybrid] [K=5]；CMP=1 三路对比
@@ -126,6 +127,11 @@ make retire-list    # 看退役清单（asset / 理由 / 谁退的）
 make retire-undo ASSET=doc_xxx  # 撤销退役，下次 make index 生效
 make prune-verify   # 探针批次只留最新 3 批（make verify 开头自动跑一次）
 make verify-retire  # DoD：退役真的不进索引 / 可撤销 / 只扫测试源 / 理由必填
+
+make rollback       # 索引回滚体检：指针与索引是否互指（一致 0 / drifted 或悬空 4）
+make rollback ROLLBACK=list   # 可回的目标：能回的列出，不能回的带理由（不是不出现）
+make rollback ROLLBACK="to rel_xxx"  # 真回滚：一个事务里同时改指针和索引批次
+make verify-rollback # DoD：两个读者一起动 / 只改一个会被抓到 / 四条拒绝不留半成品 / 检索真的换了批次
 
 make ledger         # 三个新指标：make ledger [ORIGIN=api] [WINDOW=7 days]
 make badcases       # 还没处理的坏例（按严重度倒序）
@@ -3677,6 +3683,34 @@ check("**答了且有引用**的那条没有被误捞（规则是真的在筛，
 判据：拿真实样本跑一遍，看切出来的**中间结果**（这里就是批次名），
 别只看最终那个「0」。零和「本来就没有」在输出里长得一模一样。
 
+### 坑 66：`count(superseded) > 0` 数的是行，不是「能不能回」
+
+`checklist` 的「回滚可用」第一版判据是：manifest ≥ 2 且 `superseded` 批次 > 0 → ok。
+
+问题不在阈值，在**被数的东西**：`superseded` 是「它曾经 ready、后来被顶掉」，
+不是「它还能回去」。`m17` 会 TRUNCATE 三张表再重灌；将来的批次回收也会连行一起删。
+删完之后批次账还在，于是这个数一直是正数 —— **这一项会永远绿，而「能不能回」从来没被回答过。**
+更糟的是它盖住了一个真事：写这个模块之前，根本没有代码能把 ready 切回去，
+所以那时候判的 ok，是「有一堆回不去的行」。
+
+判据：数「能回的目标」，不能数「看起来像退路的东西」。而「能回」要三个条件同时成立 ——
+manifest 签字、批次在库、**行还在**（`rollback.targets()` 里 `blocked_by` 为空）。
+这和坑 63 是同一类：一个词（`superseded` / 「最新」）在两种粒度上含义不同，用错一次就静默失效。
+
+### 坑 67：闸门修了，闸门后面的默认值没修
+
+`SourceSpec` 的 `serving` 声明为「必填、没有缺省值」—— 理由写在 `registry.py` 顶部：
+这个决定不该由默认值替人做（默认 true → 测试源漏进生产索引；默认 false → 新接的真源静默不被检索）。
+`load()` 里也真有一道「缺 serving 就报错」的校验。
+
+**但 dataclass 上写的是 `serving: bool = True`。** 两道门看起来都在，实际只有一道：
+谁绕开 `load()` 直接构造 `SourceSpec`（测试、迁移脚本、以后的 V2 加载器），都会拿到 `True`，
+而 `True` 恰好是「静默把测试源放进生产索引」那一侧。校验函数是对的，它守卫的那个洞却一直开着。
+
+判据：加校验的时候，顺手检查**同一个缺省值还有几个入口**。这类错的特征是「有测试、有注释、
+有校验，但最危险那条路径根本不经过它们」。`SourceSpec(` 在整个工作区只被 `load()` 调用一次 ——
+所以现在改是安全的，等有了第二个构造点再改就是一次事故。
+
 ---
 
 ## 目录
@@ -3882,6 +3916,12 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     资产名随后改成 `build_index` —— 它现在建两路，叫 lexical 就是在名字上撒谎。
 16. **索引批次会累积**：现在 `superseded` 的批次全留（回滚要用）。触发条件是「批次 > 10 或占用 > 1GB」，
     届时定「保留最近 N 批 + 最近一个 ready」，见 ADR 0003「未决」第 2 条。
+    **2026-12-07 更新**：这条现在能定了，因为「回滚」不再是一句话（见待办 32）。
+    回收的判据不该是「第 N 批」，而是 **`rollback.targets()` 里还剩几个可回的** ——
+    「保留 3 批」在批次号天天变的情况下没有意义（一轮回归就能刷掉 3 批），
+    而「保证至少有 1 个能回去的发布版本」是能验的。
+    顺带一条实测：`idx.chunk_embedding` 已经是 3.5 MB / 428 行，而语料只有 144 块 ——
+    3 倍开销全是 superseded 批次的向量。这不是理论担忧。
 17. ~~**向量路（M3）**~~ —— **已做（2026-12-04）**：`idx.chunk_embedding`（0009）+ `serve/vector_index.py` + `serve/embedding.py`，
     与词法同一个批次、同一个事务。融合在 `serve/fusion.py`（RRF，k=60），检索默认 hybrid。
     三处没做完的写在 ADR 0005「未决」里，最要紧的是下面两条。
@@ -3947,3 +3987,26 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     **为什么放开头不放结尾**：放结尾的话，下一次单独跑 `make verify-rag` 会因为
     「上一轮刚被清干净」而红，而那种红和「检索坏了」长得一模一样。
     **仍然没治的是 raw**：只追加层上的 TTL / 分区淘汰还没做，退役只是把可见部分压住。
+
+32. ~~**「superseded 批次是回滚的退路」这句话没有门**~~ —— **已做（2026-12-07）**：
+    `serve/rollback.py` + `make rollback` + `verify/m25_rollback.py`（29 项 DoD / 32 条断言）。
+    三件事一次说清：
+    **①** 门本身：`rollback_to()` 在**一个事务**里同时改 `idx.index_release` 和 `ops.release_pointer`。
+    只改一个的后果是「指针说 A 版、检索用 B 版」，两个读者都不报错（m25 ④ 用 `switch_pointer` 造出这个状态，
+    断言体检判 `drifted` —— 这是「两个读者」这个说法的唯一实证）。
+    **②** 清单不再撒谎：`checklist.check_rollback()` 从「数 superseded 行数」改成问 `rollback.state()`，
+    并且要求至少有 1 个带 manifest 的可回目标（坑 66）。m25 用它做**反事实**：
+    一致时判 ok、drifted 时判 blocked —— 一行代码证明这一项不再是常量。
+    **③** `serving` 的缺省值顺手修了：dataclass 上曾有 `serving: bool = True`（坑 67）。
+    **没做的是数据侧**：回滚之后索引钉旧 commit、Nessie main 还在新的那个上，所以「数据也退了」不成立。
+    体检里 `data_lag` 单独一档显示，不并进 verdict（并进去的话，人会去修本来正确的那一半）。
+
+33. **数据侧也得能退，回滚才算三件套**（2026-12-07 记，接 32）：
+    现在 `rollback_to()` 只退两个读者（指针 + 索引批次），数据不动。
+    这不影响可用性 —— 索引行自带 `text` 与 char 区间，旧批次的行还在，引用照样点得开 ——
+    但它意味着「回滚之后 silver 表里是新数据」。
+    要做成真回滚，有两条路：**① Nessie 侧把 main 指回旧 commit**（或者按 release 里钉的 commit 读，
+    那是「读旧版本」而不是「退回去」，对只追加的湖仓更自然）；**② 发布时把 commit 写进 manifest，
+    读取方按 manifest 的 commit 取数** —— 后者不用改 Nessie，但要改 `collect_components` 之外的一整条读路径。
+    做之前先回答一个问题：**回滚的目的是「服务答得对」还是「仓库里的数据也退回去」**。
+    如果是前者，`data_lag` 一直为 True 是可接受的，ADR 里写清就行。

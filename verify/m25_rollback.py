@@ -1,0 +1,451 @@
+"""DoD：索引回滚 —— 让「superseded 批次是回滚的退路」这句话有门可走。
+
+这个 DoD 存在的理由，是它要验的那个东西**曾经不存在**：
+
+  代码里有七处注释写着「旧批次留着是回滚要用」，而没有任何一行代码能把 ready 切回去。
+  唯一可行的回滚办法是手工敲 UPDATE。同时 `checklist` 的「回滚可用」一项
+  数的是 `count(state='superseded')` —— 数行数，不是数能力。所以它会永远绿。
+
+这一组条目按「一个声明要被什么打脸才算成立」来排：
+
+  ① 三张表在；有一个 ready 批次。
+  ② 造出第二个批次（换编码器名 → 新批次号）。
+     **关键断言：旧批次变成 superseded，但它的行还在。**
+     如果不先验这一条，后面的「可回」全部建立在假设上 ——
+     而 `superseded` 这个词只说明它曾被顶掉，不说明行还在（`m17` 会 TRUNCATE）。
+  ③ 造两份 manifest（fixture）：一份指向新批次、一份指向旧批次。
+     造 fixture 而不是走 `make_manifest()`，是因为那条路只接受「此刻的 Nessie head」，
+     而这里需要一个**指向旧数据版本**的 manifest —— 那种 manifest 正是历史发布留下的样子，
+     却没有生成它的合法路径（`make_manifest` 会以 data_index_mismatch 拒绝）。
+  ④ 只改指针（`switch_pointer` 的正常用法）→ `state()` 必须判 **drifted**。
+     这一条是整个 DoD 的核心：它是「两个读者」这个说法的唯一实证。
+     如果这里判 consistent，说明 `state()` 根本没在比两张表，后面的一切都不算。
+  ⑤ 四条拒绝：不存在的 release / 批次不在库 / 批次行没了 / 回到当前批次。
+     **每条都要额外断言「库一行没动」** —— 一个拒绝了但改了一半的回滚，
+     比不拒绝更危险，因为它的错误状态要等下次构建才会暴露。
+  ⑥ 真回滚：ready 换到旧批次、指针换到旧 manifest、`state()` 变 consistent，
+     并且**检索返回的行带的是旧批次号**。最后这条是「回滚真的生效」的可观察形态：
+     只看 state 字段的话，把 UPDATE 写反了也会过。
+  ⑦ 可逆：再滚回新批次，一切复原。
+  ⑧ `targets()`：能回的都列出来，不能回的带**理由**（不是不出现）。
+  ⑨ `data_lag`：回滚之后数据没退这件事必须被报出来，而不是被「回滚成功」盖过去。
+
+退出码：
+  0  全过
+  3  环境没起来（PG 连不上 / 表没建 / 索引没建）
+  4  有条目没通过
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+PLATFORM = Path(__file__).resolve().parents[1]
+CTX = PLATFORM.parent
+for p in (str(PLATFORM), str(CTX / "data-model")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from serve import lexical_index as lx  # noqa: E402
+from serve import release as rel  # noqa: E402
+from serve import rollback as rb  # noqa: E402
+from serve.embedding import HashEmbedder, get_embedder  # noqa: E402
+
+# 测试产物统一前缀。**编码器名也是前缀化的** —— `m15` 用的是 `mock-hash-probe-v1`，
+# 如果这里复用同一个名字，两个 DoD 的批次会互相顶替，而症状是
+# 「先跑 m15 再跑 m25，m25 的第二批造不出来」，看起来像回滚坏了。
+PROBE_MODEL = "mock-hash-rb25-v1"
+REL_PREFIX = "rel_verify_m25_"
+EVAL_ID = "eval_verify_m25"
+ENV = "verify"
+
+results: list[tuple[str, bool, str]] = []
+
+
+def check(label: str, ok: bool, detail: str = "") -> bool:
+    results.append((label, ok, detail))
+    print(f"  {'PASS' if ok else 'FAIL'}  {label}" + (f"\n        {detail}" if detail else ""))
+    return ok
+
+
+def refused(fn, *a, **kw) -> str:
+    try:
+        fn(*a, **kw)
+        return "<没拒绝>"
+    except rb.RollbackRefused as e:
+        return e.reason
+
+
+class ProbeEmbedder(HashEmbedder):
+    """名字不同、算法相同的第二个编码器 —— 只为一件事：造出第二个批次号。
+
+    批次号哈希的是 `data_release + fingerprint + embedding_model 名`，
+    所以换名字是充分条件；算法相同反而更干净（两批的 chunk 集合完全一致，
+    回滚前后唯一的区别是批次号）。
+    """
+
+    name = PROBE_MODEL
+
+
+def snapshot() -> dict:
+    """库此刻的样子。用来断言「拒绝之后一行没动」。"""
+    with lx.pg_conn() as conn:
+        ready = conn.execute(
+            "SELECT index_release_id FROM idx.index_release WHERE state = 'ready'"
+        ).fetchone()
+        ptr = conn.execute(
+            "SELECT release_id FROM ops.release_pointer WHERE env = %s", (ENV,)
+        ).fetchone()
+        n_rel = conn.execute("SELECT count(*) FROM idx.index_release").fetchone()[0]
+    return {
+        "ready": ready[0] if ready else None,
+        "pointer": ptr[0] if ptr else None,
+        "n_index_release": n_rel,
+    }
+
+
+def cleanup(orig: dict | None) -> None:
+    """按前缀清，并在最后把 ready 批次恢复成原样。
+
+    顺序不能反：`idx.index_release` 上有「同时只有一个 ready」的偏唯一索引，
+    所以「先降级探针批次、再升回原批次」是唯一能过的顺序。
+    """
+    with lx.pg_conn() as conn:
+        conn.execute(
+            "DELETE FROM ops.release_pointer WHERE env = %s OR release_id LIKE %s",
+            (ENV, REL_PREFIX + "%"),
+        )
+        conn.execute("DELETE FROM ops.release_manifest WHERE release_id LIKE %s", (REL_PREFIX + "%",))
+        conn.execute("DELETE FROM ops.eval_report WHERE eval_report_id = %s", (EVAL_ID,))
+
+        if orig and orig.get("ready"):
+            conn.execute(
+                "UPDATE idx.index_release SET state = 'superseded' "
+                "WHERE state = 'ready' AND index_release_id <> %s",
+                (orig["ready"],),
+            )
+            conn.execute(
+                "UPDATE idx.index_release SET state = 'ready' WHERE index_release_id = %s",
+                (orig["ready"],),
+            )
+
+        # 探针批次连行一起删 —— 它不是「曾经发布过的账」，是本 DoD 的临时脚手架。
+        probe = [
+            r[0]
+            for r in conn.execute(
+                "SELECT index_release_id FROM idx.index_release WHERE embedding_model = %s",
+                (PROBE_MODEL,),
+            ).fetchall()
+        ]
+        for rid in probe:
+            conn.execute("DELETE FROM idx.chunk_lexical WHERE index_release_id = %s", (rid,))
+            conn.execute("DELETE FROM idx.chunk_embedding WHERE index_release_id = %s", (rid,))
+            conn.execute("DELETE FROM idx.index_release WHERE index_release_id = %s", (rid,))
+        conn.commit()
+
+
+def seed_manifest(conn, release_id: str, index_release: str, data_release: str) -> None:
+    """一份最小但形状完整的 manifest：只要求 `components.index_release` 与数据锚点对得上。
+
+    刻意不走 `rel.make_manifest()`：那条路会拿**此刻的** Nessie head 去比，
+    于是造不出一份「指向旧数据版本」的 manifest —— 而历史发布留下的一律是那种。
+    """
+    comps = {
+        "catalog": f"nessie@main/{data_release[:12]}",
+        "data_snapshot": data_release,
+        "data_fingerprint": "verify-m25-fixture",
+        "index_release": index_release,
+        "embedding_model": PROBE_MODEL,
+        "llm_provider": "mock",
+    }
+    conn.execute(
+        """
+        INSERT INTO ops.release_manifest
+               (release_id, digest, components, data_snapshot_id, eval_report_id, redlines)
+        VALUES (%s, %s, %s::jsonb, %s, %s, %s::jsonb)
+        """,
+        (
+            release_id,
+            rel.components_digest(comps),
+            json.dumps(comps, ensure_ascii=False),
+            data_release,
+            EVAL_ID,
+            json.dumps({"error_rate": 0.02, "p95_latency_ms": 1500, "refusal_rate": 0.15}),
+        ),
+    )
+
+
+def main() -> int:
+    orig = snapshot()
+    print("=" * 74)
+    print(f"索引回滚 · 起始状态 ready={orig['ready']} pointer={orig['pointer']}")
+    print("=" * 74)
+
+    # ---------- ① 环境 ----------
+    print("\n① 三张表在，且有一个 ready 批次")
+    if orig["ready"] is None:
+        print("  [FATAL] 没有 ready 索引批次 —— 先 make index（这一项不该在空库上开跑）")
+        return 3
+    with lx.pg_conn() as conn:
+        have = conn.execute(
+            "SELECT count(*) FROM information_schema.tables "
+            "WHERE (table_schema='idx' AND table_name='index_release') "
+            "   OR (table_schema='ops' AND table_name IN ('release_manifest','release_pointer'))"
+        ).fetchone()[0]
+    if not check("idx.index_release + ops.release_manifest + ops.release_pointer 都在", have == 3, f"{have}/3"):
+        return 3
+
+    # ---------- ② 造第二个批次 ----------
+    print("\n② 造第二个批次（换编码器名），旧批次降级但**行必须还在**")
+    cleanup(orig)  # 上一次失败的残留先清掉，否则下面拿到的是半新半旧的状态
+    with lx.pg_conn() as conn:
+        old_ready = conn.execute(
+            "SELECT index_release_id FROM idx.index_release WHERE state = 'ready'"
+        ).fetchone()[0]
+        old_rows_before = rb.rows_of(conn, old_ready)
+
+    built = lx.build(force=True, embedder=ProbeEmbedder())
+    new_ready = built.release_id
+    check("新批次建成了", built.state == "built", built.summary())
+    check("新批次替代了旧批次", new_ready != old_ready, f"{old_ready} → {new_ready}")
+
+    with lx.pg_conn() as conn:
+        st = conn.execute(
+            "SELECT state FROM idx.index_release WHERE index_release_id = %s", (old_ready,)
+        ).fetchone()[0]
+        old_rows_after = rb.rows_of(conn, old_ready)
+        new_rows = rb.rows_of(conn, new_ready)
+    check("旧批次变成 superseded", st == "superseded", f"state={st}")
+    # 这一条如果红了，整个「旧批次是退路」的说法就不成立 —— 而 `m17` 的 TRUNCATE
+    # 和将来的批次回收都会让它红。红了要改的是 `targets()`/`rollback_to()` 的判据，
+    # 不是把这条断言删掉。
+    check(
+        "旧批次的行还在（superseded ≠ 行没了）",
+        old_rows_after == old_rows_before and old_rows_after > 0,
+        f"{old_rows_before} → {old_rows_after} 行",
+    )
+    check("新批次有行", new_rows > 0, f"{new_rows} 行")
+
+    # ---------- ③ manifest fixture ----------
+    print("\n③ 造两份 manifest：一份指向新批次，一份指向旧批次")
+    with lx.pg_conn() as conn:
+        conn.execute(
+            "INSERT INTO ops.eval_report (eval_report_id, golden_set_size, metrics, passed, note) "
+            "VALUES (%s, 1, %s::jsonb, true, %s) ON CONFLICT (eval_report_id) DO UPDATE "
+            "SET golden_set_size = 1, passed = true",
+            (EVAL_ID, json.dumps({"note": "verify/m25 造"}), "verify/m25 造"),
+        )
+        data_new = conn.execute(
+            "SELECT data_release_id FROM idx.index_release WHERE index_release_id = %s", (new_ready,)
+        ).fetchone()[0]
+        data_old = conn.execute(
+            "SELECT data_release_id FROM idx.index_release WHERE index_release_id = %s", (old_ready,)
+        ).fetchone()[0]
+        seed_manifest(conn, REL_PREFIX + "new", new_ready, data_new)
+        seed_manifest(conn, REL_PREFIX + "old", old_ready, data_old)
+        conn.commit()
+    check("两份 manifest 落库", True, f"{REL_PREFIX}new → {new_ready} / {REL_PREFIX}old → {old_ready}")
+
+    # ---------- ④ 只改指针 → 必须判 drifted ----------
+    print("\n④ 只改指针（这是 switch_pointer 的日常用法）→ 体检必须判 drifted")
+    rel.switch_pointer(REL_PREFIX + "new", "verify/m25", env=ENV)
+    st_now = rb.state(ENV)
+    check("指针与索引指向同一批时判 consistent", st_now["verdict"] == rb.OK, st_now["detail"])
+
+    rel.switch_pointer(REL_PREFIX + "old", "verify/m25", env=ENV)
+    drifted = rb.state(ENV)
+    # 这一条是整个 DoD 的核心。只改指针，检索仍然用新批次 ——
+    # 两边都不报错，服务自称旧版本、实际发的是新内容。
+    check(
+        "只改指针不改索引 → drifted（不是 consistent）",
+        drifted["verdict"] == rb.DRIFTED,
+        drifted["detail"],
+    )
+    with lx.pg_conn() as conn:
+        still_ready = conn.execute(
+            "SELECT index_release_id FROM idx.index_release WHERE state = 'ready'"
+        ).fetchone()[0]
+    check(
+        "此时代检索引仍在用新批次（证明 drifted 不是笔误，是真的没退）",
+        still_ready == new_ready,
+        f"ready={still_ready}，指针={REL_PREFIX}old",
+    )
+    # 清单那一项以前数的是 superseded 行数，所以它在这种情况下判 ok —— 而这是最坏的情况。
+    # 断言它现在会翻成 blocked，等于断言「这一项不再是常量」。
+    from serve import checklist as cl  # noqa: E402  （重：只在需要的地方 import）
+
+    drift_item = cl.check_rollback(env=ENV)
+    check(
+        "上线清单的「回滚可用」在 drifted 状态下判 blocked（不再靠数行数）",
+        drift_item.verdict == cl.BLOCKED,
+        f"{drift_item.verdict}：{drift_item.note[:60]}",
+    )
+
+    # ---------- ⑤ 四条拒绝，且库一行没动 ----------
+    print("\n⑤ 拒绝的四种理由，各自可区分，且拒绝之后库一行没动")
+    with lx.pg_conn() as conn:
+        # 造两个「看起来像目标、其实不是」的批次：
+        #   fake_missing：manifest 里有、idx 里没有
+        #   fake_empty  ：idx 里有、一行都没有（删了行但留了账的形态）
+        seed_manifest(conn, REL_PREFIX + "ghost", "irx_verifym25ghost", data_old)
+        conn.execute(
+            "INSERT INTO idx.index_release (index_release_id, data_release_id, embedding_model, "
+            "chunk_count, state) VALUES ('irx_verifym25empty', %s, %s, 0, 'superseded') "
+            "ON CONFLICT (index_release_id) DO NOTHING",
+            (data_old, PROBE_MODEL),
+        )
+        seed_manifest(conn, REL_PREFIX + "empty", "irx_verifym25empty", data_old)
+        conn.commit()
+
+    before = snapshot()
+    cases = [
+        (REL_PREFIX + "nope", "release_not_found", "manifest 里根本没有这个 release"),
+        (REL_PREFIX + "ghost", "index_release_missing", "manifest 指着的批次不在 idx 表"),
+        (REL_PREFIX + "empty", "index_release_empty", "批次在、state=superseded，但一行都没有"),
+        (REL_PREFIX + "new", "already_ready", "目标就是当前 ready 批次（成功做成空操作=最坏的结果）"),
+    ]
+    for rel_id, expect, why in cases:
+        got = refused(rb.rollback_to, rel_id, by="verify/m25", env=ENV)
+        check(f"拒绝：{why}", got == expect, f"期望 {expect}，实际 {got}")
+
+    after = snapshot()
+    check(
+        "四次拒绝之后，ready 批次 / 指针 / 批次数都没变",
+        before == after,
+        f"{before} → {after}",
+    )
+
+    # ---------- ⑥ 真回滚 ----------
+    print("\n⑥ 真回滚到旧批次：两个读者一起动，且检索真的换了批次")
+    out = rb.rollback_to(REL_PREFIX + "old", by="verify/m25", env=ENV)
+    check("回滚后 ready 是旧批次", out["index_release"] == old_ready, f"{out['index_release']}")
+    check("回滚后指针是旧 manifest", out["after"]["pointer_release"] == REL_PREFIX + "old",
+          str(out["after"]["pointer_release"]))
+    check("回滚后体检判 consistent", out["after"]["verdict"] == rb.OK, out["after"]["detail"])
+    # 反事实：同一项检查在一致状态下必须判 ok —— 否则上一条的 blocked 就可能是
+    # 「这个函数对任何输入都说 blocked」。
+    ok_item = cl.check_rollback(env=ENV)
+    check(
+        "反事实：一致状态下同一项判 ok（不是恒 blocked）",
+        ok_item.verdict == cl.OK,
+        f"{ok_item.verdict}：{ok_item.note[:60]}",
+    )
+    with lx.pg_conn() as conn:
+        hits = lx.search(conn, "资料库", limit=3)
+    # 只看 state 字段的话，把 UPDATE 写反了也会过 —— 所以这里看的是**检索实际用的批次**。
+    served = {h["index_release_id"] for h in hits}
+    check(
+        "检索返回的行带的是旧批次号（回滚真的生效，不是字段好看）",
+        served == {old_ready} and bool(hits),
+        f"命中 {len(hits)} 条，批次 {served or '—'}",
+    )
+
+    # ---------- ⑦ 可逆 ----------
+    print("\n⑦ 可逆：再滚回新批次，一切复原")
+    back = rb.rollback_to(REL_PREFIX + "new", by="verify/m25", env=ENV)
+    check("再回滚一次成功", back["index_release"] == new_ready, back["index_release"])
+    check("复原之后仍然 consistent", back["after"]["verdict"] == rb.OK, back["after"]["detail"])
+    with lx.pg_conn() as conn:
+        n_ready = conn.execute(
+            "SELECT count(*) FROM idx.index_release WHERE state = 'ready'"
+        ).fetchone()[0]
+    check("两次回滚之后 ready 仍然恰好一个", n_ready == 1, f"{n_ready} 个")
+
+    # ---------- ⑧ targets ----------
+    print("\n⑧ 可回目标的清单：能回的列出来，不能回的带理由")
+    ts = {t["release_id"]: t for t in rb.targets(ENV)}
+    check(
+        "旧批次出现在目标里且可用（blocked_by 为空）",
+        REL_PREFIX + "old" in ts and ts[REL_PREFIX + "old"]["blocked_by"] is None,
+        str(ts.get(REL_PREFIX + "old", {}).get("blocked_by")),
+    )
+    check(
+        "行没了的批次也出现在目标里，但 blocked_by 说得清为什么",
+        REL_PREFIX + "empty" in ts and ts[REL_PREFIX + "empty"]["blocked_by"],
+        str(ts.get(REL_PREFIX + "empty", {}).get("blocked_by")),
+    )
+    check(
+        "批次不在库的 manifest 也不会被静默略过",
+        ts.get(REL_PREFIX + "ghost", {}).get("blocked_by"),
+        str(ts.get(REL_PREFIX + "ghost", {}).get("blocked_by")),
+    )
+
+    # ---------- ⑨ data_lag ----------
+    print("\n⑨ 回滚不退数据 —— 这个缺口必须显示，不能被「回滚成功」盖住")
+    with lx.pg_conn() as conn:
+        # 造一个「行都在、但它钉的数据版本不是当前 Nessie head」的批次，然后回过去。
+        # 这不是人造的病态输入：**每一次真回滚都会落到这个形态** ——
+        # 索引退回旧版本，而数据只往前走。区别只是这个 fixture 把差距放大到不可能忽略。
+        conn.execute(
+            "INSERT INTO idx.index_release (index_release_id, data_release_id, embedding_model, "
+            "chunk_count, state) SELECT 'irx_verifym25lag', %s, embedding_model, chunk_count, "
+            "'superseded' FROM idx.index_release WHERE index_release_id = %s "
+            "ON CONFLICT (index_release_id) DO NOTHING",
+            ("f" * 40, old_ready),
+        )
+        conn.execute(
+            "INSERT INTO idx.chunk_lexical "
+            "SELECT 'irx_verifym25lag', chunk_id, asset_id, object_uri, anchor_id, chunk_no, "
+            "       char_start, char_end, text, normalized_idents "
+            "  FROM idx.chunk_lexical WHERE index_release_id = %s "
+            "ON CONFLICT DO NOTHING",
+            (old_ready,),
+        )
+        seed_manifest(conn, REL_PREFIX + "lag", "irx_verifym25lag", "f" * 40)
+        conn.commit()
+
+    lag = rb.rollback_to(REL_PREFIX + "lag", by="verify/m25", env=ENV)["after"]
+    check("state() 里有 data_lag 这一档", isinstance(lag.get("data_lag"), bool),
+          f"data_lag={lag.get('data_lag')}")
+    check(
+        "回滚到一个数据版本对不上的批次 → data_lag 必须为 True",
+        lag.get("data_lag") is True,
+        f"索引钉 {str(lag.get('pinned_data_release'))[:12]} / 主分支 {str(lag.get('live_data_release'))[:12]}",
+    )
+    # 一样重要：不一致要说出来，但**不能把 verdict 也变成红** ——
+    # 指针和索引确实互指了（回滚本身是成功的），错的是「数据也退了」这个假设。
+    # 把两者合成一个红，下一个人会去修本来正确的那一半。
+    check(
+        "但仍判 consistent（回滚本身成功了；错的是「数据也退了」这个假设）",
+        lag["verdict"] == rb.OK,
+        lag["verdict"],
+    )
+    check(
+        "detail 里说清了这个缺口",
+        "已知缺口" in lag["detail"] or "数据没退" in lag["detail"],
+        lag["detail"][:60],
+    )
+
+    # ---------- 收尾 ----------
+    cleanup(orig)
+    restored = snapshot()
+    check(
+        "收尾之后库回到起始状态",
+        restored["ready"] == orig["ready"] and restored["pointer"] == orig["pointer"],
+        f"{restored}",
+    )
+
+    print("\n" + "=" * 74)
+    bad = [r for r in results if not r[1]]
+    print(f"{len(results) - len(bad)}/{len(results)} 通过")
+    if bad:
+        print("\n未通过：")
+        for label, _, detail in bad:
+            print(f"  · {label}" + (f"\n    {detail}" if detail else ""))
+        return 4
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as e:  # noqa: BLE001 —— 中途炸掉也要把库恢复原样，否则下一项会红得莫名其妙
+        print(f"\n[FATAL] {type(e).__name__}: {e}")
+        try:
+            cleanup(snapshot())
+        except Exception:  # noqa: BLE001
+            pass
+        raise SystemExit(5) from e

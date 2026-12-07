@@ -55,6 +55,7 @@ import psycopg  # noqa: E402
 from serve import eval_gate as eg  # noqa: E402
 from serve import lexical_index as lx  # noqa: E402
 from serve import release as rel  # noqa: E402
+from serve import rollback as rb  # noqa: E402
 
 OK, WARN, BLOCKED = "ok", "warn", "blocked"
 
@@ -163,41 +164,58 @@ def check_eval_evidence() -> Item:
                 {"eval_report_id": eid, "golden_set_size": size, "gate": gate_out["verdict"]})
 
 
-def check_rollback() -> Item:
-    """③ 回滚可用：指针指向的 manifest 真读得出来，且还有别的东西可回。"""
-    cur = rel.current_pointer()
-    if not cur:
-        return Item("rollback", "回滚可用", WARN,
-                    "release_pointer 有值，且它指向的 manifest 能读出来",
-                    "ops.release_pointer + ops.release_manifest",
+def check_rollback(env: str | None = None) -> Item:
+    """③ 回滚可用：指针与索引**互指**，并且真有一个能回去的版本。
+
+    ── 这一项曾经是假的 ──
+    第一版数的是 `count(idx.index_release WHERE state='superseded')`，>0 就判 ok。
+    那是**数行数，不是数能力**：行会一直在（连 `m17` TRUNCATE 重灌都只清行、不清批次账），
+    所以这一项会永远绿 —— 而「能不能回」从头到尾没被回答过。
+
+    现在它问的是 `rollback.state()`：两个读者（发布指针 / 检索的 ready 批次）说的是不是同一版。
+    四种答案对应四种不同的处置，所以不能合成一个红：
+      drifted   指针说 A、检索用 B —— 最坏，**两个都不报错**，判 blocked
+      dangling  指针指的批次没行了 / manifest 丢了 —— 判 blocked
+      no_index  有指针但一个 ready 批次都没有 —— 判 blocked
+      no_pointer / no_index 的前置  → warn（还没到那一步，不是坏）
+
+    一致之后还要看**有没有可回的目标**。这里只认 `rollback.targets()` 里的：
+    有 manifest 签字、且行还在的批次。一个 `superseded` 但没有 manifest 的批次不能回 ——
+    回到一个没人评过的版本，那不是回滚，那是把当时的问题一起带回来。
+    """
+    env = env or rel.DEFAULT_ENV
+    st = rb.state(env)
+    crit = "发布指针声明的索引批次 == 检索实际用的 ready 批次，且至少有一个能回去的版本"
+    ev = "serve.rollback.state() → ops.release_pointer × ops.release_manifest.components.index_release × idx.index_release"
+
+    if st["verdict"] == rb.NO_POINTER:
+        return Item("rollback", "回滚可用", WARN, crit, ev,
                     "还没有发布过（没有指针）—— 谈不上回滚，也谈不上发布")
-    rid = cur.get("release_id")
-    with lx.pg_conn() as conn:
-        row = conn.execute(
-            "SELECT release_id, data_snapshot_id, created_at FROM ops.release_manifest "
-            "WHERE release_id = %s",
-            (rid,),
-        ).fetchone()
-        n_manifest = conn.execute("SELECT count(*) FROM ops.release_manifest").fetchone()[0]
-        n_superseded = conn.execute(
-            "SELECT count(*) FROM idx.index_release WHERE state = 'superseded'"
-        ).fetchone()[0]
-    if not row:
-        # 指针指向一个不存在的 manifest —— FK 应该拦住，但读的时候它可能已被删。
-        return Item("rollback", "回滚可用", BLOCKED,
-                    "指针指向的 manifest 存在",
-                    f"ops.release_manifest({rid})",
-                    "指针悬空：manifest 不存在。回滚会把服务指向一个读不出来的版本")
-    if n_manifest < 2:
-        return Item("rollback", "回滚可用", WARN,
-                    "至少有 2 个 manifest（当前 + 可回退的旧版）",
-                    "count(ops.release_manifest)",
-                    f"只有 1 个 manifest —— 指针指过去也还是它，等于没有回滚点")
-    return Item("rollback", "回滚可用", OK,
-                "指针指向的 manifest 存在，且有旧版可回退（索引侧也有 superseded 批次）",
-                f"ops.release_manifest({rid}) / count(idx.index_release WHERE state='superseded')",
-                f"{n_manifest} 个 manifest，{n_superseded} 个 superseded 索引批次",
-                {"manifest_count": n_manifest, "superseded_batches": n_superseded})
+    if st["verdict"] == rb.DANGLING:
+        return Item("rollback", "回滚可用", BLOCKED, crit, ev,
+                    f"指针悬空：{st['detail']}。现在的服务自称有一个版本，检索却答不出东西",
+                    {"state": st})
+    if st["verdict"] == rb.NO_INDEX:
+        return Item("rollback", "回滚可用", BLOCKED, crit, ev,
+                    f"有指针但没有 ready 索引批次：{st['detail']}", {"state": st})
+    if st["verdict"] == rb.DRIFTED:
+        return Item("rollback", "回滚可用", BLOCKED, crit, ev,
+                    f"{st['detail']}。这正是「回滚只改了一半」的样子，"
+                    f"而且它不会自己报错 —— 是这项检查把它抓出来的",
+                    {"state": st})
+
+    usable = [t for t in rb.targets(env) if t["blocked_by"] is None and not t["is_ready"]]
+    if not usable:
+        return Item("rollback", "回滚可用", WARN, crit, ev,
+                    "指针与索引一致，但**没有一个能回去的版本**：superseded 批次里没有一份带 manifest 的。"
+                    "回到没人评过的版本不算回滚，所以这里判待定而不是通过",
+                    {"state": st, "usable_targets": 0})
+    return Item("rollback", "回滚可用", OK, crit, ev,
+                f"指针与索引互指 {st['pinned']}；可回目标 {len(usable)} 个"
+                + ("；**但数据没退**（索引钉的是旧 commit）—— 已知缺口，见 rollback 模块注释"
+                   if st.get("data_lag") else ""),
+                {"state": st, "usable_targets": len(usable),
+                 "data_lag": bool(st.get("data_lag"))})
 
 
 def check_permissions() -> Item:

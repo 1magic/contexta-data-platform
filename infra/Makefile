@@ -214,6 +214,13 @@ verify-labelkit: ## DoD：标注辅助（fill 是文本手术不吞注释 / 拒�
 verify-retire:   ## DoD：退役清单（退役真的不进索引 / 可撤销 / 只扫测试源 / 理由必填）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m24_retire.py
 
+verify-rollback: ## DoD：索引回滚（两个读者一起动 / 单门改会被抓到 / 拒绝不留半成品）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m25_rollback.py
+
+## 索引回滚：check 只读（一致 0 / 不一致或悬空 4）；list 列可回目标；to 真回滚
+rollback:        ## 索引回滚（ROLLBACK=list|check|to <release_id>）
+	@$(WITH_ENV) $(PY) -m serve.rollback $(or $(ROLLBACK),check)
+
 ## ── 回归门（手动，不进 make verify）─────────────────────────────────
 ## 退出码是这台门禁的输出：0 过 / 1 没过 / 3 没法比。
 ## **3 和 0 必须分开** —— 并进去就等于「没比过也算绿」，而那是这一层最容易犯的错。
@@ -411,7 +418,7 @@ verify-daemon:   ## DoD：常驻真常驻（容器在跑/kill 后自己回来/�
 race-probe:      ## 取证（不是 DoD）：多个 plan 同时跑会怎样；跑在 state 克隆库上，不碰真库
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/race_probe.py
 
-verify: purge-verify prune-verify verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid verify-rebuild verify-release verify-eval verify-ledger verify-gate verify-trace verify-labelkit verify-retire verify-rag verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 二十八项 DoD 都跑
+verify: purge-verify prune-verify verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid verify-rebuild verify-release verify-eval verify-ledger verify-gate verify-trace verify-labelkit verify-retire verify-rollback verify-rag verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 二十九项 DoD 都跑
 
 tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
 	@test -n "$(NAME)" || { echo "用法：make tag NAME=release_2026_12_03"; exit 1; }
