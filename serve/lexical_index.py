@@ -105,11 +105,16 @@ def data_release() -> str:
     这是 B19 里「数据与索引配对」的那根线。不去问 SQLMesh 要 fingerprint 的原因：
     fingerprint 描述的是**模型定义**，不是**数据内容** —— 模型没改但数据被 restate 过，
     fingerprint 一样。这里要的是「索引读到的到底是哪一版数据」。
+
+    ── 为什么只是转手给 `nessie.head()` ──
+    这段实现原来长在这里，`serve/rollback.py` 又要用同一个「main 是哪个 commit」，
+    于是有两份。两份实现的危险不是重复，是**它们会分叉**：一边改了超时或
+    加了 trim，另一边没改，之后「体检说有 lag」和「回滚说没 lag」就都不算谎话，
+    只是量的不是同一个东西。这类分叉在单测里最不容易显形。
     """
-    base = os.environ.get("CONTEXTA_CATALOG_URI", "http://localhost:19120/iceberg/")
-    root = base.split("/iceberg")[0].rstrip("/")
-    with urllib.request.urlopen(f"{root}/api/v2/trees/main", timeout=20) as resp:
-        return json.loads(resp.read())["reference"]["hash"]
+    from serve import nessie
+
+    return nessie.head()
 
 
 def read_chunks(*, include_retired: bool = False) -> list[dict]:

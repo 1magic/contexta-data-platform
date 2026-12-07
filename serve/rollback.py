@@ -41,25 +41,54 @@
 反过来，一个 manifest 存在但索引批次已经不在了的情况也会发生（`m17` 会 TRUNCATE 重建、
 将来批次回收也会删行）。那种 manifest 不能当目标 —— 见 `targets()` 里对行的计数。
 
-## 这个模块**不做**的事：把数据也退回去
+## 这个模块**做**的事：三件一起退
 
-回滚之后 `idx.index_release.data_release_id` 钉的是**旧**的 Nessie commit，而
-Nessie main 还在新的那个上。也就是说：索引退回去了，数据没退。
+写第一版时这里写的是「这个模块不做把数据也退回去」，理由是「索引行自带 text，
+所以服务答得对」。那句话不算错，但它把**能否做到**偷换成了**是否需要** ——
+而「是否需要」本来该由做出来之后的人来判断，不是由做不到的人来宣布。
 
-这在当前形态下是**能用**的：索引行自带 `text` 副本和 `char_start/char_end`，
-旧批次的行还在库里，所以引用依然点得开、答案依然是当时那份内容。
-但它不是一个完整的回滚：如果有人去查 silver 表，看到的是新数据。
+第二版补上了第三件。动手前先做实验，结论推翻了原来的假设（详见 `serve/nessie.py` 头部）：
 
-这个缺口不藏在这里，`state()` 会把它报出来（`data_lag`）。真正的修法是
-Nessie 侧的 commit 回退（或让读者按 release 里钉的 commit 读），
-那一天回滚才会是「三件一起退」。在那之前，这一档必须一直显示为**已知的缺口**，
-而不是被一句「回滚成功」盖过去。
+  · Iceberg 层退不了 —— `sqlmesh__silver` 的物理表 `$snapshots` 只有 1 条，
+    SQLMesh 用 CREATE OR REPLACE，快照历史每次重建都截断；
+  · `silver.doc_chunk` 还是**视图**，Trino 的 `FOR TIMESTAMP AS OF` 直接
+    `NOT_SUPPORTED: Views do not support versioning`；
+  · 但 Nessie commit 有两百多条，把 main assign 到旧 commit 后，
+    同一句 `SELECT count(*)` 从 346 变 339 —— **表的历史在 Nessie 的 commit 里**。
+
+所以「回滚数据」= 移动一个引用，不重写任何东西。这和 ADR 0009「退役而非删除」
+是同一个思路，也是这个项目里第一次出现**完全可逆的写操作**。
+
+## 顺序不是随便定的
+
+三件套有两个中间态，它们不等价：
+
+    中间态 A（索引已退、数据未退）：服务用旧索引答，引用按 anchor_id 查**新**数据。
+        新数据是旧数据 + 追加，旧锚点还在 → 引用点得开。**可用。**
+
+    中间态 B（索引未退、数据已退）：服务用新索引答，引用查**旧**数据。
+        新索引的锚点在旧数据里不存在 → citations 全部剔除 → 拒答。**不可用。**
+
+所以顺序是 **先 PG（索引 + 指针，一个事务）→ 后 Nessie（数据）**。
+反过来的话，只要 Nessie 那步慢一点，中间那几秒服务就在拒答，
+而「回滚」这个词会让人以为它本该是变好的过程。
+
+## 但顺序定了，补偿也得有
+
+PG 退成功、Nessie 409（这期间有人提交）时会怎样？如果不管，服务就停在
+「索引旧 + 数据新」—— 那是个**没人报错**的状态，`state()` 会说 drifted 吗？不会，
+drifted 比的是指针和索引。它只会 data_lag=False 而实际错位。
+
+所以 `rollback_to` 在 Nessie 失败时会**把 PG 退回去**，让整体回到原样。
+补偿失败的话不硬撑，`outcome=partial` 并如实记进 `ops.service_rollback` ——
+一个说「我只做了一半」的回滚，比一个说「成功」的半成品有用得多。
 """
 
 from __future__ import annotations
 
 import json
 import os
+import secrets
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -71,6 +100,7 @@ for p in (str(PLATFORM), str(CTX / "data-model")):
         sys.path.insert(0, p)
 
 from serve import lexical_index as lx  # noqa: E402
+from serve import nessie  # noqa: E402
 from serve import release as rel  # noqa: E402
 
 # 一致性的四种状态。**「没法判断」和「不一致」必须分开**，
@@ -228,15 +258,158 @@ def state(env: str | None = None) -> dict:
         "pinned": pinned,
         "pinned_data_release": pinned_data,
         "data_lag": data_lag,
+        # 三件套的口径。`data_lag` 单独一档的时代已经过去 —— 它现在是一个**可修的状态**，
+        # 不是「已知缺口」。所以它的措辞从「这是已知缺口」改成「跑 rollback to 就退了它」，
+        # 同一件事，一个会让人记进待办，一个会让人敲命令。
+        "parts": {"pointer": True, "index": True, "data": not data_lag},
         "detail": (
             f"指针与索引互指 {pinned}"
-            + (f"；但数据没退：索引钉 {pinned_data[:12]}，Nessie main 是 {live[:12]} —— "
-               f"这是**已知缺口**，不是一致" if data_lag else "")
+            + (f"；数据还在 {live[:12]}（索引钉的是 {pinned_data[:12]}）—— "
+               f"跑 `make svc-rollback ROLLBACK=\"to {rel_id}\"` 会把这一件也退回去"
+               if data_lag else "；数据侧也在同一个版本上（三件齐）")
         ),
     }
 
 
-def rollback_to(release_id: str, by: str | None = None, env: str | None = None) -> dict:
+# ------------------------------------------------------- 第三件：数据侧（Nessie）
+
+
+def _probe_data(timeout: float = 25.0) -> tuple[bool, str]:
+    """真读一次 silver，回答「数据侧此刻能不能用」。
+
+    ── 为什么不是「assign 返回 204 就算成功」──
+    assign 只改一个引用，它不看被指过去的那棵树上到底有什么。退得太远的话，
+    `silver.doc_chunk` 视图可能还不存在，或者它指向的物理表已经被 SQLMesh 删掉
+    （`sqlmesh__silver` 里有 11 个历史 `doc_object` 物理表，也有被清掉的）。
+    这时 assign 依然 204，查询却会报 TABLE_NOT_FOUND。
+
+    所以这里把「回滚成功」定义成**真的能读**。判据取两张表：
+    `doc_chunk` 有行、`evidence_anchor` 有行 —— 缺任何一个，服务在线那条引用路径
+    （`citations.fetch_anchors`）都会瘸一条腿。只差一行也算失败，
+    因为这时候的失败是**整批**的，不是某一条脏数据。
+    """
+    from trino.dbapi import connect
+
+    try:
+        conn = connect(
+            host=os.environ.get("TRINO_HOST", "localhost"),
+            port=int(os.environ.get("TRINO_PORT", "8080")),
+            user="contexta", catalog="iceberg", schema="silver",
+        )
+        cur = conn.cursor()
+        counts = {}
+        for t in ("doc_chunk", "evidence_anchor"):
+            cur.execute(f"SELECT count(*) FROM iceberg.silver.{t}")
+            counts[t] = cur.fetchone()[0]
+    except Exception as e:  # noqa: BLE001 —— 跨存储读的失败种类太多，统一成「读不了」
+        return False, f"数据侧读不出来：{type(e).__name__}: {str(e)[:160]}"
+    empty = [t for t, n in counts.items() if not n]
+    if empty:
+        return False, f"数据侧读得到表但没行：{'/'.join(empty)} —— 退过头了"
+    return True, f"doc_chunk={counts['doc_chunk']} / anchor={counts['evidence_anchor']}"
+
+
+def data_state(commit: str | None = None) -> dict:
+    """数据侧：main 在哪、某个 commit 在哪、退过去安不安全。**只读。**"""
+    try:
+        live = nessie.head()
+    except nessie.NessieError as e:
+        return {"live": None, "error": str(e)[:200]}
+    out: dict = {"live": live}
+    if commit:
+        out["target"] = nessie.describe(commit)
+    return out
+
+
+def data_rollback(commit: str, *, verify: bool = True, dry_run: bool = False) -> dict:
+    """把 Nessie main 移到 commit。**这是三件套里的第三件。**
+
+    拒绝的三条理由各自可区分（和 `rollback_to` 同一套思路）：
+      · commit 不在 main 的历史里 —— 那是别人的版本或拼错了，assign 不校验可达性
+      · 已经是这个 commit —— 空操作也是一次「成功」，会污染后面的排查
+      · expectedHash 对不上 —— 这期间有人提交过，**这是并发保护生效，不是故障**
+
+    第三条单独成一类很重要：它的正确处置是「人先看一眼新提交」，
+    而前两条是「参数给错了」。混成一句「回滚失败」，人只会重试。
+    """
+    cur_head = nessie.head()
+    if commit == cur_head:
+        raise RollbackRefused("data_already_there", f"main 已经是 {commit[:12]}，回滚是空操作")
+    if not nessie.is_ancestor(commit):
+        raise RollbackRefused("data_not_in_history",
+                              f"{commit[:12]} 不在 main 的历史里 —— assign 不校验可达性，"
+                              f"指过去等于让服务跑一个自己没有证据的版本")
+    if dry_run:
+        d = nessie.describe(commit)
+        return {"dry_run": True, "from": cur_head, "to": commit,
+                "depth": d.get("depth"), "time": d.get("time"), "message": d.get("message")}
+
+    # 回滚前先打保护 tag：回滚之后原位置只剩一个 hash，而 **hash 不能当 ref 用**。
+    # 不打的话，这条回滚就没有回程票 —— 而「可逆」是这个操作唯一的卖点。
+    guard = nessie.tag_now("pre_rollback")
+    nessie.assign(commit, expected=cur_head)
+
+    result = {"from": cur_head, "to": commit, "guard_tag": guard,
+              "verified": False, "detail": ""}
+    if verify:
+        ok, detail = _probe_data()
+        result["verified"] = ok
+        result["detail"] = detail
+        if not ok:
+            # 退过去了但读不了 —— **立刻退回原位**，不把一个读不了的数据版本留给服务。
+            # 这条路径看起来是「回滚失败」，其实是回滚在保护自己：
+            # 它宁可退回一个能用的版本，也不留一个看起来对齐、实际查不动的位置。
+            nessie.assign(cur_head, expected=commit)
+            raise RollbackRefused("data_unreadable",
+                                  f"{detail}（已自动退回 {cur_head[:12]}，"
+                                  f"原位置可读 ref={guard}）")
+    return result
+
+
+def _record(conn, *, env: str, outcome: str, parts: list[dict], to_release: str,
+            from_release: str | None = None, from_index: str | None = None,
+            to_index: str | None = None, from_data: str | None = None,
+            to_data: str | None = None, reason: str | None = None,
+            by: str | None = None) -> str:
+    rid = "rbl_" + secrets.token_hex(6)
+    conn.execute(
+        """
+        INSERT INTO ops.service_rollback
+               (rollback_id, env, from_release, to_release, from_index, to_index,
+                from_data, to_data, parts, outcome, reason, by_user, at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s)
+        """,
+        (rid, env, from_release, to_release, from_index, to_index, from_data, to_data,
+         json.dumps(parts, ensure_ascii=False), outcome, reason,
+         by or os.environ.get("USER", "unknown"), datetime.now(timezone.utc)),
+    )
+    return rid
+
+
+def history(env: str | None = None, limit: int = 20) -> list[dict]:
+    """回滚账。为什么值得单独一张表：回滚成功后库里只剩两行被改过的记录，
+    从它们看不出「谁、什么时候、为什么、退成了几件」。"""
+    env = env or rel.DEFAULT_ENV
+    with lx.pg_conn() as conn:
+        try:
+            rows = conn.execute(
+                "SELECT rollback_id, from_release, to_release, outcome, parts, reason, "
+                "       by_user, at FROM ops.service_rollback WHERE env = %s "
+                " ORDER BY at DESC LIMIT %s",
+                (env, limit),
+            ).fetchall()
+        except Exception:  # noqa: BLE001 —— 迁移没跑过时不该把 doctor 整场弄挂
+            return []
+    return [
+        {"rollback_id": r[0], "from_release": r[1], "to_release": r[2], "outcome": r[3],
+         "parts": r[4] if isinstance(r[4], list) else json.loads(r[4]),
+         "reason": r[5], "by": r[6], "at": r[7].isoformat() if r[7] else None}
+        for r in rows
+    ]
+
+
+def rollback_to(release_id: str, by: str | None = None, env: str | None = None,
+                with_data: bool = True) -> dict:
     """回滚到某个发布版本：指针和索引批次**在同一个事务里**一起改。
 
     三分之四的分值在拒绝条件上。能回的目标要同时满足：
@@ -249,8 +422,118 @@ def rollback_to(release_id: str, by: str | None = None, env: str | None = None) 
     谁都不会先去怀疑「那次回滚其实什么也没做」。
     """
     env = env or rel.DEFAULT_ENV
+    target, data_snapshot, old_ready, n = _check_target(release_id, env)
+    old_pointer = _pointer(env)
+
+    # ---------- 第一件 + 第二件：PG，一个事务（见模块头部「顺序不是随便定的」）
+    _switch_pg(target, release_id, env, by)
+    parts = [
+        {"part": "index", "result": "ok", "detail": f"{old_ready} → {target}（{n} 行）"},
+        {"part": "pointer", "result": "ok", "detail": f"{old_pointer} → {release_id}"},
+    ]
+
+    # ---------- 第三件：数据
+    data_result = None
+    try:
+        live = nessie.head()
+    except nessie.NessieError as e:
+        live = None
+        parts.append({"part": "data", "result": "skipped",
+                      "detail": f"Nessie 读不到（{str(e)[:80]}）—— 数据那一件无从判断"})
+
+    if live is not None and not with_data:
+        parts.append({"part": "data", "result": "skipped",
+                      "detail": "调用方指定只退两件（--no-data）"})
+    elif live is not None and not data_snapshot:
+        parts.append({"part": "data", "result": "skipped",
+                      "detail": "这份 manifest 没记 data_snapshot_id —— 不知道退到哪个版本"})
+    elif live is not None and data_snapshot == live:
+        # 数据本来就在那个版本上。**这不是失败，也不是「退成功了」** ——
+        # 它是「这一件不需要动」。三种结果在报告里必须分开：
+        # 把 skipped 说成 ok，会让「三件都退了」这句话失去意义；
+        # 说成 failed，人会去修一件本来正确的事。
+        parts.append({"part": "data", "result": "skipped",
+                      "detail": f"main 已经是 {live[:12]}，这一件不需要动"})
+    elif live is not None:
+        try:
+            data_result = data_rollback(data_snapshot)
+            parts.append({"part": "data", "result": "ok",
+                          "detail": f"{data_result['from'][:12]} → {data_snapshot[:12]}"
+                                    f"（{data_result['detail']}）"})
+        except (RollbackRefused, nessie.NessieError) as e:
+            reason = getattr(e, "reason", "data_error")
+            detail = getattr(e, "detail", "") or str(e)
+            # 数据退不动 —— 把已经退过的 PG 退回去。留一个「索引旧 + 数据新」的状态
+            # 比什么都不做更坏：**它不报错**，state() 也不会判 drifted。
+            try:
+                _switch_pg(old_ready, old_pointer, env, by)
+                parts.append({"part": "data", "result": "failed",
+                              "detail": f"{reason}: {detail}"})
+                parts.append({"part": "compensate", "result": "compensated",
+                              "detail": f"PG 已退回 {old_ready} / 指针 {old_pointer}"})
+                outcome = "refused"
+            except Exception as ce:  # noqa: BLE001
+                parts.append({"part": "data", "result": "failed",
+                              "detail": f"{reason}: {detail}"})
+                parts.append({"part": "compensate", "result": "failed",
+                              "detail": f"PG 没退成：{type(ce).__name__}: {str(ce)[:120]}"})
+                outcome = "partial"
+            rid = _record_safe(env, outcome, parts, release_id, by=by,
+                               from_release=old_pointer, from_index=old_ready,
+                               to_index=target, to_data=data_snapshot,
+                               from_data=live, reason=reason)
+            raise RollbackRefused(reason, f"{detail}（rollback_id={rid}）") from e
+
+    ok_parts = [p for p in parts if p["result"] == "ok"]
+    outcome = "complete" if len(ok_parts) >= 3 else ("partial" if ok_parts else "refused")
+    rid = _record_safe(env, outcome, parts, release_id, by=by,
+                       from_release=old_pointer, from_index=old_ready, to_index=target,
+                       from_data=live, to_data=data_snapshot)
+
+    st = state(env)
+    return {
+        "rollback_id": rid,
+        "release_id": release_id,
+        "index_release": target,
+        "replaced": old_ready,
+        "rows": n,
+        "parts": parts,
+        "outcome": outcome,
+        "data": data_result,
+        "after": st,
+    }
+
+
+def _pointer(env: str) -> str | None:
     with lx.pg_conn() as conn:
-        conn.autocommit = False
+        row = conn.execute(
+            "SELECT release_id FROM ops.release_pointer WHERE env = %s", (env,)
+        ).fetchone()
+    return row[0] if row else None
+
+
+def _record_safe(env: str, outcome: str, parts: list[dict], release_id: str,
+                 **kw) -> str:
+    """记账失败不该让回滚失败 —— 但也不该被静默吞掉，所以打一行到 stderr。
+
+    权衡在这里：回滚是**恢复动作**，它的价值高于记账；而记账失败的原因是
+    「迁移没跑」这种环境问题，让回滚在这时失败，等于在最需要它的时候禁用自己。
+    """
+    try:
+        with lx.pg_conn() as conn:
+            return _record(conn, env=env, outcome=outcome, parts=parts,
+                           to_release=release_id, **kw)
+    except Exception as e:  # noqa: BLE001
+        print(f"[warn] 回滚账没写成：{type(e).__name__}: {e}", file=sys.stderr)
+        return "rbl_unrecorded"
+
+
+def _check_target(release_id: str, env: str) -> tuple[str, str | None, str | None, int]:
+    """四道拒绝，全在最外层。**拒绝时库一行没动** —— 包括没写回滚账。
+
+    这个函数只读不写，是为了让「拒绝了但改了一半」在结构上不可能发生。
+    """
+    with lx.pg_conn() as conn:
         m = conn.execute(
             "SELECT components, data_snapshot_id FROM ops.release_manifest WHERE release_id = %s",
             (release_id,),
@@ -259,6 +542,7 @@ def rollback_to(release_id: str, by: str | None = None, env: str | None = None) 
             raise RollbackRefused("release_not_found", f"{release_id} 不在 ops.release_manifest 里")
         comps = m[0] if isinstance(m[0], dict) else json.loads(m[0])
         target = comps.get("index_release")
+        data_snapshot = m[1] or comps.get("data_snapshot")
         if not target:
             raise RollbackRefused("no_index_release", f"{release_id} 的 components 里没有 index_release")
 
@@ -266,7 +550,8 @@ def rollback_to(release_id: str, by: str | None = None, env: str | None = None) 
             "SELECT state FROM idx.index_release WHERE index_release_id = %s", (target,)
         ).fetchone()
         if info is None:
-            raise RollbackRefused("index_release_missing", f"{release_id} 指向的 {target} 不在 idx.index_release")
+            raise RollbackRefused("index_release_missing",
+                                  f"{release_id} 指向的 {target} 不在 idx.index_release")
         n = rows_of(conn, target)
         if n == 0:
             raise RollbackRefused("index_release_empty",
@@ -275,18 +560,31 @@ def rollback_to(release_id: str, by: str | None = None, env: str | None = None) 
         old_ready = _ready(conn)
         if old_ready == target:
             raise RollbackRefused("already_ready", f"{target} 就是当前批次，回滚是空操作")
+    return target, data_snapshot, old_ready, n
 
-        # 两个读者，一个事务。顺序也要紧：先把旧 ready 降级，再把目标升起来 ——
-        # 反过来的话，中间那一刻有两个 ready（batch 上的部分唯一索引会报错，
-        # 而报错的信息会是「duplicate key」，跟「回滚」这件事看起来毫无关系）。
-        if old_ready:
+
+def _switch_pg(target: str | None, release_id: str | None, env: str, by: str | None) -> None:
+    """把「索引批次 + 指针」一起换到 target / release_id。一个事务。
+
+    顺序要紧：先把旧 ready 降级，再把目标升起来 —— 反过来的话，中间那一刻有
+    两个 ready（`idx.index_release` 上的部分唯一索引会报错，而报错信息是
+    `duplicate key`，跟「回滚」这件事看起来毫无关系）。
+
+    `target=None` 表示「只改指针」，给补偿路径用（原状本来就没有 ready）。
+    """
+    with lx.pg_conn() as conn:
+        conn.autocommit = False
+        old_ready = _ready(conn)
+        if target is not None:
+            if old_ready and old_ready != target:
+                conn.execute(
+                    "UPDATE idx.index_release SET state = 'superseded' WHERE index_release_id = %s",
+                    (old_ready,),
+                )
             conn.execute(
-                "UPDATE idx.index_release SET state = 'superseded' WHERE index_release_id = %s",
-                (old_ready,),
+                "UPDATE idx.index_release SET state = 'ready' WHERE index_release_id = %s",
+                (target,),
             )
-        conn.execute(
-            "UPDATE idx.index_release SET state = 'ready' WHERE index_release_id = %s", (target,)
-        )
         conn.execute(
             """
             INSERT INTO ops.release_pointer (env, release_id, updated_by, updated_at)
@@ -296,18 +594,10 @@ def rollback_to(release_id: str, by: str | None = None, env: str | None = None) 
                    updated_by = EXCLUDED.updated_by,
                    updated_at = EXCLUDED.updated_at
             """,
-            (env, release_id, by or os.environ.get("USER", "unknown"), datetime.now(timezone.utc)),
+            (env, release_id, by or os.environ.get("USER", "unknown"),
+             datetime.now(timezone.utc)),
         )
         conn.commit()
-
-    st = state(env)
-    return {
-        "release_id": release_id,
-        "index_release": target,
-        "replaced": old_ready,
-        "rows": n,
-        "after": st,
-    }
 
 
 # ------------------------------------------------------------------ CLI
@@ -316,13 +606,18 @@ def rollback_to(release_id: str, by: str | None = None, env: str | None = None) 
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
-    ap = argparse.ArgumentParser(description="索引回滚：看状态 / 列可回目标 / 真回滚")
+    ap = argparse.ArgumentParser(description="服务回滚三件套：指针 / 索引批次 / 数据版本")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("check", help="指针与索引是否互指（只读）")
+    sub.add_parser("check", help="指针与索引是否互指，数据在哪一版（只读）")
     sub.add_parser("list", help="可以回滚到的发布版本")
-    to = sub.add_parser("to", help="回滚到某个 release_id（改指针 + 改索引批次）")
+    to = sub.add_parser("to", help="回滚到某个 release_id（三件一起退）")
     to.add_argument("release_id")
     to.add_argument("--by", default=os.environ.get("USER", "unknown"))
+    to.add_argument("--no-data", action="store_true",
+                    help="只退指针和索引，不动 Nessie main（数据留在原地）")
+    sub.add_parser("history", help="回滚账：谁在什么时候把什么退到了哪里")
+    data = sub.add_parser("data", help="只看数据侧（第三件）")
+    data.add_argument("commit", nargs="?", help="给一个 commit 就看它离 main 多远")
 
     args = ap.parse_args(argv)
 
@@ -330,6 +625,8 @@ def main(argv: list[str] | None = None) -> int:
         st = state()
         print(json.dumps(st, ensure_ascii=False, indent=2))
         # 退出码：一致 0；不一致/悬空 4（有人要动手）；没指针/没索引 0（不是错，是还没到时候）
+        # **注意 data_lag 不算 4**：两件一致、数据落后，服务是能用的（见模块头部），
+        # 它是一个该修的状态，不是一个坏掉的状态。
         return 0 if st["verdict"] in (OK, NO_POINTER, NO_INDEX) else 4
 
     if args.cmd == "list":
@@ -350,14 +647,41 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{'':34}   ✗ 不可用：{t['blocked_by']}")
         return 0
 
+    if args.cmd == "history":
+        hs = history()
+        if not hs:
+            print("（还没有回滚过）")
+            return 0
+        for h in hs:
+            print(f"{h['at'][:19]}  {h['outcome']:<9} {h['from_release']} → {h['to_release']}"
+                  f"  by {h['by']}")
+            for p in h["parts"]:
+                mark = {"ok": "✓", "skipped": "·", "failed": "✗",
+                        "compensated": "↩", "failed_compensate": "!"}.get(p["result"], "?")
+                print(f"    {mark} {p['part']:<11} {p['result']:<11} {p['detail'][:90]}")
+        return 0
+
+    if args.cmd == "data":
+        ds = data_state(args.commit)
+        print(json.dumps(ds, ensure_ascii=False, indent=2))
+        if args.commit and not (ds.get("target") or {}).get("in_history"):
+            print("\n这个 commit 不在 main 的历史里 —— 不能退到那里（assign 不校验可达性）")
+            return 4
+        return 0
+
     try:
-        out = rollback_to(args.release_id, by=args.by)
+        out = rollback_to(args.release_id, by=args.by, with_data=not args.no_data)
     except RollbackRefused as e:
         print(f"[拒绝] {e.reason}：{e.detail}")
         return 4
-    print(f"已回滚到 {out['release_id']}（索引批次 {out['index_release']}，"
-          f"{out['rows']} 行，顶替 {out['replaced']}）")
-    print(f"回滚后状态：{out['after']['verdict']} —— {out['after']['detail']}")
+
+    print(f"回滚到 {out['release_id']}（rollback_id={out['rollback_id']}，"
+          f"结论 {out['outcome']}）")
+    for p in out["parts"]:
+        mark = {"ok": "✓", "skipped": "·", "failed": "✗",
+                "compensated": "↩", "failed_compensate": "!"}.get(p["result"], "?")
+        print(f"  {mark} {p['part']:<11} {p['result']:<11} {p['detail']}")
+    print(f"\n回滚后状态：{out['after']['verdict']} —— {out['after']['detail']}")
     return 0
 
 

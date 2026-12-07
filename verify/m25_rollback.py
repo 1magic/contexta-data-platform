@@ -50,9 +50,18 @@ for p in (str(PLATFORM), str(CTX / "data-model")):
         sys.path.insert(0, p)
 
 from serve import lexical_index as lx  # noqa: E402
+from serve import nessie  # noqa: E402
 from serve import release as rel  # noqa: E402
 from serve import rollback as rb  # noqa: E402
 from serve.embedding import HashEmbedder, get_embedder  # noqa: E402
+
+from lakehouse import catalog as _cat  # noqa: E402
+
+
+def _refs() -> list[dict]:
+    """Nessie 的所有引用。⑩ 要断言「打了保护 tag」和「tag 删干净了」——
+    这两件事都只能从引用列表看，从 commit 上看不出来。"""
+    return _cat.list_refs()
 
 # 测试产物统一前缀。**编码器名也是前缀化的** —— `m15` 用的是 `mock-hash-probe-v1`，
 # 如果这里复用同一个名字，两个 DoD 的批次会互相顶替，而症状是
@@ -63,6 +72,10 @@ EVAL_ID = "eval_verify_m25"
 ENV = "verify"
 
 results: list[tuple[str, bool, str]] = []
+
+# 起始状态存在模块级：FATAL 分支在 `except` 里，拿不到 main() 的局部变量，
+# 而它恰恰是最需要「回滚到开始之前」的那条路径。见文件末尾的注释。
+ORIG: dict = {}
 
 
 def check(label: str, ok: bool, detail: str = "") -> bool:
@@ -133,10 +146,19 @@ def cleanup(orig: dict | None) -> None:
             )
 
         # 探针批次连行一起删 —— 它不是「曾经发布过的账」，是本 DoD 的临时脚手架。
+        #
+        # ── 为什么按 id 前缀也要删一遍 ──
+        # 一开始只按 `embedding_model = PROBE_MODEL` 删。但 ⑨ 造的那个 lag 批次
+        # 是 `INSERT … SELECT … FROM 原批次`，它**继承了原批次的 embedding_model**
+        # （`mock-hash-v1`），于是这条清理条件漏掉它，每次跑 m25 就往库里剩一个
+        # 144 行的孤儿批次。症状不是报错，是 `idx.chunk_lexical` 的行数比语料多出一倍，
+        # 而「索引变大了」在报告里不显眼 —— 它只像语料在长。
+        # 这和 corpus 那边 22 份探针副本是同一个病：**清理条件写的是「我以为它长什么样」**。
         probe = [
             r[0]
             for r in conn.execute(
-                "SELECT index_release_id FROM idx.index_release WHERE embedding_model = %s",
+                "SELECT index_release_id FROM idx.index_release "
+                " WHERE embedding_model = %s OR index_release_id LIKE 'irx_verifym25%%'",
                 (PROBE_MODEL,),
             ).fetchall()
         ]
@@ -179,7 +201,8 @@ def seed_manifest(conn, release_id: str, index_release: str, data_release: str) 
 
 
 def main() -> int:
-    orig = snapshot()
+    global ORIG
+    orig = ORIG = snapshot()
     print("=" * 74)
     print(f"索引回滚 · 起始状态 ready={orig['ready']} pointer={orig['pointer']}")
     print("=" * 74)
@@ -320,7 +343,10 @@ def main() -> int:
 
     # ---------- ⑥ 真回滚 ----------
     print("\n⑥ 真回滚到旧批次：两个读者一起动，且检索真的换了批次")
-    out = rb.rollback_to(REL_PREFIX + "old", by="verify/m25", env=ENV)
+    # 只测「两个读者」这一层，所以显式 --no-data。
+    # 如果这里顺手把数据也退了，⑨「只退两件时 data_lag 必须 True」就永远验不出来 ——
+    # 前一条把状态改成「三件齐」，后一条的输入就没了。测试之间互相掩盖比互相依赖更常见。
+    out = rb.rollback_to(REL_PREFIX + "old", by="verify/m25", env=ENV, with_data=False)
     check("回滚后 ready 是旧批次", out["index_release"] == old_ready, f"{out['index_release']}")
     check("回滚后指针是旧 manifest", out["after"]["pointer_release"] == REL_PREFIX + "old",
           str(out["after"]["pointer_release"]))
@@ -345,7 +371,7 @@ def main() -> int:
 
     # ---------- ⑦ 可逆 ----------
     print("\n⑦ 可逆：再滚回新批次，一切复原")
-    back = rb.rollback_to(REL_PREFIX + "new", by="verify/m25", env=ENV)
+    back = rb.rollback_to(REL_PREFIX + "new", by="verify/m25", env=ENV, with_data=False)
     check("再回滚一次成功", back["index_release"] == new_ready, back["index_release"])
     check("复原之后仍然 consistent", back["after"]["verdict"] == rb.OK, back["after"]["detail"])
     with lx.pg_conn() as conn:
@@ -373,12 +399,12 @@ def main() -> int:
         str(ts.get(REL_PREFIX + "ghost", {}).get("blocked_by")),
     )
 
-    # ---------- ⑨ data_lag ----------
-    print("\n⑨ 回滚不退数据 —— 这个缺口必须显示，不能被「回滚成功」盖住")
+    # ---------- ⑨ data_lag：只退两件时，第三件必须显示出来 ----------
+    print("\n⑨ 只退两件（--no-data）时，数据那一件必须显示为没退")
     with lx.pg_conn() as conn:
         # 造一个「行都在、但它钉的数据版本不是当前 Nessie head」的批次，然后回过去。
-        # 这不是人造的病态输入：**每一次真回滚都会落到这个形态** ——
-        # 索引退回旧版本，而数据只往前走。区别只是这个 fixture 把差距放大到不可能忽略。
+        # 这不是人造的病态输入：**只退两件的每一次回滚都会落到这个形态** ——
+        # 索引退回旧版本，而数据往前走。区别只是这个 fixture 把差距放大到不可能忽略。
         conn.execute(
             "INSERT INTO idx.index_release (index_release_id, data_release_id, embedding_model, "
             "chunk_count, state) SELECT 'irx_verifym25lag', %s, embedding_model, chunk_count, "
@@ -397,11 +423,12 @@ def main() -> int:
         seed_manifest(conn, REL_PREFIX + "lag", "irx_verifym25lag", "f" * 40)
         conn.commit()
 
-    lag = rb.rollback_to(REL_PREFIX + "lag", by="verify/m25", env=ENV)["after"]
+    lag = rb.rollback_to(REL_PREFIX + "lag", by="verify/m25", env=ENV,
+                         with_data=False)["after"]
     check("state() 里有 data_lag 这一档", isinstance(lag.get("data_lag"), bool),
           f"data_lag={lag.get('data_lag')}")
     check(
-        "回滚到一个数据版本对不上的批次 → data_lag 必须为 True",
+        "指定 --no-data → data_lag 必须为 True",
         lag.get("data_lag") is True,
         f"索引钉 {str(lag.get('pinned_data_release'))[:12]} / 主分支 {str(lag.get('live_data_release'))[:12]}",
     )
@@ -414,10 +441,96 @@ def main() -> int:
         lag["verdict"],
     )
     check(
-        "detail 里说清了这个缺口",
-        "已知缺口" in lag["detail"] or "数据没退" in lag["detail"],
-        lag["detail"][:60],
+        "parts 里 data 明确是 False，不是「没提」",
+        lag.get("parts", {}).get("data") is False,
+        str(lag.get("parts")),
     )
+    check(
+        "detail 说清「怎么修」，而不是只说「有缺口」",
+        "svc-rollback" in lag["detail"],
+        lag["detail"][:80],
+    )
+
+    # ---------- ⑩ 三件套：数据也退 ----------
+    print("\n⑩ 三件一起退：Nessie main 真的移动，且移得回来")
+    #
+    # 这一段要证明的是「数据侧能退」，而它最容易变成一句口号。
+    # 判据必须避开「assign 返回 204」—— 那只是说引用改了，不说服务读得出来，
+    # 也不说真的指到了你以为的地方。所以断言的是三件互指：
+    #     idx.index_release.data_release_id == manifest.data_snapshot == nessie.head()
+    orig_head = nessie.head()
+    hist = nessie.log(60)
+    # 取一个有点距离、但还在历史里的 commit：太近测不出「动了」，太远可能表还没建。
+    d_old = hist[30]["hash"] if len(hist) > 30 else orig_head
+    guard_tags_before = {r["name"] for r in _refs() if r["type"] == "TAG"}
+    try:
+        with lx.pg_conn() as conn:
+            conn.execute(
+                "INSERT INTO idx.index_release (index_release_id, data_release_id, embedding_model, "
+                "chunk_count, state) SELECT 'irx_verifym25tri', %s, embedding_model, chunk_count, "
+                "'superseded' FROM idx.index_release WHERE index_release_id = %s "
+                "ON CONFLICT (index_release_id) DO NOTHING",
+                (d_old, old_ready),
+            )
+            conn.execute(
+                "INSERT INTO idx.chunk_lexical "
+                "SELECT 'irx_verifym25tri', chunk_id, asset_id, object_uri, anchor_id, chunk_no, "
+                "       char_start, char_end, text, normalized_idents "
+                "  FROM idx.chunk_lexical WHERE index_release_id = %s "
+                "ON CONFLICT DO NOTHING",
+                (old_ready,),
+            )
+            seed_manifest(conn, REL_PREFIX + "tri", "irx_verifym25tri", d_old)
+            conn.commit()
+
+        out = rb.rollback_to(REL_PREFIX + "tri", by="verify/m25", env=ENV, with_data=True)
+        after = out["after"]
+
+        check("回滚结论是 complete（三件都动了）", out["outcome"] == "complete", out["outcome"])
+        check("数据侧真移动了 —— nessie.head() 变成 manifest 记的那个 commit",
+              nessie.head() == d_old, f"{nessie.head()[:12]} vs {d_old[:12]}")
+        check("退完之后 data_lag 变 False（三件互指，不再是「已知缺口」）",
+              after.get("data_lag") is False, str(after.get("data_lag")))
+        check("三件逐件都是 ok", [p["part"] for p in out["parts"] if p["result"] == "ok"]
+              == ["index", "pointer", "data"], str([(p["part"], p["result"]) for p in out["parts"]]))
+        tag_after = {r["name"] for r in _refs() if r["type"] == "TAG"} - guard_tags_before
+        check("回滚前自动打了保护 tag（回程票）", len(tag_after) == 1, str(tag_after))
+
+        # 账要记全：三件的 before/after 都在，不是只有一个 success
+        hs = rb.history(env=ENV, limit=5)
+        rec = next((h for h in hs if h["to_release"] == REL_PREFIX + "tri"), None)
+        check("回滚账里有一条，且 outcome=complete",
+              rec is not None and rec["outcome"] == "complete", str(rec and rec["outcome"]))
+        check("账里记了数据侧的 from → to",
+              rec is not None and rec["parts"] and
+              any(p["part"] == "data" and d_old[:12] in p["detail"] for p in rec["parts"]),
+              str(rec and [p["detail"][:40] for p in rec["parts"]]))
+    finally:
+        # 恢复现场：数据回原位、tag 删掉。**这一段必须自己保证不依赖断言结果**，
+        # 否则⑩一红，整个 Nessie 就停在旧 commit 上，后面的 DoD 会红得莫名其妙。
+        if nessie.head() != orig_head:
+            nessie.assign(orig_head, expected=nessie.head())
+        for name in {r["name"] for r in _refs() if r["type"] == "TAG"} - guard_tags_before:
+            try:
+                _cat.delete_ref(name, kind="tag")
+            except Exception:  # noqa: BLE001
+                pass
+
+    check("现场已恢复：main 回到原来的 commit", nessie.head() == orig_head,
+          f"{nessie.head()[:12]} vs {orig_head[:12]}")
+
+    # 两条拒绝：数据侧的两类「不该退」各有各的名字
+    print("\n⑩b 数据侧的两条拒绝")
+    with lx.pg_conn() as conn:
+        seed_manifest(conn, REL_PREFIX + "ghostdata", "irx_verifym25lag", "a" * 64)
+        conn.commit()
+    try:
+        rb.rollback_to(REL_PREFIX + "ghostdata", by="verify/m25", env=ENV, with_data=True)
+        check("退到一个不在历史里的 commit 会被拒", False, "<没拒绝>")
+    except rb.RollbackRefused as e:
+        check("退到一个不在历史里的 commit 会被拒（assign 不校验可达性）",
+              e.reason == "data_not_in_history", e.reason)
+    check("被拒之后 main 没动", nessie.head() == orig_head, nessie.head()[:12])
 
     # ---------- 收尾 ----------
     cleanup(orig)
@@ -444,8 +557,14 @@ if __name__ == "__main__":
         raise SystemExit(main())
     except Exception as e:  # noqa: BLE001 —— 中途炸掉也要把库恢复原样，否则下一项会红得莫名其妙
         print(f"\n[FATAL] {type(e).__name__}: {e}")
+        # ── 用「起始状态」恢复，而不是「此刻的状态」──
+        # 这里原来是 `cleanup(snapshot())`。它有个致命前提：此刻的 ready 是正常的。
+        # 而 ⑨⑩ 中途炸掉时，此刻的 ready 恰恰是**探针批次**，于是 cleanup 先把探针删了，
+        # 再按快照把它「升回 ready」—— UPDATE 命中 0 行，库里就一个 ready 都没有了。
+        # 症状不在 m25 里：下一个跑 m13/m14 的 DoD 会红成一片，而它们什么都没改。
+        # **恢复动作的输入必须是「回滚前的样子」，不是「现在什么样」。**
         try:
-            cleanup(snapshot())
+            cleanup(ORIG)
         except Exception:  # noqa: BLE001
             pass
         raise SystemExit(5) from e

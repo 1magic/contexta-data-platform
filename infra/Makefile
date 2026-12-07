@@ -214,12 +214,24 @@ verify-labelkit: ## DoD：标注辅助（fill 是文本手术不吞注释 / 拒�
 verify-retire:   ## DoD：退役清单（退役真的不进索引 / 可撤销 / 只扫测试源 / 理由必填）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m24_retire.py
 
-verify-rollback: ## DoD：索引回滚（两个读者一起动 / 单门改会被抓到 / 拒绝不留半成品）
+verify-rollback: ## DoD：还原（两个读者一起动 / 三件套 / 单门改会被抓到 / 拒绝不留半成品）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m25_rollback.py
 
-## 索引回滚：check 只读（一致 0 / 不一致或悬空 4）；list 列可回目标；to 真回滚
-rollback:        ## 索引回滚（ROLLBACK=list|check|to <release_id>）
-	@$(WITH_ENV) $(PY) -m serve.rollback $(or $(ROLLBACK),check)
+verify-recycle:  ## DoD：索引批次回收（plan 只读 / 删干净 / 账留痕 / 没有可回目标时整批不删）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m26_recycle.py
+
+## 服务回滚三件套（指针 + 索引批次 + 数据版本）
+## 名字里带 svc- 是有原因的：本文件下面还有一个 `rollback`，指向 data-model 的
+## **分支级**回退（make rollback HASH=…）。两个都叫 rollback 时，Make 只警告一句
+## "overriding commands for target 'rollback'"，然后**静默地**只保留后一个 ——
+## 于是 `make rollback ROLLBACK=list` 跑的是分支回退的用法检查，报「用法：…HASH=…」，
+## 看起来像参数写错了。同名目标是 Make 里少数几个「合并冲突」没人报错的地方。
+svc-rollback:    ## 服务回滚：make svc-rollback ROLLBACK=check|list|history|to <release_id>
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.rollback $(or $(ROLLBACK),check)
+
+## 索引批次回收：plan 只读，apply 才删
+recycle:         ## 回收索引批次：make recycle RECYCLE=plan|apply [KEEP=1]
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.recycle $(or $(RECYCLE),plan) --keep $(or $(KEEP),1)
 
 ## ── 回归门（手动，不进 make verify）─────────────────────────────────
 ## 退出码是这台门禁的输出：0 过 / 1 没过 / 3 没法比。
@@ -418,7 +430,7 @@ verify-daemon:   ## DoD：常驻真常驻（容器在跑/kill 后自己回来/�
 race-probe:      ## 取证（不是 DoD）：多个 plan 同时跑会怎样；跑在 state 克隆库上，不碰真库
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/race_probe.py
 
-verify: purge-verify prune-verify verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid verify-rebuild verify-release verify-eval verify-ledger verify-gate verify-trace verify-labelkit verify-retire verify-rollback verify-rag verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 二十九项 DoD 都跑
+verify: purge-verify prune-verify verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid verify-rebuild verify-release verify-eval verify-ledger verify-gate verify-trace verify-labelkit verify-retire verify-rollback verify-recycle verify-rag verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 三十项 DoD 都跑
 
 tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
 	@test -n "$(NAME)" || { echo "用法：make tag NAME=release_2026_12_03"; exit 1; }

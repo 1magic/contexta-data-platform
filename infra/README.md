@@ -38,7 +38,7 @@
 | **埋点** | ✅ 结构成立，span 能落地 | `retrieve / validate / generate` 三段 span + `rag.answer` 根 + `http.request` 入口。**三条路径三种形状**：正常四段齐；拒答只有 `retrieve`（**没有 `generate`**，这是「没证据不调模型」的结构证据）；降级四段齐但 `generate` 上标 `llm.degraded=true` 且 status **不是 ERROR**（降级是设计好的第二条路，标 ERROR 会让告警天天响；真故障才标，m22 有对照用例）。业务 `trace_id` 16 位（给人）与 OTel 32 位（给系统）并存，前者挂在**每一个** span 上。**span 现在有去处**：`CONTEXTA_OTEL_EXPORT=file|console|otlp`，默认仍是不导出（没有 collector，开了也只是往不存在的端口发，而那种失败静默）—— `file` 这一档不依赖新包，m22 第⑨组用干净子进程 + 对照组验「设了变量就落地、不设就不生成」。`/healthz` 的 `tracing` 改为三态（`off` / `on:discarded` / `on:file:…`）：`on` 本身不是答案 |
 | **回归门** | ⚠️ 机制成立，**现在返回 3** | `make gate` 拿上一版分数当基线，跌超阈值即 fail。三种结局必须分开：`pass` / `fail` / **`insufficient_evidence`**（没法比）—— 把第三种写成 pass 的后果不是当下的错，是长期的：基线一直 null、门禁天天绿，半年后所有人都以为「它在保护我们」，而它一次都没比过。**核心指标 `top_k_hit_rate` 不可比时整体不给 pass**（只看 `refusal_accuracy` 得出的 pass 一个字都没说检索质量，而大多数人只看颜色不看列名）。两个阈值缺一不可：`max_drop` 防跳水、`min_value` 防阴跌（只留前者，连续小幅下滑三个月后 95%→70% 全绿）。**现在的真结论是 3**：金标集 4/6 未标注，核心指标是 null —— 这是实话，不是故障 |
 | **上线清单** | ⚠️ 机制成立，**1 项阻断** | `make checklist`：五项都带**判据 + 证据 + 结论**，不接受「已确认」这种字 —— 一个写着「数据对账：已确认」的清单，读者分不出「真对过」「以为对过」「没对但不想被问」。三态 `ok / warn / blocked`，**warn 是「现在判断不了」，不是「差不多通过」**。现在的真实结论：2 通过 / 2 待定 / 1 阻断（评测证据 blocked —— 一份报告都没有，`make release` 会拒）。它**故意不进 `make verify`**：它现在必然有阻断项，一个天天红的 DoD 只会教育所有人「红是正常的」 |
-| **索引回滚** | ✅ 成立（数据侧未退，已知缺口） | `serve/rollback.py` + `make rollback` + `verify/m25_rollback.py`。**写它之前，「superseded 批次是回滚的退路」是七处注释里的一句话，没有一行代码能把 ready 切回去。** 核心是「两个读者」：发布指针（`ops.release_pointer → manifest.components.index_release`）和检索（`idx.index_release WHERE state='ready'`）是两个独立的读者，只改一个**两边都不报错** —— 指针说 A 版、检索用 B 版。所以回滚必须一个事务同时写 `idx` 和 `ops`。DoD 的实证：只调 `switch_pointer` 改指针 → 体检判 `drifted`，且此刻 `ready` 仍是新批次（不是笔误，是真没退）；`rollback_to()` 之后 `lx.search()` 返回的行**带的是旧批次号** —— 只看 state 字段的话，把 UPDATE 写反了也会过。四条拒绝各自可区分（`release_not_found` / `index_release_missing` / `index_release_empty` / `already_ready`），且每条都额外断言「库一行没动」。**回滚的单位是发布版本不是批次**：没有 manifest 的批次不列进目标，回到一个没人评过的版本不算回滚。**已知缺口**：数据没退（索引钉旧 commit、Nessie main 还在新的那个上），体检用 `data_lag` 单独一档显示，不并进 verdict |
+| **回滚三件套** | ✅ 成立 | `serve/rollback.py` + `serve/recycle.py` + `serve/nessie.py` + `make svc-rollback` / `make recycle` + `verify/m25`（43 条断言）+ `verify/m26`（19 条）。**写它之前，「superseded 批次是回滚的退路」是七处注释里的一句话，没有一行代码能把 ready 切回去。** 核心是「两个读者」：发布指针（`ops.release_pointer → manifest.components.index_release`）和检索（`idx.index_release WHERE state='ready'`）是两个独立的读者，只改一个**两边都不报错** —— 指针说 A 版、检索用 B 版。所以回滚必须一个事务同时写 `idx` 和 `ops`。**三件套**：指针 / 索引批次 / **数据版本（Nessie main）**。第三件的关键发现：**表的历史在 Nessie 的 commit 里，不在 Iceberg 的 snapshot 里** —— `silver.doc_chunk` 是**视图**（`FOR TIMESTAMP AS OF` 报 `NOT_SUPPORTED: Views do not support versioning`），物理表 `$snapshots` 只有 **1 条**（SQLMesh 用 CREATE OR REPLACE，每次重建都截断历史），而把 main assign 到 30 个 commit 之前，同一句 `count(*)` 从 346 变 **339**，视图定义一字未改。顺序「先 PG 后 Nessie」不是随便定的：两个中间态不等价（索引旧+数据新 = 旧锚点还在、引用点得开；索引新+数据旧 = 新锚点不在 → 引用全剔 → 拒答）。回滚前自动打 `pre_rollback_*` tag —— 不打的话回程票当场作废（**hash 不能当 ref 用**，引用名得字母开头）。**顺带修了一个一直没跑通的东西**：`lakehouse.catalog.assign_ref` 只发 query 不带 body，Nessie 回 400 `assignTo must not be null`，所以 `make rollback HASH=` **从来没成功执行过**（坑 69）。**回收（待办 16）的前提是「退得回去」**：语料 144 块却存了 428 行（3 倍），而删多余批次只有在「能从 manifest 的 data_snapshot 重建」时才是删除而不是销毁 —— 所以这两件事必须一起做，且顺序不能反 |
 | **请求台账** | ✅ 机制成立，流量未成 | `ops.chat_log`（append-only，一次问答一行）+ `ops.bad_case`（待办，可流转）。**核心是快照**：每次检索的 `chunk_id`+分数存进 `retrieval` jsonb，所以「用 trace_id 复现当次检索」不是再跑一遍，而是逐条比 —— 四种 verdict 指向四个不同的人（检索没变 / 确定性坏了 / 批次换了 / 语料里真没有）。回放只跑到 `retrieve()` 不重答，变量减到一个：索引。`origin` 必填无默认（评测 60 条 + DoD 20 条 + 线上 200 条混着算 P95 得到的是第四个数）。**修掉了一条自己造的错**：DoD 走真接口，`_record()` 曾把 origin 写死 `api`，于是 33 行测试流量冒充线上流量、把 P95/覆盖率/成本一起拉偏且看起来完全正常。现在写入侧读 `CONTEXTA_RECORD_ORIGIN`（DoD 设成 `verify`），清理侧 `purge()` 硬拒 `api`，`make verify` 开头先清 verify。**没成的是流量**：`origin=api` 现在是 0 行 —— 这个项目还没有用户，而 0 比伪装成 33 更可信 |
 | **混合检索** | ✅ 成立 | RRF 融合（k=60，只看排名，分数不混用）。**向量路没有「没有」这个答案** —— 它永远返回 k 条，所以融合前每路要过相关度门槛（实测噪声上界 0.1326 / 真实下界 0.3078，门槛取 0.20；换编码器忘了重量，DoD 会红）。反事实：语料里不存在的概念 → 词法 0 条 / 向量 5 条 / **融合 0 条**，关掉门槛则 10 条。**未验**：计划的 `hybrid ≥ vector + 5pt` —— 语料是合成的、没有标注集，不假装能测 |
 | **RAG 骨架** | ✅ 成立 | 一条命中三种结局，各自可区分：**正常**五字段齐全（`release_id` 等于当前 ready 批次、`evidence_ids` 与 citations 逐条对齐）；**降级**（provider 挂了）摆原文 + 引用、`degraded:true` 而不是拒答；**拒答**三种原因分得开（`no_hits` / `unanchorable` / `anchor_check_unavailable`）。引用真能回溯：每条按 locator 字符区间截回原文与 `quote` 对齐。三段反事实：索引里塞一条锚点不存在的行 → 拒答（塞之前是 `no_hits`，说明不是碰巧）；Trino 指到不存在的端口 → fail-closed 而不是放行；同幂等键发两次 → 库里 1 行且 `executed_at` 逐字节相同。G1 门通：`chat → retrieve → generate → citations` 一条链，假数据也带引用 |
@@ -111,7 +111,7 @@ make verify-rebuild # DoD：真 TRUNCATE 再重灌，检索结果逐条一致（
 
 make release        # 发一次版：组件齐全 + 有评测证据 + 红线达标才写 manifest；不达标直接拒
 make release-current  # 现在指针指向哪个 manifest
-make release-switch REL=rmf_xxx  # 只改发布指针（不动历史）；真要回滚请用 make rollback，它会连索引批次一起改
+make release-switch REL=rmf_xxx  # 只改发布指针（不动历史）；真要回滚请用 make svc-rollback，三件一起退
 make verify-release # DoD：缺评测证据拒发 / 假证据也拒 / 跨仓配对 / 改指针不重启即生效
 
 make eval           # 跑一遍评测：make eval [MODE=hybrid] [K=5]；CMP=1 三路对比
@@ -128,10 +128,15 @@ make retire-undo ASSET=doc_xxx  # 撤销退役，下次 make index 生效
 make prune-verify   # 探针批次只留最新 3 批（make verify 开头自动跑一次）
 make verify-retire  # DoD：退役真的不进索引 / 可撤销 / 只扫测试源 / 理由必填
 
-make rollback       # 索引回滚体检：指针与索引是否互指（一致 0 / drifted 或悬空 4）
+make svc-rollback   # 三件套体检：指针与索引是否互指、数据在哪一版（一致 0 / drifted 或悬空 4）
 make rollback ROLLBACK=list   # 可回的目标：能回的列出，不能回的带理由（不是不出现）
-make rollback ROLLBACK="to rel_xxx"  # 真回滚：一个事务里同时改指针和索引批次
-make verify-rollback # DoD：两个读者一起动 / 只改一个会被抓到 / 四条拒绝不留半成品 / 检索真的换了批次
+make svc-rollback ROLLBACK="to rel_xxx"     # 真回滚：指针 + 索引批次 + 数据版本三件一起退
+make svc-rollback ROLLBACK="to rel_xxx" --no-data  # 只退两件（数据留在原地）
+make svc-rollback ROLLBACK=history          # 回滚账：谁在什么时候把什么退到了哪里
+make recycle        # 回收预演：哪些批次能删、删了还剩几个可回目标（只读）
+make recycle RECYCLE=apply KEEP=1           # 真删（保护当前 ready / 指针批次 / 最近 KEEP 个）
+make verify-rollback # DoD：两个读者一起动 / 三件套 / 四条拒绝不留半成品 / 检索真的换了批次
+make verify-recycle  # DoD：plan 只读 / 删干净 / 账留痕 / 没有可回目标时整批不删
 
 make ledger         # 三个新指标：make ledger [ORIGIN=api] [WINDOW=7 days]
 make badcases       # 还没处理的坏例（按严重度倒序）
@@ -3710,6 +3715,132 @@ manifest 签字、批次在库、**行还在**（`rollback.targets()` 里 `block
 判据：加校验的时候，顺手检查**同一个缺省值还有几个入口**。这类错的特征是「有测试、有注释、
 有校验，但最危险那条路径根本不经过它们」。`SourceSpec(` 在整个工作区只被 `load()` 调用一次 ——
 所以现在改是安全的，等有了第二个构造点再改就是一次事故。
+
+---
+
+### 坑 68：历史不在你以为的那一层 —— Iceberg 退不了，Nessie 退得动
+
+做「回滚第三件（数据）」时先试 Trino 的 time travel，三步全反直觉：
+
+| 试的 | 结果 |
+|---|---|
+| `SELECT … FOR TIMESTAMP AS OF …` 查 `silver.doc_chunk` | `NOT_SUPPORTED: Views do not support versioning` —— 它是**视图** |
+| 查物理表 `sqlmesh__silver.silver__doc_chunk__…` 的 `$snapshots` | **只有 1 条** |
+| 把 Nessie main assign 到 30 个 commit 之前，再跑同一句 `count(*)` | `346` → **`339`**，视图定义一字未改 |
+
+也就是说：**Iceberg 层的历史被 SQLMesh 的 CREATE OR REPLACE 截断了**（每次重建都是一张新快照表），
+而 Nessie 的 commit log 有两千多条，它记的是「这张表 → 哪个 metadata 文件」的映射历史。
+
+如果只验到第二步就下结论，会得到「这个项目的数据退不回去」—— 而真相是
+「你以为的那一层退不回去，另一层一直退得动」。
+
+判据：**「有没有历史」这个问题必须先问「在哪一层」**。`FOR VERSION AS OF` 查不出东西，
+和「没有历史」在输出里长得一样 —— 这是本项目第四次踩到同一个形状（前三次：purge 的 0 行、
+retire 的 0 个待退役、nessie log 取错字段）。
+
+### 坑 69：`assign_ref` 不带 body，所以 `make rollback HASH=` 从来没跑通过
+
+打算复用时去读 `lakehouse/catalog.py`，发现：
+
+```python
+_http("PUT", f"/v1/trees/{kind}/{name}?expectedHash={expected}&hash={to_hash}")   # 旧
+```
+
+body 是空的。Nessie 0.110.1 回 `400 assignReference.assignTo: must not be null`。
+
+也就是说 `make rollback HASH=…`（→ `refs rollback` → `assign_branch`）**一次都没成功执行过**。
+它看起来一直有：命令在、帮助在、⚠️ 警告文案写得比谁都全，只有真正移动指针的那一行少了个 body。
+平时没人走这条路，等到真需要回滚的那天才发现。
+
+两条教训：
+
+1. **复用不是把调用改个名字，得先证明被复用的那个真的跑得通。** 差点因为「它存在」就信了。
+   这一轮本来打算自己写一遍 Nessie 客户端，写完去翻 `make help` 才发现「能力早就在」——
+   如果当时就停在这里，交付的会是一个能跑的新实现 + 一个坏着的旧实现。
+2. 报错说 `assignTo must not be null`，会把人引向「在 body 里加 assignTo 字段」，
+   于是往 `/v2` 上试、往 `{"assignTo": {...}}` 上试，全都不对 —— **因为缺的是 body 本身**。
+   报错说的是它没收到东西，不说它收到了看不懂的东西。
+
+### 坑 70：补集的方同写反，「保护」变成了「删除」
+
+`recycle.plan()` 里要算「删完之后还剩几个可回目标」。判断写的是：
+
+```python
+if rid in ids or b is None or b["rows"] == 0 or rid == s["ready"]:
+    continue          # 「在被删集合里就跳过」
+```
+
+而调用处传的是 `all_ids - 候选`（**保留集**）。方向反了，于是保护集算得好好的，
+判据却把保护当成了删除 —— 「删完就没有可回目标」这一天永远不来，硬约束形同不存在。
+
+不是从代码看出来的，是 m26 ⑧ 抓到的：库真被删了一行，而 `plan` 说 `blocked` 是 `None`。
+
+判据：**集合类参数在函数签名里必须带方向的名字**（`to_delete` / `to_keep`），
+叫 `ids` 就等于把方向交给了调用方去记 —— 而调用方永远记不住。
+
+### 坑 71：同名 Make 目标不是冲突，是静默覆盖
+
+上一轮加了 `rollback:` 目标（服务回滚 CLI），而 `infra/Makefile` 更下面就有一个
+`rollback:` 指向 data-model 的分支级回退。Make 只打一行 warning：
+
+```
+Makefile:434: warning: overriding commands for target `rollback'
+Makefile:222: warning: ignoring old commands for target `rollback'
+```
+
+然后**静默地**只保留后一个。于是 `make rollback ROLLBACK=list` 跑的是分支回退的用法检查，
+输出「用法：make rollback HASH=<hash>」—— 看起来像参数写错了，而真正的原因是那个目标根本不是我写的。
+
+`make help` 里也只有一个 `rollback`（后者的文案），一切看起来都正常。
+
+判据：**加目标之前先 `grep '^名字:'`**。Make 里同名不是「合并」，是「后写的赢」。
+现在服务回滚叫 `svc-rollback`，分支回滚保留 `rollback` —— 两个都带 `rollback` 的东西
+不该共用一个名字，因为它们的语义完全不同（一个是退服务三件套，一个是把整个湖仓拉回一刻）。
+
+### 坑 72：恢复动作的输入必须是「回滚前的样子」，不是「现在什么样」
+
+`m25_rollback.py` 的 FATAL 分支原本是：
+
+```python
+except Exception as e:
+    cleanup(snapshot())      # ← 用此刻的状态去恢复
+```
+
+它有个致命前提：此刻的 ready 是正常的。而 ⑨⑩ 中途炸掉时，此刻的 ready 恰恰是**探针批次**。
+于是 cleanup 先把探针删了，再按快照把它「升回 ready」—— UPDATE 命中 0 行，
+库里就一个 ready 都没有了。
+
+症状不在 m25 里：下一个跑 m13/m14 的 DoD 会红成一片，而它们什么都没改。
+
+修法是把起始状态提到模块级 `ORIG`，FATAL 时用它。判据：
+**恢复函数读「目标状态」，不读「当前状态」** —— 快照在出错那一刻就已经不是原状了，
+拿它当恢复依据，等于把错误也一起恢复。
+
+### 坑 73：清理条件写的是「我以为它长什么样」
+
+`m25` 的 cleanup 按 `embedding_model = PROBE_MODEL` 删探针批次。但 ⑨ 造的那个 lag 批次是
+`INSERT … SELECT … FROM 原批次`，它**继承了原批次的 embedding_model**，于是这条条件漏掉它，
+每次跑 m25 就往库里剩一个 144 行的孤儿批次。
+
+症状不是报错，是 `idx.chunk_lexical` 的行数比语料多出一倍 —— 而「索引变大了」在报告里
+不显眼，它只像语料在长。和 corpus 那边 22 份探针副本是同一个病。
+
+修法是再加一条按 **id 前缀**删。判据：**清理条件优先按「我给它起的名字」，
+不要按「它继承来的属性」** —— 继承来的东西有多个来源，而你只想到了一个。
+
+### 坑 74：参数被忽略时不报错，结果看起来是对的
+
+`catalog.commit_log(ref, limit)` 把 `maxRecords` 透传给 Nessie 的 v2 `/history`，
+而实测这个参数**不生效**：要 3 条也返回两千多条。于是 `nessie.log(3)` 不是「慢」，
+是「打出一屏」，而人在满屏 `Update ICEBERG_TABLE sqlmesh__silver…` 里找不到要看的那一条。
+
+这类错最难受的地方：**不报错，结果看起来是对的**（确实包含了那 3 条，只是还多了两千条）。
+判据只能靠数返回条数 —— 所以 `nessie.log()` 在 Python 侧再切一刀。
+
+顺带一个同源的小错：第一版写「v2 的 log 端点是 404，所以只能用 v1」。
+实际是**端点名不同** —— `/v2/trees/{ref}/history` 有，`/v2/trees/{ref}/log` 没有。
+按「v2 没有历史」去推理，会得到「历史必须走 v1、版本混用不可避免」这个看起来很有道理的结论，
+而真相是「我把 history 记成了 log」。
 
 ---
 

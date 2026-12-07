@@ -212,10 +212,13 @@ def check_rollback(env: str | None = None) -> Item:
                     {"state": st, "usable_targets": 0})
     return Item("rollback", "回滚可用", OK, crit, ev,
                 f"指针与索引互指 {st['pinned']}；可回目标 {len(usable)} 个"
-                + ("；**但数据没退**（索引钉的是旧 commit）—— 已知缺口，见 rollback 模块注释"
-                   if st.get("data_lag") else ""),
+                + ("；**数据侧还在 {x}**，三件里只齐了两件 —— "
+                   "跑 `make svc-rollback ROLLBACK=\"to <release_id>\"` 会把这一件也退回去"
+                   .format(x=str(st.get("live_data_release"))[:12])
+                   if st.get("data_lag") else "；数据侧也在同一版（三件齐）"),
                 {"state": st, "usable_targets": len(usable),
-                 "data_lag": bool(st.get("data_lag"))})
+                 "data_lag": bool(st.get("data_lag")),
+                 "parts": st.get("parts")})
 
 
 def check_permissions() -> Item:
