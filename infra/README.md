@@ -38,7 +38,7 @@
 | **埋点** | ✅ 结构成立，span 能落地 | `retrieve / validate / generate` 三段 span + `rag.answer` 根 + `http.request` 入口。**三条路径三种形状**：正常四段齐；拒答只有 `retrieve`（**没有 `generate`**，这是「没证据不调模型」的结构证据）；降级四段齐但 `generate` 上标 `llm.degraded=true` 且 status **不是 ERROR**（降级是设计好的第二条路，标 ERROR 会让告警天天响；真故障才标，m22 有对照用例）。业务 `trace_id` 16 位（给人）与 OTel 32 位（给系统）并存，前者挂在**每一个** span 上。**span 现在有去处**：`CONTEXTA_OTEL_EXPORT=file|console|otlp`，默认仍是不导出（没有 collector，开了也只是往不存在的端口发，而那种失败静默）—— `file` 这一档不依赖新包，m22 第⑨组用干净子进程 + 对照组验「设了变量就落地、不设就不生成」。`/healthz` 的 `tracing` 改为三态（`off` / `on:discarded` / `on:file:…`）：`on` 本身不是答案 |
 | **回归门** | ⚠️ 机制成立，**现在返回 3** | `make gate` 拿上一版分数当基线，跌超阈值即 fail。三种结局必须分开：`pass` / `fail` / **`insufficient_evidence`**（没法比）—— 把第三种写成 pass 的后果不是当下的错，是长期的：基线一直 null、门禁天天绿，半年后所有人都以为「它在保护我们」，而它一次都没比过。**核心指标 `top_k_hit_rate` 不可比时整体不给 pass**（只看 `refusal_accuracy` 得出的 pass 一个字都没说检索质量，而大多数人只看颜色不看列名）。两个阈值缺一不可：`max_drop` 防跳水、`min_value` 防阴跌（只留前者，连续小幅下滑三个月后 95%→70% 全绿）。**现在的真结论是 3**：金标集 4/6 未标注，核心指标是 null —— 这是实话，不是故障。**2026-12-07 补一道口子**：没有基线时不再判 `insufficient_evidence`，改判**绝对下限**（`reason: "first_release"`）—— 原来那条路是个死锁：没有基线 → 不肯给结论 → 发布被拒 → 永远没有基线。「没法比」这一态必须留着，但它只适用于有基线而不可比，不适用于还没有基线 |
 | **上线清单** | ⚠️ 机制成立，**1 项阻断** | `make checklist`：五项都带**判据 + 证据 + 结论**，不接受「已确认」这种字 —— 一个写着「数据对账：已确认」的清单，读者分不出「真对过」「以为对过」「没对但不想被问」。三态 `ok / warn / blocked`，**warn 是「现在判断不了」，不是「差不多通过」**。现在的真实结论：2 通过 / 2 待定 / 1 阻断（评测证据 blocked —— 一份报告都没有，`make release` 会拒）。它**故意不进 `make verify`**：它现在必然有阻断项，一个天天红的 DoD 只会教育所有人「红是正常的」 |
-| **回滚三件套** | ✅ 成立 | `serve/rollback.py` + `serve/recycle.py` + `serve/nessie.py` + `make svc-rollback` / `make recycle` + `verify/m25`（43 条断言）+ `verify/m26`（19 条）。**写它之前，「superseded 批次是回滚的退路」是七处注释里的一句话，没有一行代码能把 ready 切回去。** 核心是「两个读者」：发布指针（`ops.release_pointer → manifest.components.index_release`）和检索（`idx.index_release WHERE state='ready'`）是两个独立的读者，只改一个**两边都不报错** —— 指针说 A 版、检索用 B 版。所以回滚必须一个事务同时写 `idx` 和 `ops`。**三件套**：指针 / 索引批次 / **数据版本（Nessie main）**。第三件的关键发现：**表的历史在 Nessie 的 commit 里，不在 Iceberg 的 snapshot 里** —— `silver.doc_chunk` 是**视图**（`FOR TIMESTAMP AS OF` 报 `NOT_SUPPORTED: Views do not support versioning`），物理表 `$snapshots` 只有 **1 条**（SQLMesh 用 CREATE OR REPLACE，每次重建都截断历史），而把 main assign 到 30 个 commit 之前，同一句 `count(*)` 从 346 变 **339**，视图定义一字未改。顺序「先 PG 后 Nessie」不是随便定的：两个中间态不等价（索引旧+数据新 = 旧锚点还在、引用点得开；索引新+数据旧 = 新锚点不在 → 引用全剔 → 拒答）。回滚前自动打 `pre_rollback_*` tag —— 不打的话回程票当场作废（**hash 不能当 ref 用**，引用名得字母开头）。**顺带修了一个一直没跑通的东西**：`lakehouse.catalog.assign_ref` 只发 query 不带 body，Nessie 回 400 `assignTo must not be null`，所以 `make rollback HASH=` **从来没成功执行过**（坑 69）。**回收（待办 16）的前提是「退得回去」**：语料 144 块却存了 428 行（3 倍），而删多余批次只有在「能从 manifest 的 data_snapshot 重建」时才是删除而不是销毁 —— 所以这两件事必须一起做，且顺序不能反。**2026-12-07 真跑过一遍**（发布 v1 `rel_20261207_065921_25ecfa` → 改一篇手册发 v2 `rel_20261207_070150_7a799f` → `svc-rollback to v1`）：`parts = {pointer: true, index: true, data: true}`、`data_lag=False`、检索真的返回回滚前的那段文字（`ramp 10,50,100` 而不是 v2 的 `5,25,100`）。**真跑暴露了三件单测造不出来的事**：① 文档改版后 v1/v2 两版内容同时进了索引（坑 75 的姊妹坑，修在 `doc_chunk` 只切 `current_asset_id`）；② 回滚完成 4 秒后 dagster 定时作业把 main 又写回去了，而回滚报告还写着 `complete`（坑 76）；③ SQLMesh 的**物理层和虚拟层可以不同步** —— `--restate-model` 只重跑物理层，视图可以一直指着旧表（坑 77）|
+| **回滚三件套** | ✅ 成立 | `serve/rollback.py` + `serve/recycle.py` + `serve/nessie.py` + `make svc-rollback` / `make recycle` + `verify/m25`（43 条断言）+ `verify/m26`（19 条）+ `verify/m27`（13 条，发布态自洽）。**两个读者之外还有第三个状态：指针指向的批次可以整个消失**（`m17` 真清空索引），那时服务「自称有一版、检索什么都返回不了」，而 30 项 DoD 全绿 —— 见坑 81。现在 `m17` 收尾会续接（`ROLLBACK="restore"`，`outcome=restored`，评测证据标 `inherited`），`m27` 负责让「悬空」在回归里是红的。**写它之前，「superseded 批次是回滚的退路」是七处注释里的一句话，没有一行代码能把 ready 切回去。** 核心是「两个读者」：发布指针（`ops.release_pointer → manifest.components.index_release`）和检索（`idx.index_release WHERE state='ready'`）是两个独立的读者，只改一个**两边都不报错** —— 指针说 A 版、检索用 B 版。所以回滚必须一个事务同时写 `idx` 和 `ops`。**三件套**：指针 / 索引批次 / **数据版本（Nessie main）**。第三件的关键发现：**表的历史在 Nessie 的 commit 里，不在 Iceberg 的 snapshot 里** —— `silver.doc_chunk` 是**视图**（`FOR TIMESTAMP AS OF` 报 `NOT_SUPPORTED: Views do not support versioning`），物理表 `$snapshots` 只有 **1 条**（SQLMesh 用 CREATE OR REPLACE，每次重建都截断历史），而把 main assign 到 30 个 commit 之前，同一句 `count(*)` 从 346 变 **339**，视图定义一字未改。顺序「先 PG 后 Nessie」不是随便定的：两个中间态不等价（索引旧+数据新 = 旧锚点还在、引用点得开；索引新+数据旧 = 新锚点不在 → 引用全剔 → 拒答）。回滚前自动打 `pre_rollback_*` tag —— 不打的话回程票当场作废（**hash 不能当 ref 用**，引用名得字母开头）。**顺带修了一个一直没跑通的东西**：`lakehouse.catalog.assign_ref` 只发 query 不带 body，Nessie 回 400 `assignTo must not be null`，所以 `make rollback HASH=` **从来没成功执行过**（坑 69）。**回收（待办 16）的前提是「退得回去」**：语料 144 块却存了 428 行（3 倍），而删多余批次只有在「能从 manifest 的 data_snapshot 重建」时才是删除而不是销毁 —— 所以这两件事必须一起做，且顺序不能反。**2026-12-07 真跑过一遍**（发布 v1 `rel_20261207_065921_25ecfa` → 改一篇手册发 v2 `rel_20261207_070150_7a799f` → `svc-rollback to v1`）：`parts = {pointer: true, index: true, data: true}`、`data_lag=False`、检索真的返回回滚前的那段文字（`ramp 10,50,100` 而不是 v2 的 `5,25,100`）。**真跑暴露了三件单测造不出来的事**：① 文档改版后 v1/v2 两版内容同时进了索引（坑 75 的姊妹坑，修在 `doc_chunk` 只切 `current_asset_id`）；② 回滚完成 4 秒后 dagster 定时作业把 main 又写回去了，而回滚报告还写着 `complete`（坑 76）；③ SQLMesh 的**物理层和虚拟层可以不同步** —— `--restate-model` 只重跑物理层，视图可以一直指着旧表（坑 77）|
 | **请求台账** | ✅ 机制成立，流量未成 | `ops.chat_log`（append-only，一次问答一行）+ `ops.bad_case`（待办，可流转）。**核心是快照**：每次检索的 `chunk_id`+分数存进 `retrieval` jsonb，所以「用 trace_id 复现当次检索」不是再跑一遍，而是逐条比 —— 四种 verdict 指向四个不同的人（检索没变 / 确定性坏了 / 批次换了 / 语料里真没有）。回放只跑到 `retrieve()` 不重答，变量减到一个：索引。`origin` 必填无默认（评测 60 条 + DoD 20 条 + 线上 200 条混着算 P95 得到的是第四个数）。**修掉了一条自己造的错**：DoD 走真接口，`_record()` 曾把 origin 写死 `api`，于是 33 行测试流量冒充线上流量、把 P95/覆盖率/成本一起拉偏且看起来完全正常。现在写入侧读 `CONTEXTA_RECORD_ORIGIN`（DoD 设成 `verify`），清理侧 `purge()` 硬拒 `api`，`make verify` 开头先清 verify。**没成的是流量**：`origin=api` 现在是 0 行 —— 这个项目还没有用户，而 0 比伪装成 33 更可信 |
 | **混合检索** | ✅ 成立 | RRF 融合（k=60，只看排名，分数不混用）。**向量路没有「没有」这个答案** —— 它永远返回 k 条，所以融合前每路要过相关度门槛（实测噪声上界 0.1326 / 真实下界 0.3078，门槛取 0.20；换编码器忘了重量，DoD 会红）。反事实：语料里不存在的概念 → 词法 0 条 / 向量 5 条 / **融合 0 条**，关掉门槛则 10 条。**未验**：计划的 `hybrid ≥ vector + 5pt` —— 语料是合成的、没有标注集，不假装能测 |
 | **RAG 骨架** | ✅ 成立 | 一条命中三种结局，各自可区分：**正常**五字段齐全（`release_id` 等于当前 ready 批次、`evidence_ids` 与 citations 逐条对齐）；**降级**（provider 挂了）摆原文 + 引用、`degraded:true` 而不是拒答；**拒答**三种原因分得开（`no_hits` / `unanchorable` / `anchor_check_unavailable`）。引用真能回溯：每条按 locator 字符区间截回原文与 `quote` 对齐。三段反事实：索引里塞一条锚点不存在的行 → 拒答（塞之前是 `no_hits`，说明不是碰巧）；Trino 指到不存在的端口 → fail-closed 而不是放行；同幂等键发两次 → 库里 1 行且 `executed_at` 逐字节相同。G1 门通：`chat → retrieve → generate → citations` 一条链，假数据也带引用 |
@@ -78,8 +78,8 @@ make migrate        # PG 迁移（只有 data-platform 能跑 DDL）
 make raw            # 建 raw 表（data-model，幂等）
 
 # ── 回归两档：日常跑 quick，收工跑全量 ─────────────────────────────────
-make verify-quick   # 服务层 14 项，分钟级：改完代码先敲这个
-make verify         # 三十项全量：含三笔「等时钟 / 重建 / 1 万条」的慢账
+make verify-quick   # 服务层 15 项，分钟级：改完代码先敲这个
+make verify         # 三十一项全量：含三笔「等时钟 / 重建 / 1 万条」的慢账
 
 make verify-pg      # DoD：结构 + 迁移幂等 + 权限边界
 make verify-raw     # DoD：raw 层结构 / 写入 / 锚点 (ref,hash) / 跨引擎
@@ -141,6 +141,8 @@ make svc-rollback ROLLBACK="to rel_xxx"     # 真回滚：指针 + 索引批次 
 make svc-rollback ROLLBACK="to rel_xxx" --no-data  # 只退两件（数据留在原地）
 make svc-rollback ROLLBACK=history          # 回滚账：谁在什么时候把什么退到了哪里
 make svc-rollback ROLLBACK="align-data"     # 数据被写入者推走了？把它指回指针钉的那一版（只动数据，不碰指针/索引）
+make svc-rollback ROLLBACK="restore"        # 指针悬空（它指的批次被重建销毁了）？续接到此刻真实在服务的那一版
+make svc-rollback ROLLBACK="restore" --dry-run  # 只说会续接成什么，不写库
 make recycle        # 回收预演：哪些批次能删、删了还剩几个可回目标（只读）
 make recycle RECYCLE=apply KEEP=1           # 真删（保护当前 ready / 指针批次 / 最近 KEEP 个）
 make recycle RECYCLE=apply BEFORE=2026-12-01  # 只回收这批之前建的（上生产必须先有这个开关）
@@ -174,8 +176,8 @@ make refs-log N=20  # 最近 20 个 commit（message 里能看出是哪张表被
 make tag NAME=xxx   # 打 tag —— 回滚前、发版时、想回看某一点时
 make rollback HASH=xxx YES=1   # ⚠️ 分支级回退，该分支上所有表一起回去
 
-make verify-quick   # 日常回归：服务层 14 项（实测 168 秒），改完代码先敲这个
-make verify         # 三十项全量（实测 658 秒），收工/夜间跑
+make verify-quick   # 日常回归：服务层 15 项（实测 168 秒），改完代码先敲这个
+make verify         # 三十一项全量（实测 658 秒），收工/夜间跑
 ```
 
 ---
@@ -191,12 +193,12 @@ SQLMesh `plan`。所以先量，再拆。
 
 | 档 | 项数 | 耗时 | 用途 |
 |---|---|---|---|
-| `make verify-quick` | 14 | **168s** | 改完代码立刻知道破没破 |
-| `make verify` | 30 | **660–710s** | 提交前 / 收工 / 夜间 |
+| `make verify-quick` | 15 | **170s** | 改完代码立刻知道破没破 |
+| `make verify` | 31 | **660–720s** | 提交前 / 收工 / 夜间 |
 
 quick 档的头 76 秒是 `verify-parse`（要三次 SQLMesh plan：bronze 收敛 → doc_object
 → doc_chunk），剩下的都在 10 秒上下。**不是「宽松版」** —— 少掉的那 16 项，
-每一项都在 `VERIFY_ALL` 里列着，quick 开头会打一行「14 项」提醒你这不是全量。
+每一项都在 `VERIFY_ALL` 里列着，quick 开头会打一行「15 项」提醒你这不是全量。
 
 全量比 quick 多出来的 8 分钟，主要是三笔**改了代码也不会变**的开销：
 
@@ -208,10 +210,22 @@ quick 档的头 76 秒是 `verify-parse`（要三次 SQLMesh plan：bronze 收�
 后两笔默认关闭，但**跳过不是通过**：脚本会打印「未跑」那一行，小计里也会写明
 「另有 1 组**未跑**」。一个「少跑了一组还是绿」的 DoD，比一个红的更危险。
 
-**为什么不 `make -j`**：这 30 项共享同一套 ready 索引批次、发布指针、Nessie 引用、
+**为什么不 `make -j`**：这 31 项共享同一套 ready 索引批次、发布指针、Nessie 引用、
 唯一的 dagster 并发位。并行会互相踩，而且踩出来的红长得像功能坏了 ——
 坑 78（两条断言争同一个全局量）和坑 80（上一轮漏杀的进程堵死本轮的队列）都是这么长出来的。
 **回归的价值在串行、可解释，不在快。** 要快，快的办法是「别重复跑同一件事」，不是「一起跑」。
+
+**跑完全量之后，`make checklist` 会显示「回滚可用 = 阻断」，这不是回归把自己跑坏了。**
+`verify-schedule`（m10）会真跑一次 `ingest_all` job：数据前进 → `build_index` 建新批次 →
+`ready` 换成新的，而**发布指针只在人发版时才动** → `drifted`。
+
+这恰恰是**生产的常态**：每小时 job 跑一次，索引就前进一次，指针落后是正常的。
+所以清单判 blocked 的口径是对的 —— 它的语义是「上线前得让发布版本和实际在跑的一致」，
+不是「你坏了」。上线前跑一次 `make release` 就回到 `consistent`。
+
+**要记住的区分**：`dangling`（指针指的批次**不存在**，服务在骗人）是真故障；
+`drifted`（索引比指针新）是活着的系统本来的样子。两者在坑 78 / 坑 81 里各占一半，
+处置完全不同 —— 所以它们从来不该是同一个红。
 
 ---
 
@@ -4065,6 +4079,56 @@ code server 会自建会话，于是 `proc.terminate()` 只杀掉 daemon 本体�
 判据：**收尾要带走的不是「我拉起的那个进程」，是「我拉起的那个东西的所有后代」**；
 以及「我制造的状态」和「我制造的进程」是两笔账，别只记一笔。
 
+### 坑 81：三十项全绿，而服务自称的那个版本不存在
+
+上面那条记的是「进程」。这条记的是**另一本账：我制造的状态**。
+
+`m17`（索引可重建性）为了证明「旧批次里没有独占信息」，真的 `TRUNCATE`
+`idx.chunk_lexical` / `chunk_embedding` / `index_release` 三张表。它清楚自己会
+「销毁历史批次」，并且把这个代价写进了 docstring —— 一句很合理的话：
+「这个测试的语义就是假设一台新机器，而一台新机器上确实什么历史都没有。」
+
+漏掉的是**当时的**那一批。指针绑的那个批次也被一起清了，而它**不可重建**：
+
+> 批次号 = hash(数据版本 : 语料指纹 : 编码器)，其中「数据版本」是 Nessie main，
+> raw 落过一批新数据它就是新的。
+
+于是每跑一次全量回归，服务就进入「自称有一版、检索什么都返回不了」的状态。
+这个状态持续了不止一轮，期间：
+
+| 检查 | 结论 |
+|---|---|
+| `make verify`（30 项） | **全绿** |
+| `make checklist` | ✗ 回滚可用 —— 指针悬空 |
+
+两者可以同时成立，因为 **checklist 故意不进 `verify`**（它必然有阻断项，
+天天红的 DoD 会教育所有人「红是正常的」）。这个决定本身是对的，
+坏的是没有补上「那就让 verify 里有一项看这件事」。
+
+两个都错不了的地方合起来就是一个盲区：
+
+> **「某项故意不进回归」和「没有任何一项在看」是两件不同的事。**
+
+修法是三层，和坑 80 是同一个形状：
+
+1. **`m17` 收尾续接**（`rollback.restore_release()`）：清空 → 重建 → 指针续接到
+   此刻真实在服务的那一版。写 `service_rollback(outcome='restored')`，
+   `components.eval_evidence = inherited` —— 它**不是发布**，声明的是「实际在跑什么」；
+2. **断言写在修之后**：先断言「悬空了」再修，这一组会永远留一条假红；
+3. **新增 `verify-release-state`（m27）**：`state()` 不许 dangling、链条逐环闭合、
+   **并且造一个悬空指针验「闸真的会动」**（反事实，用 `finally` 保证复位）、
+   以及「不需要复原时 restore 什么都不做」。
+
+`m17` 的 ⑤ 组现在是 `17/17`，`m27` 是 `13/13`。清单从「3 通过 / 1 待定 / **1 阻断**」
+变成「3 通过 / 2 待定 / **0 阻断**」。
+
+**续接修不了的那一半，不要假装修了**：清空之后一个 superseded 批次都不剩，
+所以 checklist 的「回滚可用」从 ✓ 掉到 ⚠（「没有一个能回去的版本」）。
+那是事实 —— 退路被烧掉了，要恢复只能真发一版。**续接只修指针，不修退路。**
+
+判据：**一个测试如果会破坏生产状态，它必须自带复原，而且复原动作要有账**。
+「我制造的状态」也是一笔账 —— 和进程、和 run 一样。
+
 ---
 
 ## 目录
@@ -4427,3 +4491,24 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     恢复条件写在断言旁边：换真嵌入后两条都要回到原判据，门槛按新分布重量。
     判据：**把「不可满足的要求」和「还没满足的要求」分开写**，否则两条一样红，
     人就不会去修那条能修的。
+
+38. **`m17` 每跑一次全量，就烧掉一次回滚退路**（2026-12-07 记，坑 81 的另一半）：
+    续接（`restore`）修好了「指针悬空」，但修不了「一个 superseded 批次都不剩」——
+    而 checklist 的「回滚可用」判据要求至少有一个带 manifest 的可回目标。
+    所以现在的状态是：**全量回归跑完，服务能用、发布态自洽、但退不回去**，
+    清单上那一项从 ✓ 变成 ⚠。这不是误报，是事实。
+
+    要真正解决只有两条路，都不小：
+    - **让批次历史待在别处**（`m17` 清空的是一套独立的、可丢弃的 schema）——
+      最干净，但要给 `build()` 加一个目标 schema 参数，且「服务视图用的是哪个 schema」
+      本身又变成一处要保证一致的东西；
+    - **把 `m17` 改成 `DESTRUCTIVE=1` 才跑、默认跳过并留痕** —— 便宜，但等于承认
+      「这条 DoD 日常不验」，而它恰好是「架构泄漏」的总探针。
+
+    暂不做，理由：现在每条全量之后跑一次 `make release` 就能恢复退路，
+    而**这条代价已经写出来了**（清单会显示 ⚠，坑 81 写清了原因）。
+    隐藏的代价才是危险的，写出来的代价只是一个选择。
+
+    **附带成本**：每次 `m17` 续接会多造一条 `rel_*_r*` manifest（带 `inherited` 标记），
+    `ops.release_manifest` 会缓慢累积。它不影响任何判据（`recycle` 不管它），
+    但如果哪天要看「发布历史」，得先按 `components.eval_evidence = inherited` 过滤掉它们。

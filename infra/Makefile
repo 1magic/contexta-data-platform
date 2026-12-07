@@ -222,6 +222,9 @@ verify-retire:   ## DoD：退役清单（退役真的不进索引 / 可撤销 / 
 verify-rollback: ## DoD：还原（两个读者一起动 / 三件套 / 单门改会被抓到 / 拒绝不留半成品）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m25_rollback.py
 
+verify-release-state: ## DoD：发布态自洽（自称的版本真的存在 / 链条闭合 / 悬空会被抓到 / 复原不多做）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m27_release_state.py
+
 verify-recycle:  ## DoD：索引批次回收（plan 只读 / 删干净 / 账留痕 / 没有可回目标时整批不删）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m26_recycle.py
 
@@ -231,7 +234,7 @@ verify-recycle:  ## DoD：索引批次回收（plan 只读 / 删干净 / 账留�
 ## "overriding commands for target 'rollback'"，然后**静默地**只保留后一个 ——
 ## 于是 `make rollback ROLLBACK=list` 跑的是分支回退的用法检查，报「用法：…HASH=…」，
 ## 看起来像参数写错了。同名目标是 Make 里少数几个「合并冲突」没人报错的地方。
-svc-rollback:    ## 服务回滚：make svc-rollback ROLLBACK=check|list|history|to <release_id>
+svc-rollback:    ## 服务回滚：ROLLBACK=check|list|history|to <id>|align-data|restore（指针悬空时续接）
 	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.rollback $(or $(ROLLBACK),check)
 
 ## 索引批次回收：plan 只读，apply 才删
@@ -447,16 +450,18 @@ race-probe:      ## 取证（不是 DoD）：多个 plan 同时跑会怎样；�
 ## 两条都不是「宽松版 / 严格版」：quick 少的项在最后一行**报出名字**，不假装全绿。
 QUICK = purge-verify prune-verify verify-parse verify-anchor verify-index \
         verify-vector verify-hybrid verify-rag verify-eval verify-gate \
-        verify-trace verify-labelkit verify-retire verify-state
+        verify-trace verify-labelkit verify-retire verify-state \
+        verify-release-state
 
 VERIFY_ALL = purge-verify prune-verify verify-pg verify-raw verify-ingest verify-bronze \
              verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid \
-             verify-rebuild verify-release verify-eval verify-ledger verify-gate verify-trace \
+             verify-rebuild verify-release verify-release-state verify-eval verify-ledger \
+             verify-gate verify-trace \
              verify-labelkit verify-retire verify-rollback verify-recycle verify-rag \
              verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state \
              verify-run-storage verify-schedule verify-retry-alert verify-daemon
 
-verify:          ## 三十项 DoD 都跑（含 SLOW=1 / EVAL=1 两笔慢账）
+verify:          ## 三十一项 DoD 都跑（含 SLOW=1 / EVAL=1 两笔慢账）
 	@$(MAKE) --no-print-directory DOD_FULL=1 $(VERIFY_ALL)
 
 verify-quick:    ## 日常回归：服务层十几项（跳过 dagster 四兄弟 / 全量重建 / 1 万条基准）

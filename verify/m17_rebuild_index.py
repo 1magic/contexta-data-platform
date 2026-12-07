@@ -27,6 +27,23 @@
 代价是历史批次（回滚用的退路）会被清掉；这个测试的语义就是「假设一台新机器」，
 而一台新机器上确实什么历史都没有。
 
+**但这个代价必须当场付清，不能留给下一个人。**（2026-12-07 补）
+
+清空的不只是「旧批次」—— 指针**当前指着的**那一批也一起没了，而它**不可重建**：
+批次号 = hash(数据版本 : 语料指纹 : 编码器)，其中「数据版本」是 Nessie main，
+raw 落过一批新数据它就是新的。数据往前走了，旧批次回不来。
+
+于是这个 DoD 每跑一次，服务就进入「自称有一版、检索什么都返回不了」的状态 ——
+而其余 DoD 全绿，因为没有一个在看指针。这个状态活了整整一轮才被人撞上。
+
+所以 ⑤ 组是收尾义务：**清空 → 重建 → 续接**（`rollback.restore_release()`，
+写 `service_rollback(outcome='restored')`，评测证据标 `inherited`）。
+断言写在修之后，否则这一组会留一条「它确实坏了」的假红。
+
+顺带一个不该被藏的后果：**续接只修指针，修不了回滚退路**。
+清空之后 superseded 批次一个不剩，所以 checklist 的「回滚可用」会从 ✓ 掉到 ⚠
+（「没有一个能回去的版本」）—— 那是事实，不是误报。要恢复退路只能真发一版。
+
 退出码：
   0  全过
   3  环境没起来（PG / Trino / 语料读不到）
@@ -49,6 +66,7 @@ for p in (str(PLATFORM), str(CTX / "data-model")):
 
 from serve import lexical_index as lx  # noqa: E402
 from serve import rag  # noqa: E402
+from serve import rollback as rb  # noqa: E402
 
 # 用来比对的两组查询。刻意选三种形态：
 #   · 自然语言问句（走切片 + 向量）
@@ -147,6 +165,8 @@ def main() -> int:
 
     # ── 快照 ────────────────────────────────────────────────────────────
     print("\n① 清空前：拍一张快照")
+    before_state = rb.state()
+    print(f"        发布态（清空前）：{before_state['verdict']} —— {before_state['detail'][:80]}")
     before = snapshot()
     if not check("有 ready 批次", before["release_id"] is not None, str(before["release_id"])):
         return 3
@@ -253,6 +273,71 @@ def main() -> int:
         after["vec_sample"] == before["vec_sample"] and bool(before["vec_sample"]),
         "变了说明编码过程有不确定性 —— 换机器/换进程就会不一样",
     )
+
+    # ── 复原：这个 DoD 销毁了发布态，就当场续接回去 ─────────────────────
+    # 破坏不是副作用，是这个测试的**本体**：不清空全部批次，就证明不了
+    # 「旧批次里没有独占信息」。但「本体」不等于「可以不管收拾」——
+    # 清空前指针声明的那一批，绑的是当时那个 Nessie commit；数据往前走之后
+    # **物理上重建不回来**。于是每跑一次全量回归，服务就变成
+    # 「自称有一版、检索却答不出」，而其余 29 项全绿（没有一个在看指针）。
+    print("\n⑤ 复原：发布指针不能悬空")
+    st_after = rb.state()
+    if st_after["verdict"] == rb.DANGLING:
+        print(f"        本 DoD 销毁了 {st_after.get('pointer_release')} 的索引批次 "
+              f"{st_after.get('pinned')}（数据已前进，重建不回来）→ 续接回现实")
+        try:
+            fixed = rb.restore_release(by="m17")
+        except Exception as e:  # noqa: BLE001
+            fixed = {"action": "error", "detail": f"{type(e).__name__}: {e}"}
+        if fixed.get("action") == "restored":
+            print(f"        续接成 {fixed['release_id']}"
+                  f"（账 {fixed['rollback_id']}，评测证据继承 {fixed['eval_report_id']}）")
+        elif fixed.get("action") == "not_needed":
+            print("        （调用时已经不悬空了 —— 期间有人修过）")
+        else:
+            print(f"        [警告] 续接没成功：{fixed.get('detail') or fixed.get('reason')}")
+
+    # 断言放在修之后：先修再断言，否则这一组会留一条「它确实坏了」的假红。
+    st_final = rb.state()
+    destroyed = st_after["verdict"] == rb.DANGLING
+    check(
+        "收尾时发布指针不悬空（清空销毁的那一版已经续接）" if destroyed
+        else "收尾时发布指针不悬空",
+        st_final["verdict"] != rb.DANGLING,
+        f"{st_final['verdict']}：{st_final['detail'][:100]}",
+    )
+    pinned_rows = 0
+    if st_final.get("pinned"):
+        with lx.pg_conn() as conn:
+            pinned_rows = rb.rows_of(conn, st_final["pinned"])
+    check(
+        "指针 → manifest → 索引批次 链条闭合（指针那一批真的有行）",
+        pinned_rows > 0,
+        f"批次 {st_final.get('pinned')}：{pinned_rows} 行",
+    )
+    if before_state["verdict"] in (rb.OK, rb.DRIFTED):
+        # 反过来验一次「这个 DoD 确实在销毁发布态」。这一条红了不是坏事也不是好事，
+        # 是**事实变了**：说明 m17 不再销毁指针批次（比如将来改成保护式清空），
+        # 那时该做的是重写这一条，而不是把它删掉当作没发生。
+        check(
+            "清空前发布态自洽 → 清空后悬空：销毁是「真清空」的代价，已续接并记账",
+            destroyed,
+            f"清空前 {before_state['verdict']} → 清空后 {st_after['verdict']}",
+        )
+    if destroyed:
+        # 这一条防的是「把续接当成发布用」：续接那一版的评测证据是**继承**来的，
+        # 不是对这批内容重评过的。写进 components 就是为了让这一条可断言，
+        # 而不是靠后来的人记得「m17 之后那一版不算数」。
+        with lx.pg_conn() as conn:
+            ev = conn.execute(
+                "SELECT components->>'eval_evidence' FROM ops.release_manifest "
+                "WHERE release_id = %s", (st_final.get("pointer_release"),)
+            ).fetchone()
+        check(
+            "续接出来的那一版自带标记（eval_evidence=inherited，不会被当成发布）",
+            bool(ev) and ev[0] == "inherited",
+            f"eval_evidence = {ev[0] if ev else '（读不到）'}",
+        )
 
     total = len(results)
     passed = sum(1 for _, ok, _ in results if ok)

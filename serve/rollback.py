@@ -238,7 +238,10 @@ def state(env: str | None = None) -> dict:
         pinned = pinfo["index_release"]
         n = rows_of(conn, pinned)
         if n == 0:
-            return {**base, "verdict": DANGLING,
+            # `pinned` 必须带回来。第一版没带，于是所有需要「丢了哪一批」的下游
+            # 只能去正则里捞 detail 字符串 —— 而 detail 是给人看的，随时会改措辞。
+            # 「机器读的结构化字段」和「人读的一句话」不能是同一个东西。
+            return {**base, "pinned": pinned, "verdict": DANGLING,
                     "detail": f"指针声明索引批次 {pinned}，但那一批没行了 —— "
                               f"服务说它有版本，检索什么也返回不了"}
         if pinned != ready:
@@ -487,6 +490,144 @@ def align_data(by: str | None = None, env: str | None = None) -> dict:
     return out
 
 
+# ------------------------------------------------- 复原：指针悬空时续接到现实
+
+RESTORED = "restored"
+
+
+def restore_release(by: str | None = None, env: str | None = None,
+                    dry_run: bool = False) -> dict:
+    """把**悬空的指针**续接回「此刻真实在服务的那一版」。
+
+    ── 它什么时候被需要 ──
+    `m17`（索引可重建性）要验「清空后什么都查不到」，所以它真的 TRUNCATE 三张表。
+    清空那一刻，指针声明的索引批次就没了 —— 而那个批次**不可重建**：
+    批次号 = hash(数据版本 : 语料指纹 : 编码器)，其中「数据版本」是 Nessie main，
+    只要 raw 落过一批新数据它就是新的。数据往前走了，旧批次就回不来。
+
+    于是**每跑一次全量回归，服务就进入「自称有一版、检索却答不出」的状态**，
+    而 30 项 DoD 全绿 —— 因为没有任何一项在看指针。这个状态是 `make checklist`
+    的阻断项，而 checklist 故意不进 verify（它必然有阻断项），两者一合，就成了盲区。
+
+    ── 这不是发布，判据有三条 ──
+      ① 它**只在 DANGLING 时动作**，自洽时调用返回 not_needed（不做多余的事）；
+      ② 它**不新做评测**：eval 证据从最近一份通过的报告继承，
+         `components.eval_evidence` 写明 `inherited`，不让人以为这批内容评过；
+      ③ 它**不新定红线**：redlines 从被销毁的那一版原样继承。
+    它声明的是「此刻服务实际在跑什么」，不是「这一版可以上」。两者混起来，
+    「拒绝发布」这件事就不存在了 —— 而那个拒绝正是 `release.py` 存在的理由。
+
+    ── 为什么值得有一条账 ──
+    复原之后库里只多一行指针和一个 manifest，从它们看不出「为什么多了一版」。
+    所以同时写 `ops.service_rollback`（outcome=`restored`），复盘时能答
+    「这一版不是人发的，是索引重建之后续接的」。
+    """
+    env = env or rel.DEFAULT_ENV
+    by = by or os.environ.get("USER", "unknown")
+
+    st = state(env)
+    if st["verdict"] != DANGLING:
+        return {"action": "not_needed", "verdict": st["verdict"],
+                "detail": st["detail"], "state": st}
+
+    lost_release = st.get("pointer_release")
+    lost_index = st.get("pinned")
+
+    with lx.pg_conn() as conn:
+        redlines = None
+        if lost_release:
+            row = conn.execute(
+                "SELECT redlines FROM ops.release_manifest WHERE release_id = %s",
+                (lost_release,)).fetchone()
+            redlines = row[0] if row else None
+        if redlines is None:
+            # 被销毁那一版的 manifest 都读不出来时，退到最近一版。
+            # 不拒绝的理由：红线是「团队约定」，不由版本决定；而 manifest 读不出来
+            # 恰恰是最该救的时候。代价是这一版的红线可能与它名义上的来源不同 ——
+            # 所以下面把它和 `restored_from` 一起写进 components，读的人能看到从哪来。
+            row = conn.execute(
+                "SELECT redlines FROM ops.release_manifest "
+                "ORDER BY created_at DESC LIMIT 1").fetchone()
+            redlines = row[0] if row else None
+        ev = conn.execute(
+            "SELECT eval_report_id FROM ops.eval_report "
+            "WHERE passed IS TRUE AND golden_set_size > 0 "
+            "ORDER BY created_at DESC LIMIT 1").fetchone()
+
+    if isinstance(redlines, str):
+        redlines = json.loads(redlines)
+    if not redlines or ev is None:
+        return {"action": "refused", "reason": "no_inheritable_evidence",
+                "detail": "找不到可继承的红线或评测证据 —— 此时该人工发一版"
+                          "（make release），而不是自动续接", "state": st}
+
+    components = dict(rel.collect_components())
+
+    # `make_manifest` 里有一道「索引钉的数据版本 == 当前 main」，这里必须**自己再做一遍**。
+    # 直接 INSERT 绕过了 `make_manifest`，而绕过校验的那条路最容易长出假记录：
+    # 索引落后于数据时续接出来的 manifest 会说「这一版的数据是 X」，
+    # 而它绑的索引批次其实是按 Y 建的 —— 一份看起来完整、事后无法解释的发布。
+    with lx.pg_conn() as conn:
+        row = conn.execute(
+            "SELECT data_release_id FROM idx.index_release WHERE index_release_id = %s",
+            (components["index_release"],)).fetchone()
+    idx_data = row[0] if row else None
+    if idx_data != components["data_snapshot"]:
+        return {"action": "refused", "reason": "data_index_mismatch",
+                "detail": f"索引批次 {components['index_release']} 钉的是 {str(idx_data)[:12]}，"
+                          f"而数据是 {components['data_snapshot'][:12]} —— "
+                          f"索引落后于数据，先 `make index` 再续接（续接只修指针，不修索引）",
+                "state": st}
+
+    components |= {
+        "restored_from": lost_release or "-",
+        "restored_index": lost_index or "-",
+        "restore_reason": "index_batch_destroyed_by_rebuild",
+        "eval_evidence": "inherited",
+    }
+    digest = rel.components_digest(components)
+    now = datetime.now(timezone.utc)
+    # `_r` 是刻意的：一眼能看出这一版不是人发的。发布历史的「人签字」属性
+    # 一旦可以被机器批量生成，它就只是另一个时间戳了。
+    rid = f"rel_{now:%Y%m%d_%H%M%S}_r{digest[:5]}"
+
+    if dry_run:
+        return {"action": "would_restore", "release_id": rid,
+                "components": components, "eval_report_id": ev[0], "state": st}
+
+    with lx.pg_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO ops.release_manifest
+                   (release_id, digest, components, data_snapshot_id,
+                    eval_report_id, redlines, created_at)
+            VALUES (%s, %s, %s::jsonb, %s, %s, %s::jsonb, %s)
+            ON CONFLICT (release_id) DO NOTHING
+            """,
+            (rid, digest, json.dumps(components, ensure_ascii=False),
+             components["data_snapshot"], ev[0],
+             json.dumps(redlines, ensure_ascii=False), now),
+        )
+        rbl = _record(
+            conn, env=env, outcome=RESTORED,
+            parts=[{"part": "pointer", "result": "ok",
+                    "detail": f"{lost_release} → {rid}"},
+                   {"part": "index", "result": "ok",
+                    "detail": f"{lost_index} → {components['index_release']}"}],
+            to_release=rid, from_release=lost_release,
+            from_index=lost_index, to_index=components["index_release"],
+            from_data=None, to_data=components["data_snapshot"],
+            reason="index_batch_destroyed_by_rebuild", by=by,
+        )
+        conn.commit()
+
+    rel.switch_pointer(rid, by, env)
+    return {"action": "restored", "release_id": rid, "rollback_id": rbl,
+            "components": components, "eval_report_id": ev[0],
+            "from_release": lost_release, "from_index": lost_index,
+            "after": state(env)}
+
+
 def rollback_to(release_id: str, by: str | None = None, env: str | None = None,
                 with_data: bool = True) -> dict:
     """回滚到某个发布版本：指针和索引批次**在同一个事务里**一起改。
@@ -698,6 +839,9 @@ def main(argv: list[str] | None = None) -> int:
     data = sub.add_parser("data", help="只看数据侧（第三件）")
     al = sub.add_parser("align-data", help="把数据侧对齐到索引钉的版本（修 data_lag）")
     al.add_argument("--by", default=os.environ.get("USER", "unknown"))
+    rs = sub.add_parser("restore", help="指针悬空时续接到当前真实状态（索引被重建之后的复原）")
+    rs.add_argument("--by", default=os.environ.get("USER", "unknown"))
+    rs.add_argument("--dry-run", action="store_true", help="只说会做什么，不写库")
     data.add_argument("commit", nargs="?", help="给一个 commit 就看它离 main 多远")
 
     args = ap.parse_args(argv)
@@ -737,6 +881,27 @@ def main(argv: list[str] | None = None) -> int:
         print(f"数据已对齐：{out['from'][:12]} → {out['to'][:12]}（回程票 tag: {out['tag']}）")
         print(f"对齐后状态：{out['after']['verdict']} —— data_lag={out['after']['data_lag']}")
         return 0
+
+    if args.cmd == "restore":
+        out = restore_release(by=args.by, dry_run=args.dry_run)
+        if out["action"] == "not_needed":
+            print(f"不用复原：{out['verdict']} —— {out['detail']}")
+            return 0
+        if out["action"] == "refused":
+            print(f"[拒绝] {out['reason']}：{out['detail']}")
+            return 4
+        if out["action"] == "would_restore":
+            print(f"会续接成 {out['release_id']}")
+            print(json.dumps(out["components"], ensure_ascii=False, indent=2))
+            print(f"评测证据将继承 {out['eval_report_id']}")
+            return 0
+        print(f"已续接：{out['from_release']} → {out['release_id']}（账 {out['rollback_id']}）")
+        print(f"  指针 → 索引批次 {out['components']['index_release']}")
+        print(f"  数据 → {out['components']['data_snapshot'][:12]}")
+        print(f"  评测证据：继承 {out['eval_report_id']}"
+              f"（components.eval_evidence = inherited，这不是一次发布）")
+        print(f"  复原后状态：{out['after']['verdict']}")
+        return 0 if out["after"]["verdict"] in (OK, DRIFTED) else 4
 
     if args.cmd == "history":
         hs = history()
