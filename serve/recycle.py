@@ -114,11 +114,23 @@ def plan(keep: int = 1, env: str | None = None) -> dict:
         if row and row[0]:
             protected[row[0]] = f"当前指针 {s['pointer']} 声明的那一批"
 
-    # 最近 keep 个 superseded（按 built_at 倒序；batches 已经排好）
+    # 最近 keep 个**有 manifest 签字**的 superseded 批次（按 built_at 倒序；batches 已排好）
+    #
+    # ── 为什么要加「有 manifest 签字」这个条件 ──
+    # 第一版按纯时间取「最近 keep 个 superseded」。这等于把「回滚的退路」定义成了
+    # 「最近被顶掉的那一批」—— 而 ADR 0010 已经定过：回滚的单位是**发布版本**，
+    # 回到一个没人评过的批次不算回滚。于是那个被保护下来的批次根本回不去
+    # （`targets()` 里不会有它），却占着一整份向量。
+    #
+    # 症状很隐蔽：`make recycle` 说「保护了 1 个」，报告看起来很保守、很安全，
+    # 而实际上那一份是纯浪费。判据从「按时间」改成「按凭证」之后，
+    # 保护和可回目标这两件事才对得上 —— 留着的那些，正是回得去的那些。
     recent = [b["index_release_id"] for b in batches
-              if b["state"] == "superseded" and b["index_release_id"] not in protected]
+              if b["state"] == "superseded"
+              and b["index_release_id"] in s["manifest_refs"]
+              and b["index_release_id"] not in protected]
     for rid in recent[:max(0, keep)]:
-        protected[rid] = f"最近 {keep} 个被顶掉的批次之一"
+        protected[rid] = f"最近 {keep} 个被顶掉且有发布签字的批次之一"
 
     candidates = [b for b in batches if b["index_release_id"] not in protected]
 
