@@ -408,6 +408,85 @@ def history(env: str | None = None, limit: int = 20) -> list[dict]:
     ]
 
 
+def align_data(by: str | None = None, env: str | None = None) -> dict:
+    """把**数据侧**对齐到当前索引批次钉的那个 commit。这是 `data_lag=True` 的修复动作。
+
+    ── 为什么需要一个单独的入口 ──────────────────────────────────────────
+    回滚（`rollback_to`）拒绝空操作：目标索引批次已经是 ready 时直接报 `already_ready`。
+    而 `data_lag=True` 恰恰**总是**发生在「索引已经在目标版本、只有数据漂走了」的状态 ——
+    于是修它没有门可走，只能手工 assign。
+
+    这个状态不是假想的。2026-12-07 真跑三件套时就这么撞上了：
+
+        index  ✓ irx_3da979…  → irx_10496d…   退回去了
+        pointer ✓ rel_…7a799f → rel_…25ecfa   退回去了
+        data   ✓ df73b7ff…   → f86fd6ef…     退回去了（当场查的，确实是它）
+        ……4 秒后
+        334acc106f2a  Update ICEBERG_TABLE sqlmesh__silver.silver__evidence_anchor
+
+    **Dagster 的定时 SQLMesh 作业又跑了一遍**，把 main 推回最新。三件都退成功了，
+    然后其中一件被别的写入者推走 —— 而回滚报告写的是 `complete`。
+    体检没被骗（`data_lag=True` 如实显示），但**报告和体检说的是两件事**，
+    这正是 ADR 0011 那条「半途的样子有好几种，处置各不相同」的反面案例。
+
+    ── 所以真正的问题不是「怎么退回去」，是「退回去之后谁在推」──────────
+    在一个还有写入者的环境里做引用回滚，回滚的寿命等于**到下一次写入为止**。
+    这个函数只负责把引用放回去；要不要先停调度，是操作者的事，而且必须写在手册里。
+    （对应手册 `handbook/09-release-rollback.md` 的「回滚要退几件」那一段。）
+
+    打 `pre_align_*` tag：和回滚一样，不留回程票的动作不该被执行。
+    """
+    env = env or rel.DEFAULT_ENV
+    st = state(env)
+    pinned = st.get("pinned_data_release")
+    live = st.get("live_data_release")
+    if not pinned:
+        raise RollbackRefused("no_pinned_data", "当前没有钉住的数据版本（索引批次没记 data_release_id）")
+    if pinned == live:
+        raise RollbackRefused("already_aligned", f"数据已经是指针版本 {pinned[:12]}，无需对齐")
+    if not nessie.is_ancestor(pinned):
+        raise RollbackRefused(
+            "data_not_reachable",
+            f"{pinned[:12]} 不在 main 的历史里 —— 它可能已被 GC，或来自别的分支",
+        )
+
+    tag = nessie.tag_now("pre_align", at=live)
+    nessie.assign(pinned, expected=live)
+
+    out = {"from": live, "to": pinned, "tag": tag, "by": by or "unknown"}
+    # ── 记账失败**不能**让这个函数抛 ────────────────────────────────────
+    # `nessie.assign` 已经执行了，移动引用不可撤销。此时若 INSERT 失败并抛出，
+    # 调用方会以为「没对齐」—— 而实际上数据侧已经退了，账上却是空的。
+    # 这个组合最坏：下一次 `state()` 显示一致（因为真的对齐了），
+    # 而 `history()` 里查不到这次操作，复盘时无从解释数据为什么退过。
+    #
+    # 实测踩到过：INSERT 的列名写错→ 抛 UndefinedColumn，而 assign 早在它之前成功。
+    # 第二次跑「对齐」时被告知 `already_aligned` —— 账上说没做，数据说做了。
+    # 所以顺序是「先动数据、再记账、记账失败只告警」：
+    # **账是解释用的，数据是事实；事实完成了，解释缺失不该让事实看起来没发生。**
+    try:
+      with lx.pg_conn() as conn:
+        conn.execute(
+            """INSERT INTO ops.service_rollback
+                   (rollback_id, env, from_release, to_release, from_index, to_index,
+                    from_data, to_data, parts, outcome, reason, by_user, at)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s)""",
+            (f"ral_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}", env,
+             # 数据对齐不动发布版本：`from_release`/`to_release` 记成同一个，
+             # 而不是留 NULL。留 NULL 的话，账里会出现「一次没有版本的迁移」，
+             # 而复盘时最需要回答的正是「哪一版的数据被推走了、又被推回哪」。
+             st.get("pointer_release"), st.get("pointer_release"),
+             st.get("pinned"), st.get("pinned"), live, pinned,
+             json.dumps({"data": {"state": "ok", "from": live, "to": pinned}}, ensure_ascii=False),
+             "complete", "align_data", out["by"], datetime.now(timezone.utc)),
+        )
+        conn.commit()
+    except Exception as e:  # noqa: BLE001 —— 见上面那段：记账失败不该说成「没对齐」
+        print(f"[warn] 数据已对齐，但回滚账没记上：{type(e).__name__}: {e}", file=sys.stderr)
+    out["after"] = state(env)
+    return out
+
+
 def rollback_to(release_id: str, by: str | None = None, env: str | None = None,
                 with_data: bool = True) -> dict:
     """回滚到某个发布版本：指针和索引批次**在同一个事务里**一起改。
@@ -617,6 +696,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="只退指针和索引，不动 Nessie main（数据留在原地）")
     sub.add_parser("history", help="回滚账：谁在什么时候把什么退到了哪里")
     data = sub.add_parser("data", help="只看数据侧（第三件）")
+    al = sub.add_parser("align-data", help="把数据侧对齐到索引钉的版本（修 data_lag）")
+    al.add_argument("--by", default=os.environ.get("USER", "unknown"))
     data.add_argument("commit", nargs="?", help="给一个 commit 就看它离 main 多远")
 
     args = ap.parse_args(argv)
@@ -645,6 +726,16 @@ def main(argv: list[str] | None = None) -> int:
                   f"{t['batch_state']}{tail}")
             if t["blocked_by"]:
                 print(f"{'':34}   ✗ 不可用：{t['blocked_by']}")
+        return 0
+
+    if args.cmd == "align-data":
+        try:
+            out = align_data(by=args.by)
+        except RollbackRefused as e:
+            print(f"[拒绝] {e.reason}：{e.detail}")
+            return 4
+        print(f"数据已对齐：{out['from'][:12]} → {out['to'][:12]}（回程票 tag: {out['tag']}）")
+        print(f"对齐后状态：{out['after']['verdict']} —— data_lag={out['after']['data_lag']}")
         return 0
 
     if args.cmd == "history":

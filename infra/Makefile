@@ -119,6 +119,11 @@ seed:            ## 造 20 份假文档进 landing 桶（2 份故意坏的）
 	@test -x $(PY) || (echo "先 make env"; exit 1)
 	@cd $(DATA_MODEL) && $(PY) -m seeds.make_seed --source $${SRC:-seed_s3_apac}
 
+seed-corpus:     ## 上传 seeds/corpus/ 的真实运维文档（make seed-corpus [ONLY=09]）
+	@test -x $(PY) || (echo "先 make env"; exit 1)
+	@cd $(DATA_MODEL) && $(PY) -m seeds.make_seed --source $(or $(SRC),seed_s3_apac) \
+		--corpus $(if $(ONLY),--only $(ONLY),)
+
 ingest:          ## 跑一次接入：make ingest SRC=seed_s3_apac [BATCH=batch_...] [FULL=1]
 	@test -x $(PY) || (echo "先 make env"; exit 1)
 	@cd $(DATA_MODEL) && $(PY) -m ingest.run --source $(or $(SRC),seed_s3_apac) \
@@ -230,8 +235,9 @@ svc-rollback:    ## 服务回滚：make svc-rollback ROLLBACK=check|list|history
 	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.rollback $(or $(ROLLBACK),check)
 
 ## 索引批次回收：plan 只读，apply 才删
-recycle:         ## 回收索引批次：make recycle RECYCLE=plan|apply [KEEP=1]
-	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.recycle $(or $(RECYCLE),plan) --keep $(or $(KEEP),1)
+recycle:         ## 回收索引批次：make recycle RECYCLE=plan|apply [KEEP=1] [BEFORE=2026-12-07T07:00]
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.recycle $(or $(RECYCLE),plan) \
+		--keep $(or $(KEEP),1) $(if $(BEFORE),--before $(BEFORE),)
 
 ## ── 回归门（手动，不进 make verify）─────────────────────────────────
 ## 退出码是这台门禁的输出：0 过 / 1 没过 / 3 没法比。
@@ -280,9 +286,11 @@ prune-verify:    ## 探针批次只留最新 3 批（不会碰 serving: true 的
 ## 两者会一起变绿：把 runner 写错和把系统改坏，都可能让 verify 过而分数掉 ——
 ## 所以分数要看这张表，门槛要看 C11（回归门，还没做）。
 
-eval:            ## 跑一遍评测：make eval [MODE=hybrid] [K=5]；加 CMP=1 三路对比
+eval:            ## 跑一遍评测：make eval [GOLDEN=path] [MODE=hybrid] [K=5] [PUB=1]；CMP=1 三路对比
 	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.evaluate \
-		--mode $(or $(MODE),hybrid) --top-k $(or $(K),5) $(if $(CMP),--compare,)
+		$(if $(GOLDEN),--golden $(GOLDEN),) \
+		--mode $(or $(MODE),hybrid) --top-k $(or $(K),5) \
+		$(if $(CMP),--compare,) $(if $(PUB),--publish,)
 
 ## ── 标注辅助（人手那半的工具）────────────────────────────────────────
 ## 它**不产出标注**：锚点必须是人看过原文认定的位置，用检索结果去标「检索该返回什么」

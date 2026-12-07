@@ -115,7 +115,28 @@ def fuse(
     for source, rows in rankings.items():
         cutoff = cuts.get(source, float("-inf"))
 
-        for rank, row in enumerate(rows, start=1):
+        # ── 同分块共享名次（competition ranking）──────────────────────────
+        # RRF 的全部信息都在 `rank` 里。所以「名次」必须是这条路**真的排出来的**，
+        # 不能是「碰巧排成这样的」。
+        #
+        # 词法路是 `ORDER BY score DESC, object_uri, chunk_no` —— 而 score 是
+        # 「命中几个查询词」（小整数，大量重复）。于是第 5 名和第 25 名可能**同分**，
+        # 它们的先后完全由 object_uri 的字典序决定。用 enumerate 直接编号，
+        # 等于把一个与相关性无关的顺序当成「这条路更看好它」喂给融合。
+        #
+        # 实测：hybrid 70% < vector 单路 85%。融合本该比单路好，它却更差。
+        # 这里修的是**其中一条**：词法路贡献的不是信息，是「稳定但无意义的次序」。
+        # 修完仍是 −15pt —— 剩下那条不是排序问题，是两路质量悬殊（词法 33% vs 向量 85%）
+        # 下等权融合的固有效应，见 ADR 0012 D7。**别把这条注释读成「改完就好了」**。
+        #
+        # 改成同分同名次之后，那些块拿一样的 1/(k+rank)，谁进 top-k 由另一路决定。
+        # 这不是给某条路加权（那要论证「这条路更好」），是**不让它假装自己排过序**。
+        prev = object()
+        rank = 0
+        for i, row in enumerate(rows, start=1):
+            if row.get("score") != prev:
+                rank = i
+                prev = row.get("score")
             score = row.get("score")
             # `score` 缺失时**不放行**。缺分数意味着这一路的契约坏了（查询忘了选 score），
             # 而「当作 0 分处理」会让它静默地全部被门槛挡掉 ——

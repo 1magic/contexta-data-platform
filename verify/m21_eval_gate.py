@@ -124,12 +124,37 @@ def main() -> int:
     check("配置坏的退出码是 2（不是 1 —— 1 是「门禁没过」）", r.returncode == 2, f"退出码 {r.returncode}")
 
     # ── ② 三种结局，一个都不能混 ──────────────────────────────────────
-    print("\n② 没有基线 → insufficient_evidence（**既不是 pass 也不是 fail**）")
+    # ── ② 无基线：从「没法比」改成「判绝对下限」，但必须说清自己不是回归门 ──
+    # 原来的断言是 `verdict == insufficient_evidence`。它挡住的不是坏版本，是**第一版**：
+    # 基线来自库里的 passed 报告，而那份报告要靠发布产生，发布又要求 gate 给结论 ——
+    # 三件互相等，于是第一版永远发不出去（ADR 0012 D2）。
+    # 现在改成：无基线 → 只判绝对下限，reason 明确写 `first_release`。
+    print("\n② 没有基线 → 判绝对下限，且 reason 说清「这是首次发布」")
     out = eg.compare(mk({"top_k_hit_rate": 0.9}), None, CFG)
-    check("verdict = insufficient_evidence", out["verdict"] == "insufficient_evidence", out["verdict"])
-    check("reason = no_baseline", out["reason"] == "no_baseline")
-    check("failures 是空的（它不是失败）", out["failures"] == [])
-    check("但 verdict 也不是 pass（这是这一组最要紧的一条）", out["verdict"] != "pass")
+    check("reason = first_release（不是 no_baseline，也不是空）", out["reason"] == "first_release",
+          out["reason"])
+    check("verdict 是 pass（0.9 ≥ 下限 0.7）", out["verdict"] == "pass", out["verdict"])
+    check("每行都标了 first_release（免得被读成「没跌」）",
+          all(r.get("first_release") for r in out["metrics"].values() if r["status"] != "insufficient_evidence"),
+          json_dumps(out["metrics"]))
+
+    # 反事实：这条通路真的在判，不是「无脑放行」。同一份「无基线」输入，
+    # 只把分数压到下限以下，结论必须翻转 —— 不翻转就说明绝对下限没在起作用。
+    low = eg.compare(mk({"top_k_hit_rate": 0.5, "citation_accuracy": 0.9,
+                         "refusal_accuracy": 0.9}), None, CFG)
+    check("同一份无基线输入，分数掉到下限以下 → fail（说明真在判）",
+          low["verdict"] == "fail", json_dumps(low.get("failures")))
+    check("理由说的是下限，不是跌幅（无基线时跌幅无从谈起）",
+          any("下限" in f and "跌幅" not in f.split("下限")[0] for f in low["failures"]),
+          json_dumps(low.get("failures")))
+
+    print("\n②a 点名要一份不存在的基线 → 仍然是「没法比」，不能算首次发布")
+    # 这两件事的处置相反：id 打错要去查/重跑；首次发布该直接放行。
+    # 把「找不到」并进 first_release，等于给打错的基线 id 开了一条静默通关的路。
+    outa = eg.compare(mk({"top_k_hit_rate": 0.9}), None, CFG, explicit_base=True)
+    check("verdict = insufficient_evidence", outa["verdict"] == "insufficient_evidence", outa["verdict"])
+    check("reason = baseline_not_found（和 first_release 分开）",
+          outa["reason"] == "baseline_not_found", outa["reason"])
 
     print("\n②b 基线与本次没有任何可比指标 → 也是 insufficient_evidence")
     out2 = eg.compare(mk({"top_k_hit_rate": None, "citation_accuracy": None,
@@ -207,10 +232,17 @@ def main() -> int:
           r2.returncode == 3, f"退出码 {r2.returncode} / {r2.stdout.strip()[-120:]}")
 
     # ── ⑥ 渲染：三种结局都要说人话 ────────────────────────────────────
-    print("\n⑥ 渲染：insufficient_evidence 的输出不能看起来像通过")
+    print("\n⑥ 渲染：三种结局各自长得不一样，尤其不能互相冒充")
     text = eg.render(out)
-    check("输出里有「无法比较」", "无法比较" in text)
-    check("输出里明确写了「这不是通过」", "这不是通过" in text)
+    # 首次发布的输出必须自报家门：它和「回归门通过」共用一个 verdict，
+    # 不写清楚的话，人会把它读成「没退化」——而它一次都没比过。
+    check("首次发布的输出里写了「首次发布」", "首次发布" in text, text)
+    check("并且明说「没有比跌幅」", "没有比跌幅" in text)
+    check("绝不能出现「没有指标跌超允许范围」这种回归门才配说的话",
+          "跌超允许范围" not in text)
+    text_nc = eg.render(outa)
+    check("指定基线不存在时输出里有「无法比较」", "无法比较" in text_nc, text_nc)
+    check("而且明确写了「这不是通过」", "这不是通过" in text_nc)
     text_fail = eg.render(out4)
     check("fail 的输出里带 ✗ 和具体跌幅", "✗" in text_fail and "10.0%" in text_fail)
     text_pass = eg.render(out6)
@@ -227,32 +259,44 @@ def main() -> int:
     check("按 id 能取回这份报告，metrics 完整",
           got is not None and set(eg.GATED_METRICS) <= set(got["metrics"]))
 
-    out7 = eg.compare(report, got, CFG)
+    # 端到端这一段要用**仓库里那份真配置**，不能用上面那个测试夹具 ——
+    # 夹具的 min_value 是 0.70/0.80 的老数，而 gate.yaml 已经按真语料重定过（0.65/0.0）。
+    # 用夹具比，测的就是「夹具和配置不一致」，跟门禁没关系。
+    real_cfg = eg.load_config()
+    out7 = eg.compare(report, got, real_cfg)
     check("跟自己比 → 绝不 fail（要么 pass、要么没法比，总之不许出现「比自己更差」）",
           out7["verdict"] != "fail", json_dumps(out7))
-    check("这一份里因为 top_k_hit_rate 是 null，所以它是没法比而不是 pass",
-          out7["verdict"] == "insufficient_evidence" and out7["reason"] == "core_metric_missing",
-          json_dumps(out7))
+
+    # 「核心指标算不出来 → 没法比」这条分支必须留，但它现在只能靠**构造输入**来证：
+    # 真金标集已经标完了（41/41），top_k_hit_rate 算得出来，拿它当例子的时代过去了。
+    missing = eg.compare(
+        mk({"top_k_hit_rate": None, "citation_accuracy": 1.0, "refusal_accuracy": 0.9}),
+        {"eval_report_id": "b_missing",
+         "metrics": {"top_k_hit_rate": 0.8, "citation_accuracy": 1.0, "refusal_accuracy": 0.9}},
+        real_cfg,
+    )
+    check("核心指标算不出来时 → 没法比而不是 pass（构造成本最低、也最不会随进度失效）",
+          missing["verdict"] == "insufficient_evidence" and missing["reason"] == "core_metric_missing",
+          json_dumps(missing))
 
     out8 = eg.compare(report, eg.baseline(exclude="eval_verify_m21"), CFG)
     check("换成「排除自己」的基线 → 取到的不是自己",
           (eg.baseline(exclude="eval_verify_m21") or {}).get("eval_report_id") != "eval_verify_m21",
           str((eg.baseline(exclude="eval_verify_m21") or {}).get("eval_report_id")))
 
-    # **如实记录**：现在的真金标集上，这个门禁给不出可比的结论。
-    # 把这条写成 pass 才是这一组最坏的作弊方式。
+    # ── 这一组原来记的是「真金标集标不完，所以门禁只能给没法比」────────────
+    # 现在金标集标完了（41 条：33 条填锚点 + 8 条无答案），所以结论要翻过来：
+    # **真金标集上这个门禁能给出真结论**。留着旧断言等于要求「永远别标注」。
     hit = (report.get("metrics") or {}).get("top_k_hit_rate")
-    check("真金标集上 top_k_hit_rate 是 None（4/6 未标注，分母为 0）", hit is None, str(hit))
-    real_cfg = eg.load_config()
+    check("真金标集上 top_k_hit_rate 算得出来（33 条有答案，不再是 null）",
+          hit is not None, str(hit))
     real_out = eg.gate(report, config=real_cfg)
-    check("所以真跑门禁的结论是 insufficient_evidence / core_metric_missing —— "
-          "不是「通过」，也不是「失败」",
-          real_out["verdict"] == "insufficient_evidence"
-          and real_out["reason"] == "core_metric_missing",
+    check("所以真跑门禁的结论是 pass / fail（真的比过），不是 insufficient_evidence",
+          real_out["verdict"] in ("pass", "fail"),
           f"{real_out['verdict']} / {real_out.get('reason')}")
-    check("哪怕 refusal_accuracy 两边都是 1.0、确实比过且没跌，也不能因此给 pass",
-          real_out["metrics"].get("refusal_accuracy", {}).get("status") == "ok",
-          json_dumps(real_out["metrics"].get("refusal_accuracy", {})))
+    check("每条指标都真的判了（没有一条挂在 insufficient_evidence 上）",
+          all(r["status"] != "insufficient_evidence" for r in real_out["metrics"].values()),
+          json_dumps(real_out["metrics"]))
 
     # 补一条正面证据：**给够了标注**，同一个门禁就该真能下结论。
     # 用构造数据而不是造标注集 —— 造标注要人看原文，而这里要验的是门禁的分支选择。

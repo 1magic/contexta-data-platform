@@ -90,8 +90,12 @@ def main() -> int:
     leak = [r["asset_id"] for r in rows if r["asset_id"] in retired_set]
     check("默认读到的块里没有一个已退役资产", not leak, f"漏进来 {len(leak)} 个：{leak[:3]}")
 
-    rows_all = lx.read_chunks(include_retired=True)
-    check("include_retired=True 时能看到全量（差集就是退役挡掉的）",
+    # 「全量」要把**两道闸都打开**：退役（retired_asset）+ 服务声明（serving）。
+    # 只开 include_retired 时差集是 0 —— 不是退役失效了，是这轮被退役的 71 个资产
+    # 全部属于 seed_verify，而它整源就被 serving 白名单挡在外面（m13 ⑩ / m24 ①）。
+    # 两道闸语义不同，任何一个没开，另一个的差集都会被前一个吃掉。
+    rows_all = lx.read_chunks(include_retired=True, include_test_sources=True)
+    check("两道闸都打开时能看到全量（差集就是退役 + serving 挡掉的）",
           len(rows_all) > len(rows), f"{len(rows)} → {len(rows_all)}")
 
     # ---------- ③ 服务视图 ----------

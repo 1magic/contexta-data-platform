@@ -61,9 +61,17 @@ for p in (str(PLATFORM), str(DATA_MODEL)):
 from serve import lexical_index as lx  # noqa: E402
 from serve import rag  # noqa: E402
 
-DEFAULT_GOLDEN = DATA_MODEL / "evals" / "golden_v0.yaml"
+# 默认指 v1：v0 是「6 条、4 条未标注」的格式样本，它指向的语料是合成探针文档。
+# 真实语料（seeds/corpus/ 的 15 篇手册）落地后，v0 里的 question/evidence_ids
+# 已经对不上任何一段正文 —— 继续把它当默认，跑出来的报告会全是 unlabeled，
+# 而 unlabeled 不进分母，于是「指标是 null」看起来像「还没评」，实际是「评了一份错的尺子」。
+DEFAULT_GOLDEN = DATA_MODEL / "evals" / "golden_v1.yaml"
 
-KINDS = ("error_code", "procedure", "multi_hop", "no_answer")
+# `policy` 是后加的第四类（规则条文），和 `procedure`（有先后顺序的步骤）分开。
+# 分开的理由落在判分之外：这两类的失败方式不同 —— 步骤类漏一步是「答不全」，
+# 策略类答错一档是「答错」，而复盘时要找的人不同（前者查切片与召回，后者查语料）。
+# 合成一类的代价不是分不清，是 by_kind 那张表看不出是哪一半在退化。
+KINDS = ("error_code", "procedure", "policy", "multi_hop", "no_answer")
 
 # 六个指标的位置。前三个现在填得出来，后三个等真模型 / 真实语料。
 # **留空比编一个数好**：一个恒为 0 的延迟指标会让人以为「很快」。
@@ -208,7 +216,17 @@ def run(
     for case in cases:
         r = rag.answer(case.question, top_k=top_k, mode=mode)
         d = r.as_dict()
-        top_ids = [c.get("evidence_id", "") for c in d.get("citations") or []]
+        # `top_k_hit_rate` 量的必须是**检索**：top-k 的结果里有没有期望锚点。
+        #
+        # 这里原本取的是 `citations` —— 即「最终答案引用了哪几段」。那是另一个指标
+        # （`citation_accuracy`）的输入，混用之后这个数就不再是它名字说的那个东西了。
+        #
+        # 后果很具体，而且指向错误的排查方向：检索把正确段捞到第 3 位、模型没引用它
+        # → 判 miss → 报告说「top-k 命中率 42%」→ 人去查排序、查切片、查分词，
+        # 而排序一直是对的。真实语料进来之前这个问题看不出来，因为探针文档只有一段，
+        # 检索到的那段必然被引用 —— 两个口径恰好重合。**合成语料最贵的代价不是难看，
+        # 是它让「两个不同的东西」看起来是同一个。**
+        top_ids = [row.get("anchor_id") or "" for row in (r.retrieved or [])]
         verdict = judge(case, top_ids, bool(d.get("refused")))
         outcomes.append(
             CaseOutcome(

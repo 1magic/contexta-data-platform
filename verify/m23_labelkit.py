@@ -1,6 +1,6 @@
 """DoD：标注辅助（服务于计划 C3 / C4 的人工那半）。
 
-`serve/labelkit.py` 会**改真文件**（`data-model/evals/golden_v0.yaml`），
+`serve/labelkit.py` 会**改真文件**（`data-model/evals/golden_v1.yaml`），
 而改坏它的方式是安静的：少一个引号、缩进变了、注释被吞掉 ——
 `yaml.safe_load` 照样读得出来，人也不会重读整份文件，直到某天发现
 「这份评测集的说明怎么没了」。

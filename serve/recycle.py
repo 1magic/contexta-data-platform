@@ -88,7 +88,7 @@ def _survey(env: str) -> dict:
             "manifest_refs": manifest_refs}
 
 
-def plan(keep: int = 1, env: str | None = None) -> dict:
+def plan(keep: int = 1, env: str | None = None, before: str | None = None) -> dict:
     """算出「哪些能删、删了还剩什么」。**只读，可以放心跑。**
 
     返回里刻意把 `protected` 按理由分开（不是一坨 id）：因为「这个批次为什么留着」
@@ -134,6 +134,25 @@ def plan(keep: int = 1, env: str | None = None) -> dict:
 
     candidates = [b for b in batches if b["index_release_id"] not in protected]
 
+    # ── 时间窗：只动 before 之前的批次 ────────────────────────────────────
+    # 这条不是为了省事，是因为**回收是全库的、不可逆的**。
+    # 没有窗口时，一次 `make recycle` 会把它能看见的所有旧批次都当成候选 ——
+    # 本地演练无所谓，生产上等于「谁跑谁就把别人的退路删了」，
+    # 而跑的人往往只是想清掉自己刚造的那批。
+    #
+    # 窗口也让回收变成**可以现在决定、将来生效**的：写下「回收 12-07 之前的所有批次」，
+    # 那之后新建的批次自动免疫，不管谁在什么时候跑这条命令。
+    # 这一条是 ADR 0009「退役而非删除」的延续：删除的动作要有一个可复述的范围，
+    # 而不是「你运行的那一刻库里有什么」。
+    skipped = []
+    if before:
+        inside, skipped = [], []
+        for b in candidates:
+            (inside if (b["built_at"] or "") < before else skipped).append(b)
+        candidates = inside
+    else:
+        skipped = []
+
     # ④ 硬约束：删完还剩几个「有 manifest 签字 + 行还在 + 不是 ready」的批次
     def _targets_after(ids: set[str]) -> list[str]:
         out = []
@@ -163,6 +182,10 @@ def plan(keep: int = 1, env: str | None = None) -> dict:
         "rows_left": sum(b["rows"] for b in batches) - rows_freed,
         "targets_before": targets_before,
         "targets_after": targets_after,
+        # 窗口本身要进报告：`skipped_by_window` 为 0 时，「窗口挡住了东西」和
+        # 「本来就没有东西可挡」长得一模一样 —— 不把它显式摆出来，人没法分辨。
+        "before": before,
+        "skipped_by_window": skipped,
         "blocked": (
             "删完就没有可回目标了 —— 回收之前先确认至少有一个发布版本"
             if targets_before and not targets_after else None
@@ -170,9 +193,9 @@ def plan(keep: int = 1, env: str | None = None) -> dict:
     }
 
 
-def apply(keep: int = 1, env: str | None = None) -> dict:
+def apply(keep: int = 1, env: str | None = None, before: str | None = None) -> dict:
     """真删。先 `plan()` 拿判据，判据不过就整批不删。"""
-    p = plan(keep=keep, env=env)
+    p = plan(keep=keep, env=env, before=before)
     if p["blocked"]:
         raise RecycleRefused("no_target_left", p["blocked"])
     if not p["candidates"]:
@@ -207,10 +230,13 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("--keep", type=int, default=1,
                         help="除当前 ready / 指针批次外，再留几个最近被顶掉的批次（默认 1）")
         sp.add_argument("--json", action="store_true")
+        sp.add_argument("--before", default=None,
+                        help="只回收这个时刻（ISO 8601）之前建好的批次；之后的免疫")
     args = ap.parse_args(argv)
 
     try:
-        out = plan(keep=args.keep) if args.cmd == "plan" else apply(keep=args.keep)
+        out = (plan(keep=args.keep, before=args.before) if args.cmd == "plan"
+               else apply(keep=args.keep, before=args.before))
     except RecycleRefused as e:
         print(f"[不删] {e.reason}：{e.detail}")
         return 4
@@ -230,6 +256,11 @@ def main(argv: list[str] | None = None) -> int:
         for c in out["candidates"]:
             print(f"  ✂ {c['index_release_id']:<26} {c['rows']:>4} 行  "
                   f"{c['state']:<11} {str(c['built_at'])[:19]}")
+    if out.get("before"):
+        print(f"\n时间窗：只动 {out['before']} 之前的批次"
+              f"（窗口外跳过 {len(out['skipped_by_window'])} 个）")
+        for c in out["skipped_by_window"]:
+            print(f"  ⏸ {c['index_release_id']:<26} {c['rows']:>4} 行  {str(c['built_at'])[:19]}")
     print(f"\n可回目标：{len(out['targets_before'])} → {len(out['targets_after'])}")
     if out["blocked"]:
         print(f"  ⛔ {out['blocked']}")

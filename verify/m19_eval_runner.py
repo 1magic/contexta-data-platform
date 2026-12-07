@@ -179,7 +179,7 @@ def main() -> int:
               rep["metrics"]["citation_accuracy"] == 1.0)
 
         # ── ⑤⑥ 真评测 ────────────────────────────────────────────
-        print("\n⑤ 真评测：三路各跑一遍（用仓库里的 golden_v0.yaml）")
+        print("\n⑤ 真评测：三路各跑一遍（用仓库里的 golden_v1.yaml，41 条真标注）")
         reports = {}
         for mode in ("lexical", "vector", "hybrid"):
             try:
@@ -192,10 +192,40 @@ def main() -> int:
             f"每条 case 都有判定（{reports['hybrid']['n_cases']} 条）",
             all(r["n_cases"] > 0 for r in reports.values()),
         )
+        # ── 「未标注被如实暴露」现在由**合成输入**来证，不再靠真金标集残缺 ──────
+        # 原来这条断言写的是 `reports["hybrid"]["n_unlabeled"] > 0`，靠「金标集还没
+        # 标完」这个临时状态来证明 runner 会暴露未标注。金标集一标完（41/41）它就红 ——
+        # 而红的意思是「这条测试的前提没了」，不是「runner 坏了」。
+        #
+        # 换成直接喂三条已知终局给 `summarize()`：一条 hit、一条 miss、一条 unlabeled。
+        # 这样断言的是**函数本身**，不依赖语料、不依赖标注进度、也不再会随着进度自我摧毁。
+        outcomes = [
+            ev.CaseOutcome(
+                case=ev.Case(id="probe_hit", kind="procedure", question="q1",
+                             gold_answer=None, evidence_ids=["anc_1"], note=""),
+                verdict="hit", top_ids=["anc_1"], cited_ids=["anc_1"], refused=False, elapsed_ms=1.0,
+            ),
+            ev.CaseOutcome(
+                case=ev.Case(id="probe_miss", kind="procedure", question="q2",
+                             gold_answer=None, evidence_ids=["anc_2"], note=""),
+                verdict="miss", top_ids=["anc_x"], cited_ids=[], refused=False, elapsed_ms=1.0,
+            ),
+            ev.CaseOutcome(
+                case=ev.Case(id="probe_unlabeled", kind="policy", question="q3",
+                             gold_answer=None, evidence_ids=[], note=""),
+                verdict="unlabeled", top_ids=["anc_y"], cited_ids=[], refused=False, elapsed_ms=1.0,
+            ),
+        ]
+        probe = ev.summarize(outcomes, mode="hybrid", top_k=5, label="probe", source="fixture")
         check(
-            f"未标注被如实暴露（{reports['hybrid']['n_unlabeled']}/{reports['hybrid']['n_cases']}）",
-            reports["hybrid"]["n_unlabeled"] > 0,
-            "金标集还没标完是事实，runner 不该把它藏起来",
+            "未标注被如实暴露（合成 3 条里 1 条未标注 → n_unlabeled=1）",
+            probe["n_unlabeled"] == 1,
+            f"n_unlabeled={probe['n_unlabeled']}；runner 不该把没判分的题藏进分母",
+        )
+        check(
+            "未标注不进分母：top_k_hit_rate = 1/2（hit / (hit+miss)）而不是 1/3",
+            probe["metrics"]["top_k_hit_rate"] == 0.5,
+            f"实际 {probe['metrics']['top_k_hit_rate']}；把未标注算进分母，指标会永久性地偏低且救不回来",
         )
 
         print("\n⑥ 拒答能力：融合门槛的直接证据（结构断言，不是模型好坏）")
@@ -228,10 +258,15 @@ def main() -> int:
             pub["golden_set_size"] == labeled,
             "把未标注的也算进去，等于用没判分的题证明「我评过了」",
         )
+        # ── 这条原来是「金标集还没标锚点」的体温计，现在反过来 ────────────────
+        # 原文写的是 `n_with_evidence == 0`，附注「如果哪天这里不是 0，说明有人开始
+        # 标锚点了；那时 top_k_hit_rate 才有分母」。那一天到了（golden_v1：33 条填了
+        # 锚点 + 8 条无答案），所以判据整体翻转 —— 留着原式等于要求「永远别标注」。
+        unlabeled_ids = [c["id"] for c in reports["hybrid"]["cases"] if c["verdict"] == "unlabeled"]
         check(
-            "这 2 条是「按拒答判」而不是「按锚点判」—— 没有一条真的填了 evidence_ids",
-            n_with_evidence == 0,
-            "如果哪天这里不是 0，说明有人开始标锚点了；那时 top_k_hit_rate 才有分母",
+            f"有答案类全部填了锚点（{n_with_evidence} 条填了 / {n_no_answer} 条无答案）",
+            not unlabeled_ids and n_with_evidence > 0,
+            f"未标注 {unlabeled_ids[:5]}；一条都没填的话 top_k_hit_rate 就没有分母",
         )
         from serve import release as rel
         # release.check_eval_evidence 要用同一个连接查库，必须留在 with 块内 ——

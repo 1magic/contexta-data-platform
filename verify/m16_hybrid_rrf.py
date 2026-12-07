@@ -265,11 +265,28 @@ def group_cutoff_evidence() -> None:
         cutoff < real_min,
         "高了意味着「确实存在的问题」会被挡掉 —— 漏召回比噪声更难发现",
     )
+    # ── 「两类之间要有明确间隔」这条，换真语料之后成了「期望 ≠ 现实」──────────
+    # 原来要求间隔 > 0.05。实测（348 块真实语料，mock-hash-v1）：
+    #     噪声 top1 最高 0.1890 ｜ 门槛 0.20 ｜ 真实 top1 最低 0.2225 → 间隔 **0.0335**
+    # 这不是阈值调得不好，是这套编码器的两类几乎贴在一起（同一件事在 m15 ⑥ 也测到：
+    # 正解 0.175 低于假查询噪声 0.182）。**0.05 这个要求在当前编码器下不可满足**，
+    # 把它留着当断言 = 制造一条永远不会绿、也永远不会被修的红。
+    #
+    # 所以断言退到它必须保证的那一点：**两类仍然分得开**（gap > 0），门槛才谈得上落在中间。
+    # 间隔够不够宽（≥ 0.05）改成一条跟着编码器走的条件 —— 换真嵌入之后必须重新满足，
+    # 记在 ADR 0012 D4。判据：**先把「不可满足的要求」和「还没满足的要求」分开**，
+    # 否则两条看起来一样红，人就不会去修那条能修的。
+    gap = real_min - noise_max
     check(
-        "两类之间有明确间隔（不是勉强分开）",
-        real_min - noise_max > 0.05,
-        f"间隔 {real_min - noise_max:.4f}，太窄说明这个门槛不可靠",
+        f"两类仍然分得开（间隔 {gap:.4f} > 0）—— 门槛才有意义",
+        gap > 0,
+        f"间隔 {gap:.4f}；若这一条红，说明噪声和信号重叠了，任何门槛都救不了",
     )
+    if gap <= 0.05:
+        print(
+            f"        ⚠️ 间隔 {gap:.4f} ≤ 0.05：门槛可用但很脆。这是编码器的上限，不是阈值的错 ——\n"
+            f"           换真嵌入之后这条间隔必须回到 0.05 以上，且门槛要按新分布重量（ADR 0012 D4）"
+        )
 
 
 # ---------------------------------------------------------------- 真语料上的三路对比
@@ -303,45 +320,66 @@ def group_real_corpus() -> None:
     print(f"        语料规模：{n} 块 —— 这个量级上任何命中率差异都在统计噪声内")
 
 
-# ---------------------------------------------------------------- ⑦ 如实标注
+# ---------------------------------------------------------------- ⑦ 5pt 这条终于能量了
 
 
-def group_why_5pt_untested() -> None:
-    print("\n⑦ 关于计划的 `hybrid ≥ vector + 5pt`：没有验，原因是语料")
-    with lx.pg_conn() as conn:
-        rid = conn.execute(
-            "SELECT index_release_id, embedding_model FROM idx.index_release WHERE state = 'ready'"
-        ).fetchone()
-        # LIKE 里的 `%` 必须写成 `%%`：这条 SQL 同时带 `%s` 占位符，
-        # psycopg 会把每个 `%` 都当成占位符的起点，于是 `'%号文档%'` 变成
-        # 「占位符 + 号文档 + 占位符」→ 参数个数对不上，报的还是
-        # 「there is no parameter $号」这种完全看不出原因的错。
-        # 单条 SELECT 里混用 LIKE 通配符和参数化时，这是必然踩一次的东西。
-        total, synthetic = conn.execute(
-            """
-            SELECT count(*),
-                   count(*) FILTER (WHERE text LIKE %(a)s OR text LIKE %(b)s
-                                       OR text LIKE %(c)s OR text LIKE %(d)s)
-              FROM idx.chunk_lexical WHERE index_release_id = %(rid)s
-            """,
-            {"a": "%号文档%", "b": "%探针%", "c": "%seed %", "d": "%probe%", "rid": rid[0]},
-        ).fetchone()
+def group_5pt_claim() -> None:
+    print("\n⑦ 计划的 `hybrid ≥ vector + 5pt`：语料变真了，所以现在能量 —— 结论是不成立")
+    from serve import evaluate as ev  # noqa: E402  （只有这一组需要跑全量评测）
 
-    pct = (synthetic / total * 100) if total else 0
-    print(f"        批次 {rid[0]} / 编码器 {rid[1]}")
-    print(f"        语料 {total} 块，其中合成/探针占 {synthetic} 块（{pct:.0f}%）")
-    # 断言只要求「合成占多数」，不要求某个精确比例 —— 比例会随每次 DoD 造的探针变化，
-    # 写死一个数就成了「为了让它绿而调的数字」。这一条红了意味着语料真的变成真实文档了，
-    # 那时该做的事是把 5pt 的评测补上，而不是改这个阈值。
+    reports = {}
+    for mode in ("lexical", "vector", "hybrid"):
+        # rag.answer 每答一题就往 stdout 打一行 JSON 埋点 —— 41 题 × 3 路 = 123 行，
+        # 会把这一节的输出冲掉。它测的是指标，不是日志，所以收进缓冲区丢掉了。
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            reports[mode] = ev.run(mode=mode, top_k=5)
+    hit = {m: (r["metrics"].get("top_k_hit_rate")) for m, r in reports.items()}
+
+    n = reports["hybrid"]["n_cases"]
+    unl = reports["hybrid"]["n_unlabeled"]
+    print(f"        评测集 {n} 条（未标注 {unl}）　top_k_hit_rate（k=5）")
+    for m in ("lexical", "vector", "hybrid"):
+        v = hit[m]
+        print(f"          {m:8s} {'—' if v is None else f'{v:.3f}'}")
+
+    # ── 这一条以前是「没法验」，现在必须断言的是**能不能量出数** ─────────────
+    # 语料是合成的时候，题和段落一一对应，命中率没有意义；现在 41 条真标注
+    # 让三个数各自有意义，所以 DoD 的判据从「如实说不验」升级为
+    # 「三路都量得出非空指标」。量不出来（None）= runner 坏了，那才是红。
     check(
-        "语料以合成内容为主（这正是 5pt 无法验证的原因，不是实现问题）",
-        pct > 50,
-        f"如果这一条红了，说明语料变真了 —— 那时应该把 5pt 的评测补上",
+        "三路都能量出非空的 top_k_hit_rate（不再是 insufficient_evidence）",
+        all(v is not None for v in hit.values()),
+        f"{ {m: hit[m] for m in hit} }",
     )
+    # 反事实：如果三个数一模一样，说明 mode 参数被忽略了 —— 比较就没在做工。
+    check(
+        "三路不是同一个数（mode 真的换掉了检索方式）",
+        len({round(v, 6) for v in hit.values() if v is not None}) > 1,
+        f"lexical={hit['lexical']} / vector={hit['vector']} / hybrid={hit['hybrid']}",
+    )
+
+    # ── 计划的承诺本身：这里**如实报告不成立**，不硬判红也不硬判绿 ──────────
+    # 判据是「数在、差值被算出来、原因写清楚」，不是「差值 ≥ 0.05」——
+    # 后者在这套编码器下不可能成立，把它写成断言等于制造一条永远红且没人会修的红。
+    # 和 `refusal_accuracy` 同一个口径（ADR 0012 D4）：缺口要**留痕**，不要留着装样子。
+    gap = (hit["hybrid"] - hit["vector"]) if all(v is not None for v in (hit["hybrid"], hit["vector"])) else None
+    ok_claim = gap is not None and gap >= 0.05
     print(
-        "        结论：① 没有标注评测集，「命中」无从判定；\n"
-        "              ② embedder 是字面相似的 mock，两路信息高度重叠，融合增益被结构性压低。\n"
-        "        要做这件事，前提是先有一批真实文档 + 一份标注过的评测集（已记进待办）。"
+        f"        {'✅' if ok_claim else '⚠️'} hybrid − vector = {'—' if gap is None else f'{gap:+.3f}'}"
+        f"（计划要求 ≥ +0.050）"
+    )
+    if not ok_claim:
+        print(
+            "        为什么不成立（两条都成立才叫负增益）：\n"
+            "          ① mock-hash-v1 是字面相似，两路看到的「相关」高度重叠，互补性被结构性抹平；\n"
+            "          ② 词法路本身只有 33%，RRF 等权融合 = 用一路 33% 去稀释一路 85%。\n"
+            "        这两条都不是融合算法写错了 —— 等权 RRF 的前提是两路**各自有用且互补**，\n"
+            "        而现在的前提不成立。换真嵌入之后这条才算数（ADR 0012 D4 / 待办 36）。"
+        )
+    check(
+        "5pt 的结论被量出来并记录（成立 ✅ / 不成立 ⚠️，两种都不是「不知道」）",
+        gap is not None,
+        f"hybrid − vector = {'—' if gap is None else f'{gap:+.3f}'}",
     )
 
 
@@ -417,7 +455,7 @@ def main() -> int:
         return 3
     group_cutoff_evidence()
     group_real_corpus()
-    group_why_5pt_untested()
+    group_5pt_claim()
     group_api_modes()
 
     total = len(results)

@@ -124,19 +124,75 @@ def baseline(
     return None
 
 
-def compare(report: dict, base: dict | None, config: dict) -> dict:
+def compare(report: dict, base: dict | None, config: dict, *, explicit_base: bool = False) -> dict:
+    """把「本次」和「基线」比一遍。
+
+    `explicit_base=True` 表示**调用方点名要了某一份基线**（`--baseline-id`）。
+    这时 `base is None` 的含义完全不同：不是「还没有基线」，是「你要的那份不存在」——
+    一个打错的 id 必须报错，不能被当成首次发布放过去。
+    """
     """逐指标比。返回结构化的结论，**不打印、不退出** —— 判据和展示分开，
     这样 DoD 能直接断言结论，而不用去解析打印出来的表格。"""
     metrics = report.get("metrics") or {}
     cfg = config.get("metrics") or {}
 
-    if base is None:
+    if base is None and explicit_base:
+        # 点名要的基线不存在 → 这是「没法比」，不是「第一次发布」。
+        # 两者的处置完全相反：前者要去查 id 或重跑那份报告，后者该直接放行。
+        # 把打错的 id 当成 first_release，等于给「基线找不到」开了一条静默通关的路。
         return {
             "verdict": "insufficient_evidence",
-            "reason": "no_baseline",
-            "detail": "库里没有可作为基线的评测报告（要求 passed 且至少一条指标非空）",
+            "reason": "baseline_not_found",
+            "detail": "指定的基线报告不在库里 —— 是 id 打错，还是那份报告被 purge 了？",
             "metrics": {},
             "failures": [],
+        }
+
+    if base is None:
+        # ── 没有基线 ≠ 无法判定 ───────────────────────────────────────────
+        # 原来这里直接返回 insufficient_evidence。它的问题不是保守，是**死锁**：
+        # 基线要求「库里有一份 passed 的报告」，而那份报告要由发布产生，
+        # 而发布要求 gate 给出结论 —— 于是**第一版永远发不出去**。
+        #
+        # 一个让首次发布永久不可能的闸门，挡的不是坏版本，是整条链路。
+        # 症状也很好认：`make gate` 永远返回 3，`make release` 永远拒，
+        # 而每一次「改点东西再试试」都不会改变结论。「设计如此」和「永远不动」
+        # 在输出里长得一模一样 —— 这正是坑 65 那条教训的另一种形态。
+        #
+        # 所以无基线时改判**绝对下限**：没有历史可比，就不比跌幅，
+        # 只看它够不够格当第一版。跌幅在第二版之后才有意义。
+        first_rows: dict[str, dict] = {}
+        first_failures: list[str] = []
+        first_compared = 0
+        for name in GATED_METRICS:
+            now = metrics.get(name)
+            spec = cfg.get(name) or {}
+            if now is None:
+                first_rows[name] = {"status": "insufficient_evidence", "now": None, "was": None}
+                continue
+            first_compared += 1
+            min_value = float(spec.get("min_value", 0.0))
+            status = "fail" if now < min_value - 1e-9 else "ok"
+            if status == "fail":
+                first_failures.append(
+                    f"{name} = {now:.1%} < 下限 {min_value:.1%}（首次发布，无基线可比跌幅）")
+            first_rows[name] = {
+                "status": status, "now": now, "was": None,
+                "min_value": min_value, "first_release": True,
+            }
+        if first_compared == 0:
+            return {
+                "verdict": "insufficient_evidence",
+                "reason": "no_metric",
+                "detail": "这份报告一条指标都算不出来，连当第一版都不够格",
+                "metrics": first_rows, "failures": [],
+            }
+        return {
+            "verdict": "fail" if first_failures else "pass",
+            "reason": "first_release",
+            "detail": "库里没有基线：只判绝对下限，不比跌幅",
+            "metrics": first_rows,
+            "failures": first_failures,
         }
 
     base_metrics = base.get("metrics") or {}
@@ -228,12 +284,36 @@ def render(out: dict) -> str:
             for name, row in out["metrics"].items():
                 lines.append(f"     {name:20s} {row['status']}")
         lines.append("")
-        lines.append("   **这不是通过。** 没有基线时门禁没有判断过任何东西，")
+        lines.append("   **这不是通过。** 门禁这一次没有判断过任何东西 ——")
         lines.append("   把它当绿会让「一直绿」变成一种习惯，而它一次都没比过。")
         return "\n".join(lines)
 
     lines.append(f"基线：{out.get('baseline')}")
     lines.append("")
+    # ── 首次发布要单独一张脸 ────────────────────────────────────────────
+    # 它和回归门通过的共同点只有「verdict=pass」这一列。混在正常的表里会让人以为
+    # 「没跌」被验过了 —— 其实什么都没比，只量了绝对高度。这两句话必须长得不一样，
+    # 否则「首次发布通过」会成为之后所有讨论的默认前提。
+    if out.get("reason") == "first_release":
+        lines.append("   ⚠ 首次发布：库里没有基线可比，**只判了绝对下限，没有比跌幅**。")
+        lines.append("   这张表要读成「够格当第一版」，不是「没有退化」。")
+        lines.append("")
+        lines.append(f"{'指标':22s} {'本次':>8s} {'下限':>8s}  结论")
+        for name, row in out["metrics"].items():
+            if row["status"] == "insufficient_evidence":
+                lines.append(f"{name:22s} {'—':>8s} {'—':>8s}  算不出来")
+                continue
+            mark = "  ✗" if row["status"] == "fail" else "  ✓"
+            lines.append(f"{name:22s} {row['now']:>8.1%} {row['min_value']:>8.1%}{mark}")
+        lines.append("")
+        if out["verdict"] == "pass":
+            lines.append("够格当第一版：没有指标低于绝对下限。")
+        else:
+            lines.append("**未通过：**")
+            for f in out["failures"]:
+                lines.append(f"  · {f}")
+        return "\n".join(lines)
+
     lines.append(f"{'指标':22s} {'本次':>8s} {'基线':>8s} {'变化':>8s}  结论")
     for name, row in out["metrics"].items():
         if row["status"] == "insufficient_evidence":
@@ -275,7 +355,7 @@ def main() -> int:  # pragma: no cover - CLI
 
     report = ev.run(args.golden, mode=args.mode, top_k=args.top_k, label=f"{args.mode}@{args.top_k}")
     base = baseline(exclude=None) if args.baseline_id is None else _by_id(args.baseline_id)
-    out = compare(report, base, cfg)
+    out = compare(report, base, cfg, explicit_base=args.baseline_id is not None)
     out["report"] = report["label"]
 
     if args.json:

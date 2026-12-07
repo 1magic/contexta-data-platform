@@ -313,8 +313,53 @@ def main() -> int:
         after = snapshot()
         check("拒绝之后一行没删（不是删到一半停下）", before == after, f"{before} → {after}")
 
-        # ---------- ⑨ 幂等 ----------
-        print("\n⑨ 幂等：再跑一次是 nothing_to_recycle")
+        # ---------- ⑨ 时间窗：窗口外的一个都不许动 ----------
+        print("\n⑨ 时间窗：只收回 before 之前的批次，之后的新批次免疫")
+        cleanup()
+        ensure_eval()
+        for i in (1, 2, 3):
+            make_batch(f"{BATCH_PREFIX}{i}", rows=2)
+        with lx.pg_conn() as conn:
+            for i, tag in ((1, "a"), (2, "b"), (3, "c")):
+                seed_manifest(conn, REL_PREFIX + tag, f"{BATCH_PREFIX}{i}")
+            conn.commit()
+
+        p_all = rc.plan(keep=0, env=ENV)
+        # 窗口取「未来」：现存的每个 fixture 都早于它 → 全部可删
+        p_future = rc.plan(keep=0, env=ENV, before="2999-01-01T00:00:00")
+        # 窗口取「过去」：每个 fixture 都晚于它 → 一个都不该进候选
+        p_past = rc.plan(keep=0, env=ENV, before="2000-01-01T00:00:00")
+
+        mine_all = {f"{BATCH_PREFIX}{i}" for i in (1, 2, 3)}
+        cand_all = {b["index_release_id"] for b in p_all["candidates"]}
+        cand_future = {b["index_release_id"] for b in p_future["candidates"]}
+        cand_past = {b["index_release_id"] for b in p_past["candidates"]}
+
+        check("不传 before：fixture 都在候选里（和改动前行为一致）",
+              mine_all <= cand_all, f"候选 {len(cand_all)} 个")
+        check("before 在未来：fixture 仍然都在候选里（窗口不误伤）",
+              mine_all <= cand_future, f"候选 {len(cand_future)} 个")
+        check("before 在过去：fixture 一个都不进候选（窗口真的在挡）",
+              not (cand_past & mine_all), f"候选 {len(cand_past)} 个，其中 fixture {len(cand_past & mine_all)} 个")
+        check("被窗口挡下的进了 skipped_by_window，不是静默消失",
+              {b["index_release_id"] for b in p_past["skipped_by_window"]} >= mine_all,
+              f"跳过 {len(p_past['skipped_by_window'])} 个")
+        # 反事实：如果窗口把它挡下了，`apply` 就一个都不该删。
+        # 只断言 plan 的话，「plan 挡了但 apply 不挡」这种漏传参数会绿。
+        try:
+            rc.apply(keep=0, env=ENV, before="2000-01-01T00:00:00")
+            check("窗口内没有候选时 apply 应当拒绝，却动了", False, "<没拒绝>")
+        except rc.RecycleRefused as e:
+            check("窗口内没有候选时 apply 拒绝", e.reason == "nothing_to_recycle", e.reason)
+        with lx.pg_conn() as conn:
+            left = conn.execute(
+                "SELECT count(*) FROM idx.index_release WHERE index_release_id LIKE %s",
+                (BATCH_PREFIX + "%",),
+            ).fetchone()[0]
+        check("apply 被窗口挡住之后 fixture 还在（一个都没删）", left == 3, f"剩 {left} 个")
+
+        # ---------- ⑩ 幂等 ----------
+        print("\n⑩ 幂等：再跑一次是 nothing_to_recycle")
         cleanup()
         try:
             rc.apply(keep=1, env=ENV)

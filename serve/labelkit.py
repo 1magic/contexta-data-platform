@@ -309,7 +309,7 @@ def fill(case_id: str, anchors: list[str], golden=None, expand: bool = True,
     """把锚点写回 YAML。**文本级替换，不是 dump** —— 这份文件的注释是主要信息。
 
     只动那一条 case 的 `evidence_ids:` 行，其余字节不变。理由：
-    `yaml.safe_dump` 会把所有注释和空行规格化掉，而 `golden_v0.yaml` 里的注释
+    `yaml.safe_dump` 会把所有注释和空行规格化掉，而 `golden_v1.yaml` 里的注释
     解释了「为什么这条留着」「为什么无答案类必须有」—— 那些是这份文件最贵的部分。
     """
     p = Path(golden or DEFAULT_GOLDEN)

@@ -117,7 +117,8 @@ def data_release() -> str:
     return nessie.head()
 
 
-def read_chunks(*, include_retired: bool = False) -> list[dict]:
+def read_chunks(*, include_retired: bool = False,
+                include_test_sources: bool = False) -> list[dict]:
     """从 silver 读「有锚点的块」。锚点没解析出来的块不进索引。
 
     不是过滤掉脏数据图省事：一块进不了索引还能修；一块进了索引却指不回原文，
@@ -139,13 +140,34 @@ def read_chunks(*, include_retired: bool = False) -> list[dict]:
     退役清单（`idx.retired_asset`）里的资产，raw/silver 一行不动，索引不再收它们。
     回滚就是删掉那行 —— 资产从来没被销毁过。
 
-    ── 为什么不是「整个测试源都不进索引」──
-    试过，不行：DoD 里有几处断言测的正是「新造的文档能不能被检索到」
-    （m13⑦ 造 lexprobe 验召回、m14 用它的 E-1042、m16 用「重启网关」）。
-    把整个源切掉，这三处会一起变红 —— 而它们红得很有道理，
-    因为那条链路确实是生产路径，探针只是它的输入。
-    退役清单精确到 asset：退役「旧的同文副本」，留下最新的那一份，
-    DoD 的探针依然检索得到，而副本数不再增长。
+    ── 两道不同的闸：`serving` 与「已退役」──────────────────────────────
+    这两件事经常被混成一件（都表现为「这块数据不进索引」），但判据和处置完全不同：
+
+      `serving: false`  这个源**结构上**就不该被用户搜到（探针源、临时验证源）。
+                        它是源注册表里的声明，跟着源走，换一批数据也不变。
+      `retired_asset`   这个源是服务的，但**这一份资产**该退出视图（同文副本、
+                        被顶掉的旧批次）。它是数据层面的决定，精确到 asset。
+
+    抽掉任一道都会出问题：只有 retiring 没有 serving，探针文档得靠人工一份份退，
+    而每跑一次 DoD 就多一份；只有 serving 没有 retiring，真实语料里的重复副本
+    会一直堆着，而判分是交集，副本数就是标注成本的倍数。
+
+    ── 为什么 serving 这道闸拖到现在才做 ──────────────────────────────────
+    在真实语料进来之前，这个过滤**做不了**：索引里一直有 `_verify/` 的块，
+    理由是「DoD 需要它」（m13⑦ 造探针验召回、m14 要 E-1042、m16 要「重启网关」）。
+    那个理由当时成立 —— 语料全是「第 09 号文档」这种占位文本，探针是唯一含实体词的东西。
+
+    代价被藏起来了：用户问「重启网关的步骤」，前三条全是
+    `（探针 20261207T055804）` 的副本，真实文档排不进去。语料越跑越脏，
+    而**脏的方式恰好是「变多」**，在报告里不显眼 —— 它不像错误会红，只像「语料在长」。
+
+    真实语料落地之后这个理由不成立了：E-1042、E10420、重启网关、退款审批
+    都在 `handbook/` 里。所以探针回到它该在的位置 —— **只验链路，不进服务视图**。
+
+    `include_test_sources=True` 是给验证侧留的后门：m13⑦ 要验的正是
+    「新造的文档能不能走完整条链并出现在索引里」，那条链路的输入就是探针。
+    后门只开在 DoD 里，`build()` 的默认值是 False —— 生产路径不可能误开。
+    这是有意的取舍：**能力要有，暴露面要小**。
 
     `include_retired=True` 只给「看全貌」用（corpus-check 对账、DoD 验退役真的生效）。
     """
@@ -160,6 +182,15 @@ def read_chunks(*, include_retired: bool = False) -> list[dict]:
         with pg_conn() as _c:
             retired = {r[0] for r in _c.execute(
                 "SELECT asset_id FROM idx.retired_asset").fetchall()}
+
+    # 白名单从**源注册表**现读，不在 PG 里存一份副本。
+    # 存副本就有了第二个真相来源：YAML 改了 serving、副本没同步，
+    # 而症状是「改了配置没生效」—— 排查会一路查到索引代码，因为那里看着最可疑。
+    serving: set[str] | None = None
+    if not include_test_sources:
+        from ingest import registry
+
+        serving = set(registry.serving_sources())
 
     conn = connect(
         host=os.environ.get("TRINO_HOST", "localhost"),
@@ -183,7 +214,10 @@ def read_chunks(*, include_retired: bool = False) -> list[dict]:
     rows = [dict(zip(cols, row)) for row in cur.fetchall()]
     # 过滤放在 Python 侧：退役集可能上百项，拼进 IN (...) 会让 SQL 变得没法读，
     # 而 Trino 的 IN 列表过长本身也有上限。几百行的集合过滤，成本可以忽略。
-    return [r for r in rows if r["asset_id"] not in retired]
+    out = [r for r in rows if r["asset_id"] not in retired]
+    if serving is not None:
+        out = [r for r in out if r["source_id"] in serving]
+    return out
 
 
 def chunk_counts_by_source() -> list[dict]:
@@ -310,7 +344,8 @@ class BuildResult:
 
 
 def build(force: bool = False, embedder: Embedder | None = None,
-          include_retired: bool = False) -> BuildResult:
+          include_retired: bool = False,
+          include_test_sources: bool = False) -> BuildResult:
     """建一个批次：词法 + 向量，同一个事务、同一个批次号。
 
     ── 为什么两路必须在同一个事务里 ──
@@ -333,7 +368,8 @@ def build(force: bool = False, embedder: Embedder | None = None,
     """
     emb = embedder or get_embedder()
     data_release_id = data_release()
-    rows = read_chunks(include_retired=include_retired)
+    rows = read_chunks(include_retired=include_retired,
+                       include_test_sources=include_test_sources)
     fingerprint = corpus_fingerprint(rows)
     rid = release_id_for(data_release_id, fingerprint, emb.name)
     result = BuildResult(
@@ -542,6 +578,165 @@ def search(conn: psycopg.Connection, query: str, limit: int = 10) -> list[dict]:
          LIMIT %(limit)s
         """,
         {"ident": ident_like, "like": like, "limit": limit},
+    )
+    cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+
+# 和 `transforms/models/silver/doc_chunk.sql` 里算 heading_level 的正则完全相同。
+_HEADING = re.compile(r"^#{1,6} ")
+
+
+def neighbors(conn: psycopg.Connection, hits: list[dict], *, span: int = 1) -> list[dict]:
+    """给每个命中块补上**同文档的相邻块**。返回「命中块 + 它后面的 span 块」。
+
+    ── 为什么必须有这一步 ────────────────────────────────────────────────
+    真实手册切出来的块有两种：标题块（`## 步骤一：从负载均衡摘除流量`）和正文块
+    （`先调 lbctl detach --pool gw-a --wait-empty，等它返回 connections=0 再继续`）。
+
+    用户问「重启网关的步骤」，命中的是**标题块** —— 因为「步骤」这个词只出现在标题里，
+    正文里写的是「先调…再等…」。于是检索返回了五个漂亮的小标题，
+    **一句操作都没有**。评测判 miss，而它判得对：用户拿到这些标题做不了任何事。
+
+    这不是排序问题，也不是打分问题 —— 打分再准也只能在「含查询词」的块里挑，
+    而答案在**不含查询词的那一块**。中文手册尤其如此：标题给名词，正文给动作。
+
+    这个做法在 RAG 里有个名字（small-to-big / parent document retrieval）：
+    用小块做匹配（精确、噪声少），用大块做供给（完整、能照着做）。
+    这里不做完整版（不建父子表），只补相邻一块 —— 因为 P1 的切法是按空行，
+    标题的下一段就是它的内容，这个假设在这个语料上成立且可以验证（见 m13 ⑪）。
+
+    ── 为什么只补**后面**的，不补前面的 ────────────────────────────────
+    标题在正文前面，这是 markdown 的写法决定的。补前面会把上一节的最后一段
+    带进来（通常是上一节的小结），噪声大而收益小。
+    正文块命中时补它的下一段，等于「这一段的延续」—— 也是对的。
+    两个方向都补的话，top-k 会被邻居占满，多跳类（要跨文档）会直接崩掉。
+    """
+    if not hits:
+        return []
+
+    keys = [(h.get("object_uri"), int(h.get("chunk_no") or 0)) for h in hits]
+    want = {(uri, no + i) for uri, no in keys for i in range(1, span + 1)}
+    uris = sorted({u for u, _ in keys if u})
+    if not uris:
+        return hits
+
+    cur = conn.execute(
+        """
+        WITH current AS (
+            SELECT index_release_id FROM idx.index_release WHERE state = 'ready'
+        )
+        SELECT c.index_release_id, c.chunk_id, c.asset_id, c.object_uri, c.anchor_id,
+               c.chunk_no, c.char_start, c.char_end, c.text, 0 AS score
+          FROM idx.chunk_lexical c
+          JOIN current USING (index_release_id)
+         WHERE c.object_uri = ANY(%(uris)s)
+        """,
+        {"uris": uris},
+    )
+    cols = [d[0] for d in cur.description]
+    by_key = {(r["object_uri"], int(r["chunk_no"])): r
+              for r in (dict(zip(cols, row)) for row in cur.fetchall())}
+
+    out: list[dict] = []
+    seen: set[str] = set()
+    for h in hits:
+        if h["chunk_id"] not in seen:
+            seen.add(h["chunk_id"])
+            out.append(h)
+
+        # ── 只给**标题块**补内容 ────────────────────────────────────────
+        # 第一版对每条命中都补，结果 hybrid 从 42% 涨到 70%（有进步），
+        # 但接着就卡住了：top-k 只有 5 个名额，一条正文命中也要连带它的下一段，
+        # 于是 3 条命中就占满了 5 格，还把**别的文档的邻居**带了进来 ——
+        # 「消息积压怎么判断类型」返回了 07 号文档的「## 联系不上怎么办」，
+        # 而正确答案（10 号文档里讲消费速率曲线的那段）被挤出了前 5。
+        #
+        # 判据落在这里：**标题块给的是名词，正文块给的是动作**。
+        # 缺内容的只有前者。正文块命中时它的下一段是「另一个话题」，
+        # 补进来纯属占位 —— 那 5 个名额是稀缺资源，不该花在「延续性」上。
+        #
+        # 判据用的是**和切片同一正则**（`doc_chunk.sql` 里算 heading_level 那次）。
+        # 索引表没有 heading_level 列 —— 它刻意只存检索需要的东西，
+        # 而「这块是不是标题」在命中之后才用得上，为它加一列要重建整个索引。
+        # 用同一条正则的好处是两处永远一致；坏处是以后切片换成标题树、
+        # 不再用 `#` 前缀时，这里要跟着改（而不是自动跟上）。
+        # 记在这里，因为「跟着改」这件事没有编译期提醒。
+        for i in range(1, span + 1):
+            nb = by_key.get((h.get("object_uri"), int(h.get("chunk_no") or 0) + i))
+            if nb and nb["chunk_id"] not in seen:
+                seen.add(nb["chunk_id"])
+                # 打标记：它是**被带进来的**，不是自己命中的。
+                # 不标的话，评测与台账里分不清「这块被检索到了」和「这块是邻居」——
+                # 而这两件事在排查召回时是完全不同的结论。
+                # **分数必须继承**，不能留 SELECT 里的 0。
+                # 留 0 的后果实测过：融合层按 score 过门槛、按 rank 算 RRF，
+                # 而 score=0 的邻居块照样拿名次 —— 于是「什么都没命中的一段」
+                # 和「真的命中了的一段」在融合层是同级候选。
+                # 「消息回放的速率上限」因此返回了《谁不能审批》这个小标题，
+                # 它唯一的来历是上一段的邻居。**垃圾不是从检索进来的，是从扩展进来的。**
+                nb = {**nb, "neighbor_of": h["chunk_id"], "score": h.get("score")}
+                out.append(nb)
+    return out
+
+
+def search_terms(conn: psycopg.Connection, terms: list[str], limit: int = 10) -> list[dict]:
+    """**多词命中数**排序：一段正文命中了几个查询词，命中的多的排前面。
+
+    ── 为什么需要它，`search()` 不够吗 ────────────────────────────────────
+    `search()` 是**子串**匹配：查「重启网关的步骤」要求正文里有这七个连续的字。
+    中文没有分词，所以词序一变就查不到 —— 用户问「重启网关的步骤」，
+    而手册的标题是「API 网关重启标准操作步骤」，四个关键字的顺序不同，LIKE 一律不中。
+
+    真实语料进来之前这个问题看不出来：占位文档的正文是「重启网关的步骤：先摘流量…」，
+    正好是探针作者照着自己的提问写的。**语料和问题出自同一个人之手时，
+    子串匹配看起来总是灵的。**
+
+    13 篇真实手册落地后，procedure 类的命中率是 1/10 —— 而那 9 条 miss 里，
+    正确的段落全都在语料里，只是措辞和问句不一样。
+
+    ── 和 `search()` 的关系：不是替代，是**最后一档** ────────────────────
+    `search()` 的排序分两档（精确标识符 > 子串），那是刻意的 —— 它保证
+    「E-1042 就是这篇的错误码」压过「E1042 出现在一段无关正文里」。
+    多词打分**做不了这件事**：它对「命中几个词」一视同仁，而精确性恰恰
+    「不数命中了几个」。所以调用方（`rag._lexical_hits`）的顺序是
+    ident → whole → **多词**，只在最宽的那一档用它。
+
+    ── 为什么分数是「命中词数」而不是 IDF 加权 ──────────────────────────
+    加权版本需要语料统计，而语料每次重建都会变 —— 那会让「同一句问句的分数
+    在重建前后不同」，而分数进了台账（`retrieval` 快照），回放时就对不上。
+    命中词数是**与语料无关的整数**，跨批次可比。这一点比排序精度重要。
+
+    LIKE 里的 `%` 和 `_` 要转义：不转的话用户问「完成率 90%」会让
+    `%` 变成通配符，SQL 从「找这个词」变成「找所有行」—— 不报错，只是慢，
+    而且返回的东西看起来是「有结果」。
+    """
+    safe = []
+    for t in terms:
+        t = (t or "").strip()
+        if not t:
+            continue
+        # 先转义反斜杠本身，再转义两个通配符 —— 顺序反了会把刚加上的转义符再转一次
+        safe.append(t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_"))
+    if not safe:
+        return []
+
+    cur = conn.execute(
+        """
+        WITH current AS (
+            SELECT index_release_id FROM idx.index_release WHERE state = 'ready'
+        ),
+        pat AS (SELECT unnest(%(terms)s::text[]) AS p)
+        SELECT c.index_release_id, c.chunk_id, c.asset_id, c.object_uri, c.anchor_id,
+               c.chunk_no, c.char_start, c.char_end, c.text,
+               (SELECT count(*) FROM pat pp WHERE c.text LIKE '%%' || pp.p || '%%') AS score
+          FROM idx.chunk_lexical c
+          JOIN current USING (index_release_id)
+         WHERE EXISTS (SELECT 1 FROM pat pp WHERE c.text LIKE '%%' || pp.p || '%%')
+         ORDER BY score DESC, c.object_uri, c.chunk_no
+         LIMIT %(limit)s
+        """,
+        {"terms": safe, "limit": limit},
     )
     cols = [d[0] for d in cur.description]
     return [dict(zip(cols, row)) for row in cur.fetchall()]

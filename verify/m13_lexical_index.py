@@ -454,7 +454,12 @@ def main() -> int:
             return 5
 
     try:
-        rebuilt = lx.build(force=True)
+        # include_test_sources=True：本段验的是「新造的文档能不能走完整条链
+        # 并出现在索引里」，而探针所在的那个源是 serving: false ——
+        # 生产视图按设计不收它。用默认参数的话这一段会红在「新文档没进批次」，
+        # 而查下去会发现链路一直是通的，红的其实是这条断言选错了输入。
+        # 视图边界由 ⑩ 单独验，两件事分开。
+        rebuilt = lx.build(force=True, include_test_sources=True)
     except Exception as e:  # noqa: BLE001
         print(f"  [FATAL] 重建索引失败：{type(e).__name__}: {e}")
         return 5
@@ -519,12 +524,16 @@ def main() -> int:
     print("\n⑧ 可重建：同样的输入再建一次，批次号与内容哈希都不许变")
     rid_a = rebuilt.release_id
     hash_a = index_content_hash(conn, rid_a)
-    again = lx.build(force=True)
+    again = lx.build(force=True, include_test_sources=True)
     hash_b = index_content_hash(conn, again.release_id)
     check("重建后批次号不变", again.release_id == rid_a, f"{rid_a} → {again.release_id}")
     check("重建后内容哈希不变", hash_b == hash_a, f"{hash_a[:12]} → {hash_b[:12]}")
 
-    idle = lx.build(force=False)
+    # 这一句必须和上面那次 build 用**同一组开关**。默认 build() 只读生产视图
+    # （`serving: false` 的源被白名单挡掉），而 ⑦⑧ 显式开了 `include_test_sources`，
+    # 两次的输入集不同 —— 于是「幂等」这条会红成「新增了一个批次」，看起来像重建坏了。
+    # 判据：验幂等时，「输入没变」得由断言自己保证，不能靠默认值碰巧一致。
+    idle = lx.build(force=False, include_test_sources=True)
     check(
         "语料没变时再跑一次是空转（幂等，不产生新批次）",
         idle.state == "skipped",
@@ -555,6 +564,55 @@ def main() -> int:
         check("受限角色不能读索引表", "permission denied" in msg.lower(), msg)
     finally:
         mc.close()
+
+    # ---------- ⑩ 视图边界：serving=false 的源不进生产视图 ----------
+    print("\n⑩ 视图边界：测试源只验链路，不进服务视图")
+    from ingest import registry  # noqa: E402
+
+    prod = lx.read_chunks()                                   # 生产视图（默认）
+    full = lx.read_chunks(include_test_sources=True)           # 全貌
+    prod_src = {r["source_id"] for r in prod}
+    dropped = {r["source_id"] for r in full} - prod_src
+    nonserving = {s for s in registry.list_sources()
+                  if not registry.load(s).serving}
+
+    check(
+        "生产视图里没有 serving=false 的源",
+        not (prod_src & nonserving),
+        f"生产视图源：{sorted(prod_src)}；声明为不服务的：{sorted(nonserving)}",
+    )
+    # 反事实：这道闸真的在挡东西，而不是「本来就没有」。
+    # 只断言上面那条的话，把过滤代码整段删掉也会绿 —— 除非那个源恰好在服务。
+    check(
+        "反事实：不打开后门时确实少了测试源的块（闸在动）",
+        len(full) > len(prod),
+        f"全貌 {len(full)} 块 / 生产视图 {len(prod)} 块；少了 {sorted(dropped) or '（无）'}",
+    )
+    check(
+        "少掉的正好是声明为不服务的那些源",
+        dropped <= nonserving,
+        f"少了 {sorted(dropped)}；不服务的源 {sorted(nonserving)}",
+    )
+
+    # 已经建好的索引也要干净 —— 上面三条验的是取数函数，这一条验的是**库里那份**。
+    # 两者会分叉：函数改对了而索引是上次用旧函数建的，服务照样会返回探针。
+    #
+    # 但库里那份此刻是**全貌**的：⑦⑧ 为了验探针链路显式开了 `include_test_sources`。
+    # 所以先把它换回「从生产视图建的那份」—— 这一步本身就是断言的一部分：
+    # 生产的 ready 索引必须是**默认开关**建出来的，而不是靠某个人记得传参数。
+    # （不换的话这条红的是 ⑦⑧ 的输入选择，和视图边界无关 —— 一个指错方向的失败。）
+    prod_batch = lx.build(force=False)
+    print(f"  切换成生产视图批次：{prod_batch.summary()}")
+    with lx.pg_conn() as _c:
+        ready_src = {r[0] for r in _c.execute(
+            "SELECT DISTINCT source_id FROM idx.chunk_lexical WHERE index_release_id = "
+            "(SELECT index_release_id FROM idx.index_release WHERE state='ready')"
+        ).fetchall()}
+    check(
+        "当前 ready 批次里也没有测试源（不是只有取数函数改对了）",
+        not (ready_src & nonserving),
+        f"ready 批次里的源：{sorted(x for x in ready_src if x)}；应排除 {sorted(nonserving)}",
+    )
 
     # ---------- 汇总 ----------
     print("\n" + "=" * 62)

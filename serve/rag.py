@@ -161,15 +161,44 @@ PER_ROUTE = 50
 
 
 def _lexical_hits(conn, question: str, limit: int) -> tuple[list[dict], str]:
-    """词法路：从具体往宽泛试，**一命中就停**。
+    """词法路：**两段式** —— 精确档一命中就停，宽档才用词袋。
 
-    停的理由：继续往下试只会把更宽的匹配混进来，让「精确命中」和「碰巧含有」并列 ——
+    ── 精确档（ident / whole）：一命中就停 ─────────────────────────────────
+    停的理由没变：继续往下试只会把更宽的匹配混进来，让「精确命中」和「碰巧含有」并列 ——
     而并列之后排序分不出它们，用户也就分不出。
+    这条对**标识符**（E-1042）和**整句照抄**（用户直接贴一段原文）是必须的。
+
+    ── 宽档（term）：多词命中数 ────────────────────────────────────────────
+    原来的写法是「把问句按疑问词切开，长的先试，一命中就停」。它在合成语料上是通的，
+    因为那些文档的正文就是照提问写的。真实手册不行：
+
+        问「重启网关的步骤」，手册的标题是「API 网关重启标准操作步骤」
+        —— 四个字都在，顺序不同，LIKE 一个都不中。
+
+    所以宽档改成 `search_terms`：把所有切出来的词**一起**丢进去，按命中几个排序。
+    词袋不看顺序，于是「重启网关」和「网关重启」能对上。
+
+    ── 为什么不是「干脆全用宽档」──────────────────────────────────────────
+    因为宽档会**吃掉精确性**。`search_terms` 对「命中几个词」一视同仁，
+    而精确检索的全部价值在于「不数命中了几个，只看是不是同一个标识符」。
+    把 E-1042 的问句交给宽档，E10420 那块会因为含子串而排在前面 ——
+    而这正是 m13⑦ 花了 30 条断言在防的事。**两档的顺序本身就是产品决定。**
     """
-    for label, term in query_terms(question):
+    terms = query_terms(question)
+
+    for label, term in terms:
+        if label not in ("ident", "whole"):
+            continue
         hits = lx.search(conn, term, limit)
         if hits:
             return hits, label
+
+    loose = [t for lb, t in terms if lb == "term"]
+    if loose:
+        hits = lx.search_terms(conn, loose, limit)
+        if hits:
+            return hits, "term"
+
     return [], "none"
 
 
@@ -233,6 +262,17 @@ def retrieve(
             hits = vec_hits
         else:
             hits = fusion.fuse({"lexical": lex_hits, "vector": vec_hits}, limit=limit)
+
+        # 邻居扩展放在**融合之后**，三路共用。
+        #
+        # 第一版接在词法路里，结果只有 lexical 模式涨了（27%→33%），hybrid 反而掉
+        # （42%→30%）—— 因为 hybrid 里向量路占主导，它返回的标题块从来没被扩展过，
+        # 而词法路多出来的几条邻居只是挤掉了别的候选。**改了一半的那条路，
+        # 在融合里是净负担。**
+        #
+        # 扩展完要截回 limit：不截的话邻居排在第 6 位之后，融合分是 1/(60+6)，
+        # 拿不到任何名次 —— 带进来等于没带，却让人觉得这件事做了。
+        hits = lx.neighbors(conn, hits)[:limit]
 
     release = {}
     if hits:

@@ -297,6 +297,28 @@ def main() -> int:
                   bool(beat), f"日志：{log_path}")
 
             # ---------- ④ 等一次真实 tick ----------
+            # ── 先把**别人的**僵尸 run 清掉，再等 tick ──────────────────────
+            # `max_concurrent_runs=1`，而收尾那段（见 finally）只取消**本轮自己造的** run。
+            # 于是上一个 DoD 被打断时留下的 STARTED/QUEUED 会一直占着那个唯一的并发位，
+            # 本次 tick 调度出的 run 就永远排在它后面 —— 症状出现在这里（「run 终态是 None」），
+            # 病因却在上一轮。2026-12-07 全量回归就是这么红的：⑧ 个遗留 run 排着队。
+            #
+            # 判据：**「等不到」和「坏了」必须能分开**。等之前先确认队列是空的，
+            # 否则这次等待测的是别人的残留，不是调度器。
+            zombies = db.execute(
+                "SELECT run_id, status FROM runs WHERE status IN ('STARTED', 'QUEUED')"
+                " AND create_timestamp <= %s",
+                (start,),
+            ).fetchall()
+            for rid, _st in zombies:
+                try:
+                    instance.report_run_canceled(instance.get_run_by_id(rid))
+                except Exception:  # noqa: BLE001 - 清僵尸失败不该盖住真正要测的东西
+                    pass
+            if zombies:
+                print(f"  [准备] 取消了 {len(zombies)} 个上一轮遗留的 STARTED/QUEUED run"
+                      f"（否则它们会占住唯一的并发位，让本次 run 永远排队）")
+
             print(f"\n④ 等一次 tick（cron={FAST_CRON}，最多 {TICK_TIMEOUT} 秒）")
 
             def latest_tick():
