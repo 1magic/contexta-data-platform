@@ -27,9 +27,16 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+# 本脚本走 TestClient 打的是**真接口**，产生的行和线上流量长得一模一样。
+# 不标来源的话，`origin='api'` 里会混进一堆 DoD 流量，而「线上 P95 / 覆盖率 / 成本」
+# 就被测试拉偏了 —— 偏偏那三个数看起来完全正常，没人会怀疑。
+# 所以：进这个脚本就先把来源钉死成 verify。
+os.environ["CONTEXTA_RECORD_ORIGIN"] = "verify"
 
 PLATFORM = Path(__file__).resolve().parents[1]
 CTX = PLATFORM.parent
@@ -293,13 +300,28 @@ def main() -> int:
     q_eval = "玻利维亚的食蚁兽迁徙路线是什么"   # 同一条，换个 trace 算评测流量
     r_eval = rag.answer(q_eval, top_k=5, trace_id=f"{TAG}_eval")
     bc.record(q_eval, r_eval, origin="eval", mode="hybrid", top_k=5)
-    sw_api = bc.sweep(origin="api")
+
+    # 这一组不能让「对照组为空」蒙混过关。如果扫的那个 origin 一行都没有，
+    # 「没捞到 eval 的」就是必然的 —— 恒真断言，等于没测。
+    # 所以先往 verify 里放一条**新的**拒答，让这次扫有活可干；
+    # 它被捞到，才证明扫描真的在跑；此时 eval 那条仍在外面，才证明是 origin 在筛。
+    q_live = "马达加斯加的指猴夜间活动规律"
+    r_live = rag.answer(q_live, top_k=5, trace_id=f"{TAG}_miss2")
+    bc.record(q_live, r_live, origin="verify", mode="hybrid", top_k=5)
+
+    sw_v = bc.sweep(origin="verify")
     with lx.pg_conn() as conn:
         n_eval_case = conn.execute(
             "SELECT count(*) FROM ops.bad_case WHERE trace_id = %s", (f"{TAG}_eval",)
         ).fetchone()[0]
-    check("origin='api' 的那次扫，没有把 origin='eval' 的拒答捞出来",
-          n_eval_case == 0, f"本次 api 扫新增 {sw_api['total']}，eval 那条待办 {n_eval_case} 行")
+        n_live_case = conn.execute(
+            "SELECT count(*) FROM ops.bad_case WHERE trace_id = %s", (f"{TAG}_miss2",)
+        ).fetchone()[0]
+    check("verify 这次扫真的在干活（新造的拒答被捞进来）",
+          n_live_case == 1 and sw_v["created"]["rule:refused"] >= 1,
+          f"本次 verify 扫新增 {sw_v['total']}，miss2 那条待办 {n_live_case} 行")
+    check("同一次扫里，origin='eval' 的拒答没被捞出来",
+          n_eval_case == 0, f"eval 那条待办 {n_eval_case} 行")
     sw_eval = bc.sweep(origin="eval")
     with lx.pg_conn() as conn:
         n_eval_case2 = conn.execute(
@@ -393,8 +415,8 @@ def main() -> int:
     check("响应里**不含** retrieved（内部证据不出门）",
           "retrieved" not in r.json())
     row_api = bc.get(tid_api)
-    check("接口层真的记了账（origin=api）",
-          row_api is not None and row_api["origin"] == "api",
+    check("接口层真的记了账，且 origin 跟着环境变量走（verify），不是写死 api",
+          row_api is not None and row_api["origin"] == "verify",
           (row_api or {}).get("origin", "<没记>"))
 
     r2 = c.post("/feedback", json={"trace_id": tid_api, "helpful": False, "note": "答非所问"})

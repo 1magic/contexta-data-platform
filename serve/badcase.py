@@ -251,6 +251,30 @@ def set_status(bad_case_id: str, status: str) -> bool:
         return cur.rowcount > 0
 
 
+def purge(origin: str) -> dict:
+    """删掉某个 origin 的全部台账。**只允许清非 api 的** ——
+
+    理由很硬：`origin='api'` 是线上流量，它是这个表存在的意义，删了就没法追。
+    `verify` / `eval` / `cli` 是测试与自测流量，它们该被标出来（否则 P95 被拉偏），
+    也该能被一键清掉（否则表会涨到没法看）。
+
+    这条限制不是「谨慎」，是**把「危险操作」变成「不可能的操作」**：
+    一个能删线上台账的按钮，迟早会被按下去，而按下去那一刻没有人会觉得危险 ——
+    因为它的名字看起来只是「清理」。
+    """
+    if origin == "api":
+        raise ValueError("拒绝清理 origin='api'（线上台账是证据，不是缓存）")
+    if origin not in ORIGINS:
+        raise ValueError(f"未知 origin={origin!r}")
+    with lx.pg_conn() as conn:
+        b = conn.execute("DELETE FROM ops.bad_case WHERE trace_id IN "
+                         "(SELECT trace_id FROM ops.chat_log WHERE origin = %s)",
+                         (origin,)).rowcount
+        c = conn.execute("DELETE FROM ops.chat_log WHERE origin = %s", (origin,)).rowcount
+        conn.commit()
+    return {"origin": origin, "chat_log_deleted": c, "bad_case_deleted": b}
+
+
 # ------------------------------------------------------------------ 回放
 
 
@@ -423,6 +447,9 @@ def main() -> int:  # pragma: no cover - CLI
     sub.add_parser("sweep", help="按规则扫一遍台账").add_argument(
         "--origin", default=None, choices=ORIGINS)
 
+    sub.add_parser("purge", help="清掉某个非 api 来源的台账（DoD 跑之前清）").add_argument(
+        "origin", choices=ORIGINS)
+
     p_rep = sub.add_parser("replay", help="用 trace_id 复现当次检索")
     p_rep.add_argument("trace_id")
 
@@ -451,6 +478,8 @@ def main() -> int:  # pragma: no cover - CLI
                           "citations": len(r.citations)}, ensure_ascii=False))
     elif args.cmd == "sweep":
         print(json.dumps(sweep(args.origin), ensure_ascii=False))
+    elif args.cmd == "purge":
+        print(json.dumps(purge(args.origin), ensure_ascii=False))
     elif args.cmd == "replay":
         print(json.dumps(replay(args.trace_id), ensure_ascii=False, indent=2))
     elif args.cmd == "capture":

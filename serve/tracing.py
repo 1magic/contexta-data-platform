@@ -33,16 +33,25 @@ OTel 的 trace_id 是 32 位十六进制（`4bf92f3577b34da6a3ce929d0e0e4736`）
 OTel 自己的 trace_id 同时存在。导出到 Tempo/Jaeger 之后按 attribute 检索即可，
 而日志里仍然是那个短的。**两个 id 各干各的活，比统一成一个谁都不好用要好。**
 
-## 现在 span 会被丢弃，这是实话
+## span 去哪了：默认丢弃，设一个环境变量就落地
 
-没装 exporter（要 grpc/protobuf 一大坨），也没有 collector 可发。
-所以 `setup()` 之后 span 会生成、父子关系会对、但**最后没人接收**。
+没设 `CONTEXTA_OTEL_EXPORT` 时，`setup()` 之后 span 会生成、父子关系会对、
+但**最后没人接收**（内存里组好、然后随进程消失）。这是默认值，不是故障。
 
-那这一层现在有什么用？把**结构**定下来：span 名字、边界、属性和父子关系。
-将来接 Tempo 只需要「装 exporter + 调一次 setup(endpoint=...)」，调用点一行不用改。
+要让它落地，加一个变量：
 
-反过来先写「等有 collector 再埋点」的后果：那时候要改的是 retrieve / validate / generate
-三个函数，而它们各自都有一批 DoD 断言钉着 —— 改它们的成本和风险比现在高一个量级。
+    CONTEXTA_OTEL_EXPORT=file     → 一行一条 JSONL 写进 CONTEXTA_OTEL_FILE（默认 /tmp/contexta_spans.jsonl）
+    CONTEXTA_OTEL_EXPORT=console  → 打到 stderr，适合肉眼盯一次请求
+    CONTEXTA_OTEL_EXPORT=otlp     → 发到 CONTEXTA_OTEL_ENDPOINT（默认 127.0.0.1:4318），需另装 exporter 包
+
+为什么默认不导出：本机没有 collector，开了也只是往不存在的端口发，
+而那种失败是静默的 —— 和「丢弃」在体感上没区别，却多了一层「我明明开了埋点」的错觉。
+
+那这一层的核心产出是什么？**结构**：span 名字、边界、属性和父子关系。
+将来接 Tempo 只需要换 exporter 取值，retrieve / validate / generate 三个函数一行不用改。
+
+反过来先写「等有 collector 再埋点」的后果：那时候要改的是这三个函数，
+而它们各自都有一批 DoD 断言钉着 —— 改它们的成本和风险比现在高一个量级。
 
 ## 观测不能成为单点故障
 
@@ -54,6 +63,7 @@ OTel 自己的 trace_id 同时存在。导出到 Tempo/Jaeger 之后按 attribut
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from contextlib import contextmanager
@@ -80,6 +90,80 @@ except Exception:  # pragma: no cover - contextvars 是 3.7+ 标准库，这里�
     _current_trace = None  # type: ignore[assignment]
 
 
+class _JsonlFileExporter:
+    """把 span 一行一条写进文件（JSONL）——**没装 collector 时的最小去处**。
+
+    为什么不直接装 OTLP exporter：本地没有 collector，装了就是往一个
+    不存在的端口发，失败还是静默的 —— 那和「span 被丢弃」在运维体感上没区别。
+    先让 span **落地**：这个文件能被 grep、能被 DoD 读、也能事后喂给任何工具。
+    「落在哪个文件」和「发到哪个后端」是两个决定，不该捆在一起做。
+    """
+
+    def __init__(self, path: str) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    def export(self, spans):
+        from opentelemetry.sdk.trace.export import SpanExportResult
+
+        try:
+            lines = []
+            for sp in spans:
+                ctx = sp.get_span_context()
+                parent = sp.parent
+                rec = {
+                    "name": sp.name,
+                    "trace_id": format(ctx.trace_id, "032x") if ctx else "",
+                    "span_id": format(ctx.span_id, "016x") if ctx else "",
+                    "parent_span_id": format(parent.span_id, "016x") if parent and parent.span_id else "",
+                    "status": sp.status.status_code.name if sp.status else "",
+                    "start_ns": sp.start_time,
+                    "end_ns": sp.end_time,
+                    "attributes": dict(sp.attributes or {}),
+                }
+                lines.append(json.dumps(rec, ensure_ascii=False))
+            with self.path.open("a", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+            return SpanExportResult.SUCCESS
+        except Exception:  # noqa: BLE001 - 导出失败不抛，交回处理器记账
+            return SpanExportResult.FAILURE
+
+    def shutdown(self) -> None:
+        return None
+
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        return True
+
+
+def _exporter_from_env():
+    """按 `CONTEXTA_OTEL_EXPORT` 造 exporter。不设 = 不导出（和之前的现状一致）。
+
+    这个开关存在的理由：**「不想导出」和「配置写错」是两件事**。
+    前者静默是应该的；后者静默会让人以为埋点坏了，然后去查错地方。
+    """
+    kind = (os.environ.get("CONTEXTA_OTEL_EXPORT") or "").strip().lower()
+    if kind in ("", "none", "off"):
+        return None
+    if kind == "console":
+        from opentelemetry.sdk.trace.export import ConsoleSpanExporter
+
+        return ConsoleSpanExporter()
+    if kind == "file":
+        return _JsonlFileExporter(
+            os.environ.get("CONTEXTA_OTEL_FILE", "/tmp/contexta_spans.jsonl"))
+    if kind == "otlp":
+        # 这一档依赖 opentelemetry-exporter-otlp，**故意不放进 dev 依赖**：
+        # 本地没有 collector 时装它只会多一个发不出去的依赖。
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+
+        return OTLPSpanExporter(
+            endpoint=os.environ.get("CONTEXTA_OTEL_ENDPOINT",
+                                    "http://127.0.0.1:4318/v1/traces"))
+    print(f"[warn] CONTEXTA_OTEL_EXPORT={kind!r} 不认识（可选 none/console/file/otlp），按不导出处理",
+          file=sys.stderr)
+    return None
+
+
 def setup(exporter=None, service_name: str | None = None) -> bool:
     """初始化 TracerProvider。**幂等** —— 重复调用不会叠加 provider。
 
@@ -104,6 +188,14 @@ def setup(exporter=None, service_name: str | None = None) -> bool:
         return False
 
     provider = TracerProvider(resource=Resource.create({"service.name": service_name or SERVICE_NAME}))
+    if exporter is None:
+        # 显式传进来的 exporter 优先（DoD 用 InMemory 抓 span）。
+        # 没传就看环境变量；这一步失败也不许上抛 —— 观测不能成为单点故障。
+        try:
+            exporter = _exporter_from_env()
+        except Exception as e:  # noqa: BLE001
+            print(f"[warn] 造 span exporter 失败，按不导出处理：{e}", file=sys.stderr)
+            exporter = None
     if exporter is not None:
         # 用 SimpleSpanProcessor 而不是 Batch：单机低频服务，批量带来的
         # 「进程退出时最后一批丢了」比省下的那点开销更麻烦。

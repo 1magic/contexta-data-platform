@@ -33,9 +33,10 @@
 | **发布控制面** | ✅ 成立 | manifest 不可变 + 指针 upsert（回滚 = 改指针，不改历史）。**缺评测证据时拒绝生成** —— 而这条现在就在生效：本项目还没有标注评测集，所以 `make release` 会一直拒。拒绝理由分十种（空报告 / 没过 / 红线缺项 / 跨仓不一致…），因为对应十种不同的处置。跨仓配对：`data_snapshot` 取 Nessie main **此刻**的 commit，与索引批次钉的值不等即拒。指针每请求现查，DoD 断言的是「改前改后两次响应不同」——只断言「是新值」的话，启动时读一次的实现也会绿 |
 | **向量索引** | ✅ 成立 | `vector(1024)` + HNSW（m=16 / ef_construction=64），与词法**同一个批次、同一个事务**。跨进程逐字节可复现（换 `PYTHONHASHSEED` 也一样 —— 用 `blake2b` 不用内置 `hash()`）；换编码器自动得到新批次、旧批次留作回滚；清空重灌后批次号与向量逐字节不变。**已知限制**：194 行时规划器不走 HNSW（顺序扫更快，这是对的），用 1 万条临时基准表证明该规模下会被选中：灌 1 万条 1.8 s / 建索引 14.5 s / 近邻查询 4.7 ms |
 | **评测 runner** | ⚠️ 机制成立，数字未成 | 一条命令跑完 API，三态判分：`hit` / `miss` / **`unlabeled` 不进任何分母**（把「没标锚点」当「没命中」算，指标会随「今天标了几条」漂，而那个数字看起来完全正常）。无答案类占比 < 10% 直接拒收（计划 C3）。落库时 `golden_set_size` 只数已标注，否则等于用没判分的题证明「我评过了」。**实测得很硬的一条**：两个库里都不存在的问题 → 词法拒答 100% / 向量拒答 **0%** / 融合 100%，与前面那道门槛互为证据。**没成的是数字本身**：6 条样本 4 条没填锚点，三个指标只有一个算得出来（`refusal_accuracy=1.0`），`top_k_hit_rate` / `citation_accuracy` 是 `null` 不是 `0` |
-| **埋点** | ⚠️ 结构成立，**span 现在没人接收** | `retrieve / validate / generate` 三段 span + `rag.answer` 根 + `http.request` 入口。**三条路径三种形状**：正常四段齐；拒答只有 `retrieve`（**没有 `generate`**，这是「没证据不调模型」的结构证据）；降级四段齐但 `generate` 上标 `llm.degraded=true` 且 status **不是 ERROR**（降级是设计好的第二条路，标 ERROR 会让告警天天响；真故障才标，m22 有对照用例）。业务 `trace_id` 16 位（给人）与 OTel 32 位（给系统）并存，前者挂在**每一个** span 上。没装 exporter 也没 collector → **span 生成后会被丢弃**，这一层现在只把结构定下来 |
+| **埋点** | ✅ 结构成立，span 能落地 | `retrieve / validate / generate` 三段 span + `rag.answer` 根 + `http.request` 入口。**三条路径三种形状**：正常四段齐；拒答只有 `retrieve`（**没有 `generate`**，这是「没证据不调模型」的结构证据）；降级四段齐但 `generate` 上标 `llm.degraded=true` 且 status **不是 ERROR**（降级是设计好的第二条路，标 ERROR 会让告警天天响；真故障才标，m22 有对照用例）。业务 `trace_id` 16 位（给人）与 OTel 32 位（给系统）并存，前者挂在**每一个** span 上。**span 现在有去处**：`CONTEXTA_OTEL_EXPORT=file|console|otlp`，默认仍是不导出（没有 collector，开了也只是往不存在的端口发，而那种失败静默）—— `file` 这一档不依赖新包，m22 第⑨组用干净子进程 + 对照组验「设了变量就落地、不设就不生成」。`/healthz` 的 `tracing` 改为三态（`off` / `on:discarded` / `on:file:…`）：`on` 本身不是答案 |
 | **回归门** | ⚠️ 机制成立，**现在返回 3** | `make gate` 拿上一版分数当基线，跌超阈值即 fail。三种结局必须分开：`pass` / `fail` / **`insufficient_evidence`**（没法比）—— 把第三种写成 pass 的后果不是当下的错，是长期的：基线一直 null、门禁天天绿，半年后所有人都以为「它在保护我们」，而它一次都没比过。**核心指标 `top_k_hit_rate` 不可比时整体不给 pass**（只看 `refusal_accuracy` 得出的 pass 一个字都没说检索质量，而大多数人只看颜色不看列名）。两个阈值缺一不可：`max_drop` 防跳水、`min_value` 防阴跌（只留前者，连续小幅下滑三个月后 95%→70% 全绿）。**现在的真结论是 3**：金标集 4/6 未标注，核心指标是 null —— 这是实话，不是故障 |
-| **请求台账** | ✅ 机制成立，流量未成 | `ops.chat_log`（append-only，一次问答一行）+ `ops.bad_case`（待办，可流转）。**核心是快照**：每次检索的 `chunk_id`+分数存进 `retrieval` jsonb，所以「用 trace_id 复现当次检索」不是再跑一遍，而是逐条比 —— 四种 verdict 指向四个不同的人（检索没变 / 确定性坏了 / 批次换了 / 语料里真没有）。回放只跑到 `retrieve()` 不重答，变量减到一个：索引。`origin` 必填无默认（评测 60 条 + DoD 20 条 + 线上 200 条混着算 P95 得到的是第四个数）。**没成的是流量**：`origin=api` 现在 n=1，这个项目还没有用户 —— 台账必须在出问题之前就在记，出事后再补的恰恰缺了出事那一刻 |
+| **上线清单** | ⚠️ 机制成立，**1 项阻断** | `make checklist`：五项都带**判据 + 证据 + 结论**，不接受「已确认」这种字 —— 一个写着「数据对账：已确认」的清单，读者分不出「真对过」「以为对过」「没对但不想被问」。三态 `ok / warn / blocked`，**warn 是「现在判断不了」，不是「差不多通过」**。现在的真实结论：2 通过 / 2 待定 / 1 阻断（评测证据 blocked —— 一份报告都没有，`make release` 会拒）。它**故意不进 `make verify`**：它现在必然有阻断项，一个天天红的 DoD 只会教育所有人「红是正常的」 |
+| **请求台账** | ✅ 机制成立，流量未成 | `ops.chat_log`（append-only，一次问答一行）+ `ops.bad_case`（待办，可流转）。**核心是快照**：每次检索的 `chunk_id`+分数存进 `retrieval` jsonb，所以「用 trace_id 复现当次检索」不是再跑一遍，而是逐条比 —— 四种 verdict 指向四个不同的人（检索没变 / 确定性坏了 / 批次换了 / 语料里真没有）。回放只跑到 `retrieve()` 不重答，变量减到一个：索引。`origin` 必填无默认（评测 60 条 + DoD 20 条 + 线上 200 条混着算 P95 得到的是第四个数）。**修掉了一条自己造的错**：DoD 走真接口，`_record()` 曾把 origin 写死 `api`，于是 33 行测试流量冒充线上流量、把 P95/覆盖率/成本一起拉偏且看起来完全正常。现在写入侧读 `CONTEXTA_RECORD_ORIGIN`（DoD 设成 `verify`），清理侧 `purge()` 硬拒 `api`，`make verify` 开头先清 verify。**没成的是流量**：`origin=api` 现在是 0 行 —— 这个项目还没有用户，而 0 比伪装成 33 更可信 |
 | **混合检索** | ✅ 成立 | RRF 融合（k=60，只看排名，分数不混用）。**向量路没有「没有」这个答案** —— 它永远返回 k 条，所以融合前每路要过相关度门槛（实测噪声上界 0.1326 / 真实下界 0.3078，门槛取 0.20；换编码器忘了重量，DoD 会红）。反事实：语料里不存在的概念 → 词法 0 条 / 向量 5 条 / **融合 0 条**，关掉门槛则 10 条。**未验**：计划的 `hybrid ≥ vector + 5pt` —— 语料是合成的、没有标注集，不假装能测 |
 | **RAG 骨架** | ✅ 成立 | 一条命中三种结局，各自可区分：**正常**五字段齐全（`release_id` 等于当前 ready 批次、`evidence_ids` 与 citations 逐条对齐）；**降级**（provider 挂了）摆原文 + 引用、`degraded:true` 而不是拒答；**拒答**三种原因分得开（`no_hits` / `unanchorable` / `anchor_check_unavailable`）。引用真能回溯：每条按 locator 字符区间截回原文与 `quote` 对齐。三段反事实：索引里塞一条锚点不存在的行 → 拒答（塞之前是 `no_hits`，说明不是碰巧）；Trino 指到不存在的端口 → fail-closed 而不是放行；同幂等键发两次 → 库里 1 行且 `executed_at` 逐字节相同。G1 门通：`chat → retrieve → generate → citations` 一条链，假数据也带引用 |
 | **编排** | ✅ 成立 | Dagster 把 raw → bronze → silver 串成依赖链：落了才触发、上游失败下游不跑、重跑不空转、传播只算一次。**每个源一条自己的链**（`raw_<source>`），可单独重跑 |
@@ -117,11 +118,13 @@ make ledger         # 三个新指标：make ledger [ORIGIN=api] [WINDOW=7 days]
 make badcases       # 还没处理的坏例（按严重度倒序）
 make sweep          # 按规则扫一遍台账捞坏例：make sweep [ORIGIN=api]（幂等，每天扫一次不会长重复行）
 make replay TID=xxx # 用 trace_id 复现当次检索，四种 verdict 见正文
+make purge-verify   # 清掉 verify 来源的台账（api 一律拒清：线上台账是证据，不是缓存）
 make verify-ledger  # DoD：快照带得住 / 回放真在比 / 捞取幂等 / 指标分母说得清 / 接口层真在记
 
 make gate           # 回归门：退出码 0 过 / 1 没过 / 2 配置坏 / 3 没法比（不能并到 0 里）
 make verify-gate    # DoD：坏配置≠没过 / 没法比是第三种状态 / 阴跌要拦 / 阈值真在起作用
-make verify-trace   # DoD：三段 span 结构 / 父子关系 / trace_id 全链路 / 降级≠ERROR / 无 SDK 退化
+make verify-trace   # DoD：三段 span 结构 / 父子关系 / trace_id 全链路 / 降级≠ERROR / 无 SDK 退化 / 导出真落地
+make checklist      # 上线清单：五项各带判据+证据+结论，退出码 2 = 有阻断项（现在就是）
 
 make orchestrate    # 跑一次编排链 raw → bronze → silver（落盘即触发，silver 由上游传播带下去）
 make dagster        # 起 Dagster UI（http://localhost:3000）：看 asset 图 / run 历史（自带 daemon）
@@ -2130,13 +2133,33 @@ UPDATE ops.chat_log
 而单价现在没有（mock 不调远端）。所以输出 `priced: false` + `null`。
 编一个 0 的后果是「本次评测花了 0 元」，而它看起来完全正常。
 
-### 现在只有 n=1，这是实话
+### 现在 `origin=api` 是 0 行，而这 0 比之前的 33 更可信
 
-`make ledger` 对 `origin=api` 的第一份数据是 `n=1`（就是 DoD 自己发的那一次）。
+上一版这里写的是「n=1，就是 DoD 自己发的那一次」。后来去查了一眼，实际是 **33 行** ——
+因为 DoD 走的是**真的 HTTP 接口**（`m14` 起真进程，`m20` / `m22` 用 TestClient），
+它们产生的记录和线上流量**长得一模一样**，而 `_record()` 当初把 `origin` 写死成了 `'api'`。
 
-这不是 bug，是**这个项目还没有用户**。台账的价值要等有流量之后才兑现，
-而它可以提前建好的理由只有一条：**它必须在出问题之前就在记** ——
-出事之后再补的台账，恰恰缺了出事那一刻的记录，而那是唯一想看的那条。
+这一条的坏处不在于数字错了，在于它**看起来完全正常**：`/ops/summary` 会给出一个
+漂亮的 P95、一个覆盖率、一个成本，全都来自测试流量。没人会怀疑一个正在变好的数字。
+
+修法分两半，缺一不可：
+
+- **写入侧**：`CONTEXTA_RECORD_ORIGIN` 环境变量决定 origin（默认 `api`，DoD 脚本在
+  import 之前设成 `verify`）。**每次记账现读**，不做模块级常量 —— 模块级常量会在
+  import 那一刻定住，之后再设就静默不生效。
+  用环境变量而不是请求头：请求头是客户端能伪造的，而这一列要回答的是「这条记录是真是假」。
+- **清理侧**：`bc.purge(origin)`，**硬拒 `api`**。一个能删线上台账的按钮迟早会被按下去，
+  而按下去那一刻没人在意 —— 因为它看起来只是「清理」。
+
+清理放在 `make verify` 的**最前面**（`purge-verify`），不是最后：
+跑挂了那一次的记录要留着给人看，下一次开工前才清掉。
+
+所以现在 `origin=api` 是 0 行。这不是 bug，是**这个项目还没有用户**；而且
+0 是此刻唯一诚实的数 —— 之前那个 33 是测试流量伪装的，比 0 更糟。
+
+台账的价值要等有流量之后才兑现，而它可以提前建好的理由只有一条：
+**它必须在出问题之前就在记** —— 出事之后再补的台账，恰恰缺了出事那一刻的记录，
+而那是唯一想看的那条。
 
 所以这一层和前面几层有个不同：B14/B15 的 DoD 是「清空重灌之后还一致」（验机制），
 这里是「昨天那条请求今天还查得到」（验时间）。**时间这一维只能靠等。**
@@ -2316,24 +2339,49 @@ OTel 的 trace_id 是 32 位 hex（`4bf92f3577b34da6a3ce929d0e0e4736`）。
 退化路径还有一条容易被忽略的要求：**业务 trace_id 仍然要能往下传**。
 不然没有 SDK 的环境里，深层调用的日志就对不上号了。`m22` 第⑦组专门验这条。
 
-### 现在 span 会被丢弃，这是实话
+### span 去哪了：默认丢弃，设一个变量就落地
 
-没装 exporter（要 grpc/protobuf 一大坨），也没有 collector 可发。
-`setup()` 之后 span 会生成、父子关系会对，但**最后没人接收**。
+之前这里是「span 一律被丢弃」。现在多了一条路，但**默认仍然是丢弃**，理由没变：
 
-那这一层现在有什么用？把**结构**定下来：span 名字、边界、属性、父子关系。
-将来接 Tempo 只需要「装 exporter + 调一次 `setup(endpoint=...)`」，调用点一行不用改。
+```bash
+CONTEXTA_OTEL_EXPORT=file      # 一行一条 JSONL，写进 CONTEXTA_OTEL_FILE（默认 /tmp/contexta_spans.jsonl）
+CONTEXTA_OTEL_EXPORT=console   # 打到 stderr，适合肉眼盯一次请求
+CONTEXTA_OTEL_EXPORT=otlp      # 发到 CONTEXTA_OTEL_ENDPOINT（默认 127.0.0.1:4318），要另装 exporter 包
+```
+
+不设变量的默认行为和以前一样：span 生成、父子关系对、然后随进程消失。
+
+为什么不默认开着：本机没有 collector，开了也只是往一个不存在的端口发，
+而那种失败是**静默的** —— 在体感上和「丢弃」没区别，却多了一层「我明明开了埋点」的错觉。
+先让 span 落到一个文件里，是被最低成本验过的那一步：那个文件能被 `grep`、能被 DoD 读、
+也能事后喂给任何工具。**「落在哪」和「发到哪」是两个决定**，不该捆在一起做。
+
+`file` 这一档不依赖任何新包，所以它进了 `m22` 的第⑨组：干净子进程 + 一对对照
+（设了变量文件里至少有 4 行；不设变量文件不生成）。对照那条是必须的 ——
+只验前者的话，「文件里有内容」可能只是上一轮的残留。
+
+### `/healthz` 里的 `tracing` 不是一个开关
+
+以前这里写的是 `tracing: on|off`，而 `on` 什么都不回答：装上了但没 exporter 时
+span 会被丢弃，**那种状态和「正常埋点」在外部观察上完全一样 —— 都是「看不到 span」**。
+所以现在是三种说法：
+
+| 值 | 意思 | 处置 |
+|---|---|---|
+| `off` | SDK 没装 / provider 没起 | 装依赖，或接受这台机器不埋点 |
+| `on:discarded` | 装上了，但没导出器 | 加 `CONTEXTA_OTEL_EXPORT`，否则 span 白生成 |
+| `on:file:/tmp/...` | 落在哪个文件 | 直接去看那个文件 |
+
+`m22` 有一条断言把它钉在 `on:discarded` 上（本进程用的是 InMemory 抓 span，
+没有 export 变量），这样「把三态改回 `on`」会红。
 
 反过来说，等有 collector 再埋点的代价：那时候要改的是 `retrieve` / `validate` / `generate`
 三个函数，而它们各自都有一批 DoD 断言钉着 —— 改它们的成本和风险比现在高一个量级。
 
-`/healthz` 里有一行 `tracing: on|off`。没有这一行，运维要靠猜「到底有没有埋点」——
-而「日志里没看到 span」和「根本没装 SDK」在症状上一模一样。
-
 ---
 
 
-## 五十九个坑（都踩过了，别再踩第二遍）
+## 六十一个坑（都踩过了，别再踩第二遍）
 
 
 ### 坑 1：`Cannot obtain metadata` —— 真因在 Nessie，不在 Trino
@@ -3358,6 +3406,49 @@ check("**答了且有引用**的那条没有被误捞（规则是真的在筛，
 
 三条串起来是同一句话：**断言的形状对，不等于它在验我以为的那个东西。**
 
+### 坑 60：DoD 的流量冒充线上流量 —— 指标会在「看起来正常」里烂掉
+
+`serve/api.py` 的 `_record()` 最初写的是 `bc.record(..., origin="api", ...)`。
+理由看起来很充分：这个接口就是线上接口，来的当然是线上流量。
+
+问题在于 DoD 走的是**同一个接口**。`m14` 起真进程发真 HTTP，`m20` / `m22` 用 TestClient
+打真实端点 —— 于是 `ops.chat_log` 里攒了 **33 行 `origin='api'`**，全是一条都没服务过用户
+的测试流量。
+
+它的坏处不是「数字错了」，是**它看起来完全正常**：`/ops/summary` 会给出一个漂亮的 P95、
+一个覆盖率、一个成本。而这三个数正是 C8 存在的全部理由。**没有人会去查一个正在变好的数字。**
+
+这一条和坑 54 是同族但不同种：坑 54 是 DoD **造数据**把下一个断言搞红（吵，能被发现）；
+这一条是 DoD **造指标**把仪表盘搞好（静，发现不了）。**安静的错比吵的错贵。**
+
+修法是两半，缺一不可：
+
+- 写入侧给一个开关（`CONTEXTA_RECORD_ORIGIN`），DoD 在 import 之前设成 `verify`；
+  **每次现读环境变量**，不做模块级常量 —— 模块级值在 import 那一刻定住，
+  之后再设就静默不生效，而那种失效长得和「设了但没用」一模一样。
+- 清理侧给一个 `purge(origin)`，**硬拒 `api`**。能删线上台账的按钮迟早会被按下去，
+  而那一刻没人在意，因为它看起来只是「清理」。
+
+判据一句话：**一个指标，先问「它的分母里有没有我自己造的样本」。**
+
+### 坑 61：`tracing: on` 不是答案 —— 装了 exporter 才是
+
+`/healthz` 里本来写 `"tracing": "on" if TRACING_ON else "off"`。它回答的是
+「埋点初始化了没有」，而运维真正要问的是「**我为什么看不到 span**」。
+
+这两件事之间有第三种状态：SDK 装了、span 生成了、父子关系也对，但**没挂 exporter**，
+于是全部随进程消失。它在外部观察上和「正常埋点」完全一致 —— 都是「看不到 span」。
+把它也报成 `on`，等于告诉值班的人「埋点没问题，去别处查」。
+
+所以改成三态：`off` / `on:discarded` / `on:file:/tmp/…`。「discarded」这个词难听是故意的：
+它是唯一一个会让人立刻想去做点什么的词。
+
+这和回归门那条是同一个判断（ADR 0008-D1）：**「没法判断」和「判断为没问题」
+必须能被分开读到**，否则第二个会静默地吃掉第一个。
+
+顺带一条：`m22` 第⑨组的对照是必需的。只验「设了变量 → 文件里有 span」，
+「文件里有内容」可能来自上一轮的残留 —— 那种绿是上一轮的功劳。
+
 ---
 
 
@@ -3401,7 +3492,12 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 │   │   ├── idempotency.py          # 抢-执行-回填：唯一约束问题，不是日志问题
 │   │   ├── tools.py                # 只读工具（P1 只注册 get_ticket），白名单字段 + 不返 PII
 │   │   ├── release.py              # 发布控制面：manifest 生成（拒绝优先）+ 指针切换
-│   │   └── api.py                  # FastAPI：healthz / release/current / rag/* / copilot / tool
+│   │   ├── evaluate.py             # 评测 runner：三态判分、未标注不进分母、落库可被 release 引用
+│   │   ├── eval_gate.py            # 回归门：pass / fail / insufficient_evidence，核心指标不可比不给 pass
+│   │   ├── badcase.py              # 请求台账 + 坏例回捞：快照、回放、规则捞取、三个指标、purge
+│   │   ├── tracing.py              # 埋点：三段 span + trace_id 全链路；exporter 由环境变量选
+│   │   ├── checklist.py            # 上线清单：五项各带判据 + 证据 + 结论，三态 ok/warn/blocked
+│   │   └── api.py                  # FastAPI：healthz / release/current / rag/* / copilot / tool / feedback / replay / ops
 │   ├── orchestration/              # 编排层：Dagster asset 定义
 │   │   ├── dagster.yaml            # DAGSTER_HOME 的唯一一份配置：run storage = PG + 并发 1
 │   │   ├── workspace.yaml          # daemon 靠它找到代码位置（缺了会静默什么都不做）
@@ -3585,15 +3681,21 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     **数字还没成**：6 条样本 4 条没填锚点，三个指标只有一个算得出来。
 23. ~~**请求台账 + 坏例回捞（C8 / C10）**~~ —— **已做（2026-12-04）**：`ops.{chat_log,bad_case}`（0011）+ `serve/badcase.py`。
     核心是 `retrieval` 快照：回放不是「再答一遍」，而是把 chunk_id 序列逐条比，变量减到一个（索引）。
-    三个新指标（P95 / 覆盖率 / 成本）的取数源就是它。**流量还没成**：`origin=api` 现在 n=1。
+    三个新指标（P95 / 覆盖率 / 成本）的取数源就是它。**流量还没成**：`origin=api` 现在 0 行（之前那 33 行是 DoD 流量冒充的，已改标 verify 并清理，见坑 60）。
 24. ~~**回归门（C11）**~~ —— **已做（2026-12-04）**：`serve/eval_gate.py` + `data-model/evals/gate.yaml`。
     **`make gate` 现在返回 3**（没法比）—— 因为金标集没标注，核心指标是 null。
     按 ADR 0008-D2，「核心指标不可比」时不降级成 pass。这是实话，不是故障。
-25. ~~**埋点（C9）**~~ —— **已做（2026-12-04）**：`serve/tracing.py` + `verify/m22_trace_spans.py`。
-    三段 span 结构成立，业务 trace_id 与 OTel trace_id 并存。
-    **span 现在会被丢弃**（没装 exporter、没有 collector），这一层目前只把结构定下来。
+25. ~~**埋点（C9）**~~ —— **已做**（结构 2026-12-04 / 去处 2026-12-07）：`serve/tracing.py` + `verify/m22_trace_spans.py`。三段 span 结构成立，业务 trace_id 与 OTel trace_id 并存。
+    **span 现在有去处了**：`CONTEXTA_OTEL_EXPORT=file|console|otlp`，默认仍不导出（没 collector，开了也是静默失败）。`file` 不依赖新包，m22 ⑨ 用干净子进程 + 对照组验。
+    `/healthz` 的 `tracing` 改成三态 `off / on:discarded / on:file:…` —— `on` 本身不是答案（坑 61）。
 26. **P2 剩下的三件，都不是「再写点代码」能推进的**：
     **B13（rerank 对比）/ B16（错误码 top5 ≥90%）** 等人标注 —— 没有金标集，任何 rerank 的
     「提升了 X%」都是噪声；**C6（CI 双流水线）** 要 GitHub Actions 真跑一次才算验过，
     本地写完只能保证 YAML 语法对；**C7（`make gate g1`）** 和现在的 `make verify` 高度重叠，
     做之前要先想清楚它到底多提供什么。
+27. ~~**上线检查清单（C13）**~~ —— **已做（2026-12-07）**：`serve/checklist.py` + `make checklist`。
+    五项各带判据/证据/结论，三态 ok / warn / blocked；现在真实结论 2 通过 / 2 待定 / 1 阻断。
+    **故意不进 `make verify`**：它必然有阻断项，天天红的 DoD 会教育所有人「红是正常的」。
+28. **C13 还欠一小步**：清单的每一项都连真库/真文件，所以它很难被「造输入」的 DoD 验 —— 
+    现在只能靠人跑一遍看输出合不合理。要真验，得把 `check_*` 拆成「取数」和「判定」两层，
+    判定层可以纯函数化（像 `eval_gate.compare()` 那样）。这一步没做，记在这里。

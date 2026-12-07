@@ -25,7 +25,11 @@ C9 的 DoD 是「一次请求能看到三段 span，trace_id 从入口贯穿到 
 
 from __future__ import annotations
 
+import json
+import os
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 PLATFORM = Path(__file__).resolve().parents[1]
@@ -33,6 +37,10 @@ CTX = PLATFORM.parent
 for p in (str(PLATFORM), str(CTX / "data-model")):
     if p not in sys.path:
         sys.path.insert(0, p)
+
+# 打的是真接口 → 台账会真的记一行。不标来源的话这批流量会冒充线上流量，
+# 把 `/ops/summary` 的 P95 和成本一起拉偏，而它看起来完全正常。
+os.environ["CONTEXTA_RECORD_ORIGIN"] = "verify"
 
 # ⚠ 顺序有讲究：**必须在 import serve.api 之前** setup 带 InMemory exporter 的 provider。
 # serve.api 在模块加载时会调一次 tracing.setup()（幂等），那次会把全局 provider 设成
@@ -262,6 +270,90 @@ def main() -> int:
     check("/healthz 产生 http.request span", "http.request" in [s.name for s in spans()])
     check("/healthz **没有** rag.answer span（结构跟着路径走，不是造出来的）",
           "rag.answer" not in [s.name for s in spans()])
+    # `on` 不是一个答案：装上了但没有 exporter 时 span 会被丢弃，
+    # 而那种状态在外部观察上和「正常埋点」完全一样 —— 都是「看不到 span」。
+    tstate = c.get("/healthz").json().get("tracing")
+    expect = "on:discarded" if tracing.get_tracer() is not None else "off"
+    check("healthz 说得清 span 去哪（on:discarded ≠ on:file:…）", tstate == expect,
+          f"{tstate!r} vs {expect!r}")
+
+    # ── ⑨ 导出去处：span 不是只能待在内存里 ───────────────────────────
+    #
+    # 这一组必须是**干净子进程**：OTel 的全局 provider 一个进程只设一次，
+    # 本进程早就被 InMemory 抓走了，在这里改环境变量不会生效 ——
+    # 而在本进程里「验证失败」会看起来像「exporter 坏了」，实际是「测法错了」。
+    #
+    # 还要一对对照组：设了变量 → 文件里有；不设 → 文件不生成。
+    # 只验前者的话，「文件里有内容」可能来自上一次跑的残留。
+    print("\n⑨ 导出去处：CONTEXTA_OTEL_EXPORT=file 时 span 真的落地（干净子进程）")
+    script = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(PLATFORM)!r})\n"
+        "from serve import tracing, rag\n"
+        "assert tracing.setup() is True\n"
+        "r = rag.answer('E-1042 是什么错误', top_k=3)\n"
+        "print(r.trace_id)\n"
+    )
+
+    def run_export(p, use_env: bool) -> tuple[subprocess.CompletedProcess, list[dict]]:
+        if p.exists():
+            p.unlink()
+        env = dict(os.environ)
+        env.pop("CONTEXTA_OTEL_EXPORT", None)
+        env.pop("CONTEXTA_OTEL_FILE", None)
+        if use_env:
+            env["CONTEXTA_OTEL_EXPORT"] = "file"
+            env["CONTEXTA_OTEL_FILE"] = str(p)
+        cp = subprocess.run([sys.executable, "-c", script], cwd=str(PLATFORM),
+                            env=env, capture_output=True, text=True)
+        recs = []
+        if p.exists():
+            for line in p.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    recs.append(json.loads(line))
+        return cp, recs
+
+    span_file = Path(tempfile.gettempdir()) / f"ctx_spans_m22_{os.getpid()}.jsonl"
+    cp_on, recs_on = run_export(span_file, use_env=True)
+    cp_off, recs_off = run_export(Path(str(span_file) + ".off"), use_env=False)
+
+    check("子进程正常跑完（导出不能把业务搞挂）",
+          cp_on.returncode == 0, (cp_on.stderr or "")[-300:])
+    check("设了 CONTEXTA_OTEL_EXPORT=file → span 写进文件",
+          len(recs_on) >= 4, f"{len(recs_on)} 行；stderr={cp_on.stderr[-200:]}")
+    check("对照：不设变量 → 文件不生成（否则上面那条可能只是上一轮残留）",
+          recs_off == [], f"{len(recs_off)} 行")
+
+    biz = [r for r in recs_on if r.get("name") != "http.request"]
+    check("落地的每条 span 都带业务 trace_id（导出后能按它检索）",
+          bool(biz) and all(r.get("attributes", {}).get(tracing.TRACE_ID_ATTR) for r in biz),
+          str([r.get("attributes", {}).get(tracing.TRACE_ID_ATTR) for r in biz])[:200])
+    check("落地的业务 trace_id 与 rag.answer 打印的那个是同一个",
+          bool(biz) and {r["attributes"][tracing.TRACE_ID_ATTR] for r in biz}
+          == {cp_on.stdout.strip().splitlines()[-1]},
+          f"文件={sorted({r.get('attributes', {}).get(tracing.TRACE_ID_ATTR) for r in biz})} "
+          f"stdout={cp_on.stdout.strip().splitlines()[-1:]}")
+    by_span = {r["span_id"]: r for r in recs_on if r.get("span_id")}
+    parent_of = {r["span_id"]: r.get("parent_span_id", "") for r in recs_on if r.get("span_id")}
+    root = next((r for r in recs_on if r.get("name") == "rag.answer"), None)
+
+    def is_desc(rec: dict, anc: dict) -> bool:
+        cur, seen = rec, 0
+        while cur and parent_of.get(cur["span_id"]) and seen < 64:
+            up = by_span.get(parent_of[cur["span_id"]])
+            if up is None:
+                return False
+            if up["span_id"] == anc["span_id"]:
+                return True
+            cur, seen = up, seen + 1
+        return False
+
+    kids = [r for r in biz if root and r.get("name") in ("retrieve", "validate", "generate")]
+    check("落地后父子关系还在（三段都在 rag.answer 下面）",
+          bool(root) and len(kids) == 3 and all(is_desc(k, root) for k in kids),
+          f"root={root.get('name') if root else None} kids={[k.get('name') for k in kids]}")
+    span_file.unlink(missing_ok=True)
+    Path(str(span_file) + ".off").unlink(missing_ok=True)
 
     total = len(results)
     passed = sum(1 for _, ok, _ in results if ok)

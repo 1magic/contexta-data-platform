@@ -22,6 +22,7 @@ search 挂了是索引问题，answer 拒答是数据问题，chat 挂了是会�
 
 from __future__ import annotations
 
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -170,8 +171,22 @@ def healthz():
         "published_release_id": _published_release_id(),
         # 埋点状态（C9）。**没有这一行，运维要靠猜「到底有没有埋点」** ——
         # 而「日志里没看到 span」和「根本没装 SDK」在症状上一模一样。
-        "tracing": "on" if TRACING_ON else "off",
+        # 「on」本身还不够：装上了但没 exporter 时 span 会被丢弃，
+        # 那种状态和「正常埋点」在外部观察上同样是「看不到 span」。所以连去处一起说。
+        "tracing": _tracing_state(),
     }
+
+
+def _tracing_state() -> str:
+    """`off` / `on:discarded` / `on:<去处>`。三种说法对应三种处置，不该合成一个 `on`。"""
+    if not TRACING_ON:
+        return "off"
+    kind = (os.environ.get("CONTEXTA_OTEL_EXPORT") or "").strip().lower()
+    if kind in ("", "none", "off"):
+        return "on:discarded"
+    if kind == "file":
+        return f"on:file:{os.environ.get('CONTEXTA_OTEL_FILE', '/tmp/contexta_spans.jsonl')}"
+    return f"on:{kind}"
 
 
 def _published_release_id() -> str:
@@ -304,6 +319,17 @@ def ops_summary(origin: str = "api", window: str = "7 days"):
     return bc.summary(origin=origin, window=window)
 
 
+# 台账的来源。默认 api；DoD 起服务时设成 verify。
+#
+# 为什么需要这个开关：DoD 走的是**真的 HTTP 接口**（m14 起真进程、m20/m22 用 TestClient），
+# 它们产生的记录和线上流量长得一模一样。不区分的话，`ops.chat_log` 里会混进
+# 几十条测试流量，而「线上 P95」这个数就被测试拉偏了 —— 偏偏它看起来完全正常。
+#
+# 不用请求头传：那是客户端能伪造的东西，而这一列要回答的是「这条记录是真是假」。
+# 每次记账现读环境变量（不是模块级常量）：DoD 有时在同一进程里 import 本模块，
+# 模块级常量会在 import 那一刻定住，之后再设就不生效 —— 而那种失效是静默的。
+
+
 def _record(question: str, result, top_k: int, mode: str | None) -> None:
     """写台账。**失败不上抛** —— 观测坏掉不该让请求坏掉。
 
@@ -311,8 +337,11 @@ def _record(question: str, result, top_k: int, mode: str | None) -> None:
     会一直到某天有人想查历史才发现，而那时历史已经断了一个月。
     这是观测类代码的通用形状：**不影响主流程，但不许静默**。
     """
+    origin = os.environ.get("CONTEXTA_RECORD_ORIGIN", "api")
+    if origin not in bc.ORIGINS:
+        origin = "api"
     try:
-        bc.record(question, result, origin="api",
+        bc.record(question, result, origin=origin,
                   mode=(mode or rag.DEFAULT_MODE), top_k=top_k)
     except Exception as e:  # noqa: BLE001
         print(f"[warn] chat_log 写入失败 trace_id={getattr(result, 'trace_id', '?')}: "

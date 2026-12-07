@@ -114,6 +114,9 @@ class ApiServer:
         env["CONTEXTA_API_PORT"] = str(API_PORT)
         env["CONTEXTA_TRACE_LOG"] = str(TRACE_LOG)
         env["CONTEXTA_API_LOG"] = "warning"
+        # DoD 起的是**真进程**，走的也是真 HTTP 接口 —— 不标来源的话，
+        # 这批流量会以 origin='api' 混进线上台账，把 P95 和成本一起拉偏。
+        env["CONTEXTA_RECORD_ORIGIN"] = "verify"
         if TRACE_LOG.exists():
             TRACE_LOG.unlink()
         self.proc = subprocess.Popen(

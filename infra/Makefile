@@ -234,6 +234,12 @@ replay:          ## 回放一次检索：make replay TID=<trace_id>
 sweep:           ## 按规则扫一遍台账捞坏例：make sweep [ORIGIN=api]
 	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.badcase sweep $(if $(ORIGIN),--origin $(ORIGIN),)
 
+## 清非 api 来源的台账。**在 verify 之前清，不在之后清** ——
+## 跑挂了的那一次的记录要留着给人看，下一次开工前才清掉。
+## api 一律拒清（`purge()` 里硬拒）：线上台账是证据，不是缓存。
+purge-verify:    ## 清掉 verify 来源的台账（api 拒清）
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.badcase purge $(or $(ORIGIN),verify)
+
 ## ── 评测（手动跑，不进 make verify）──────────────────────────────────
 ## verify-eval 验的是「判分机制对不对」，这里跑的是「这一版到底答得怎么样」。
 ## 两者会一起变绿：把 runner 写错和把系统改坏，都可能让 verify 过而分数掉 ——
@@ -256,6 +262,17 @@ release-current: ## 看服务此刻认为自己在跑哪一版
 release-switch:  ## 切换/回滚到某一版：make release-switch REL=rel_xxx BY=你的名字
 	@test -n "$(REL)" || (echo "用法：make release-switch REL=rel_xxx [BY=名字]"; exit 2)
 	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.release switch $(REL) --by "$${BY:-$$USER}"
+
+## ── 上线检查清单（C13，手动跑，不进 make verify）──────────────────────
+## 不进 make verify 的理由不是「还没写完」，是**它现在必然有 blocked 项**
+## （没有标注过的评测集 → release 一定会拒）。一个天天红的 DoD 会教育所有人
+## 「红是正常的」，那时它保护的不再是质量，只是习惯。
+## 它该在「准备上线」时跑，而不是在「每次改代码」时跑。
+##
+## 退出码 2 = 有阻断项，不是脚本坏了 —— 所以 make 会打 Error 2，这是它该有的样子。
+
+checklist:       ## 上线检查清单：每项都带判据与证据，三态 ok / warn / blocked
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.checklist $(if $(JSON),--json,)
 
 dagster-home:    ## 准备 DAGSTER_HOME：把 dagster.yaml / workspace.yaml 软链进去（幂等，不覆盖本地运行态）
 	@mkdir -p $(DAGSTER_HOME)
@@ -342,7 +359,7 @@ verify-daemon:   ## DoD：常驻真常驻（容器在跑/kill 后自己回来/�
 race-probe:      ## 取证（不是 DoD）：多个 plan 同时跑会怎样；跑在 state 克隆库上，不碰真库
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/race_probe.py
 
-verify: verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid verify-rebuild verify-release verify-eval verify-ledger verify-gate verify-trace verify-rag verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 二十六项 DoD 都跑
+verify: purge-verify verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid verify-rebuild verify-release verify-eval verify-ledger verify-gate verify-trace verify-rag verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 二十六项 DoD 都跑
 
 tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
 	@test -n "$(NAME)" || { echo "用法：make tag NAME=release_2026_12_03"; exit 1; }
