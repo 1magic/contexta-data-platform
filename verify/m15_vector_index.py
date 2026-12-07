@@ -60,7 +60,14 @@ from serve.embedding import EMBEDDING_DIM, HashEmbedder, get_embedder  # noqa: E
 
 BENCH_ROWS = 10_000
 
+# 「这一组跑没跑」必须和「跑过了没红」分开记。
+# ⑨ 灌 1 万条 + 建 HNSW 是整个 DoD 里最贵的一步（占了本项的大半时间），
+# 而它要的号**不会因为代码改动而变** —— 日常改代码时跳过它没有任何信息损失，
+# 夜间全量再跑一次拿基线。但跳过**绝不能被读成通过**：结尾小计里要单列。
+SLOW = bool(os.environ.get("SLOW"))
+
 results: list[tuple[str, bool, str]] = []
+skipped: list[str] = []
 
 
 def check(label: str, ok: bool, detail: str = "") -> bool:
@@ -587,13 +594,22 @@ def main() -> int:
     ok_search = group_search()
     group_rebuild()
     group_model_switch()
-    group_capacity()
+    if SLOW:
+        group_capacity()
+    else:
+        # 跳过时说清楚「跳的是什么、怎么补回来」，而不是让这一组凭空消失 ——
+        # 小计里也不会变，靠结尾那行「跳过 N 组」交代。
+        print(f"\n⑨ 容量基线 —— **跳过**（灌 {BENCH_ROWS} 条要建 HNSW，是这个 DoD 最贵的一步；"
+              f"要跑就 SLOW=1 make verify-vector）")
+        skipped.append(f"⑨ 容量基线（{BENCH_ROWS} 条基准，SLOW=1 才跑）")
     group_permissions()
 
     total = len(results)
     passed = sum(1 for _, ok, _ in results if ok)
     print("\n" + "=" * 78)
-    print(f"{passed}/{total} 通过")
+    print(f"{passed}/{total} 通过" + (f"（另有 {len(skipped)} 组**未跑**，不是通过）" if skipped else ""))
+    for s in skipped:
+        print(f"  未跑：{s}")
     if passed != total:
         print("\n未通过：")
         for label, ok, detail in results:

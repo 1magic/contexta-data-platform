@@ -190,10 +190,10 @@ verify-rag:      ## DoD：RAG 骨架（五字段非空 / 引用可回溯 / 无�
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m14_rag_g1.py
 
 verify-vector:   ## DoD：向量索引（维度/HNSW 参数 / 两路对齐 / 跨进程确定性 / 换模型=新批次 / 1 万条基线）
-	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m15_vector_index.py
+	@$(WITH_ENV) $(if $(DOD_FULL),SLOW=1,) $(PY) $(PLATFORM)/verify/m15_vector_index.py
 
 verify-hybrid:   ## DoD：RRF 融合（不凭空造 / 两路都中优先 / 噪声门槛 / 顺序无关 / 门槛依据）
-	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m16_hybrid_rrf.py
+	@$(WITH_ENV) $(if $(DOD_FULL),EVAL=1,) $(PY) $(PLATFORM)/verify/m16_hybrid_rrf.py
 
 verify-rebuild:  ## DoD：索引可重建（真清空 idx.* 再重灌，检索结果必须逐条一致 —— B14）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m17_rebuild_index.py
@@ -438,7 +438,30 @@ verify-daemon:   ## DoD：常驻真常驻（容器在跑/kill 后自己回来/�
 race-probe:      ## 取证（不是 DoD）：多个 plan 同时跑会怎样；跑在 state 克隆库上，不碰真库
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/race_probe.py
 
-verify: purge-verify prune-verify verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid verify-rebuild verify-release verify-eval verify-ledger verify-gate verify-trace verify-labelkit verify-retire verify-rollback verify-recycle verify-rag verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 三十项 DoD 都跑
+## ── 回归：全量 / 日常两档 ──────────────────────────────────────────────
+## 全量三十项里有三笔开销**改了代码也不会变**：等真实 cron tick（m10，最多 180s）、
+## 真清空重建索引（m17）、灌 1 万条建 HNSW（m15 ⑨）。日常改代码只需要知道
+## 「我碰的那层坏没坏」，所以拆两档：
+##   · make verify-quick —— 服务层十几项，分钟级，改完就敲
+##   · make verify       —— 全量三十项，含上面三笔慢账，收工/夜间跑
+## 两条都不是「宽松版 / 严格版」：quick 少的项在最后一行**报出名字**，不假装全绿。
+QUICK = purge-verify prune-verify verify-parse verify-anchor verify-index \
+        verify-vector verify-hybrid verify-rag verify-eval verify-gate \
+        verify-trace verify-labelkit verify-retire verify-state
+
+VERIFY_ALL = purge-verify prune-verify verify-pg verify-raw verify-ingest verify-bronze \
+             verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid \
+             verify-rebuild verify-release verify-eval verify-ledger verify-gate verify-trace \
+             verify-labelkit verify-retire verify-rollback verify-recycle verify-rag \
+             verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state \
+             verify-run-storage verify-schedule verify-retry-alert verify-daemon
+
+verify:          ## 三十项 DoD 都跑（含 SLOW=1 / EVAL=1 两笔慢账）
+	@$(MAKE) --no-print-directory DOD_FULL=1 $(VERIFY_ALL)
+
+verify-quick:    ## 日常回归：服务层十几项（跳过 dagster 四兄弟 / 全量重建 / 1 万条基准）
+	@echo "── quick：$(words $(QUICK)) 项；未跑的见上面 VERIFY_ALL 的差集（make verify 跑全量）──"
+	@$(MAKE) --no-print-directory $(QUICK)
 
 tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
 	@test -n "$(NAME)" || { echo "用法：make tag NAME=release_2026_12_03"; exit 1; }

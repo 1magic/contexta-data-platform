@@ -61,6 +61,7 @@ API_PORT = int(os.environ.get("CONTEXTA_VERIFY_RRF_PORT", "8767"))
 API_BASE = f"http://127.0.0.1:{API_PORT}"
 
 results: list[tuple[str, bool, str]] = []
+skipped: list[str] = []
 
 
 def check(label: str, ok: bool, detail: str = "") -> bool:
@@ -455,13 +456,24 @@ def main() -> int:
         return 3
     group_cutoff_evidence()
     group_real_corpus()
-    group_5pt_claim()
+    if os.environ.get("EVAL"):
+        group_5pt_claim()
+    else:
+        # 这一组要跑 41 条 × 3 路 = 123 次真实问答，而 `make verify-eval` 跑的是
+        # **同一份金标集、同样三路** —— 默认不重复算第二遍。
+        # 但它测的东西（5pt 承诺成不成立）只有这里会打印，所以跳过时必须留痕：
+        # 既打印出来，也进结尾的「未跑」账，不靠「小计没变」蒙混。
+        print("\n⑦ `hybrid ≥ vector + 5pt` —— **跳过**（要跑 41×3 次问答，和 verify-eval 同源；"
+              "EVAL=1 make verify-hybrid 才跑）")
+        skipped.append("⑦ 5pt 承诺的三路评测（EVAL=1 才跑，结论已知为 −15.2pt）")
     group_api_modes()
 
     total = len(results)
     passed = sum(1 for _, ok, _ in results if ok)
     print("\n" + "=" * 78)
-    print(f"{passed}/{total} 通过")
+    print(f"{passed}/{total} 通过" + (f"（另有 {len(skipped)} 组**未跑**，不是通过）" if skipped else ""))
+    for s in skipped:
+        print(f"  未跑：{s}")
     if passed != total:
         print("\n未通过：")
         for label, ok, detail in results:

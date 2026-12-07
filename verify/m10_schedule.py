@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -63,6 +64,66 @@ if str(PLATFORM) not in sys.path:
 SCHEDULE_NAME = "ingest_all_hourly"
 JOB_NAME = "ingest_all"
 EXPECTED_CRON = "0 * * * *"
+
+# 宿主机上「不该还活着」的 dagster 进程。两个都要扫：
+#   · `dagster-daemon run` —— 它会按 cron 排队新 run，也会发 daemon 心跳；
+#   · `dagster api grpc ...` —— daemon 拉起的 code server（**孙进程**），
+#     terminate 父进程带不走它，它会继续发心跳。
+PID_PATTERNS = ("dagster-daemon run", "dagster api grpc")
+
+
+def stray_dagster_pids() -> list[int]:
+    """返回宿主机上残留的 dagster 进程。容器里的看不见，也不该杀。"""
+    pids: set[int] = set()
+    for pat in PID_PATTERNS:
+        try:
+            out = subprocess.run(
+                ["pgrep", "-f", pat], capture_output=True, text=True, timeout=15
+            )
+        except (OSError, subprocess.SubprocessError):  # pragma: no cover - 平台无关兜底
+            continue
+        for tok in out.stdout.split():
+            try:
+                pids.add(int(tok))
+            except ValueError:
+                pass
+    return sorted(p for p in pids if p != os.getpid())
+
+
+def reap_stray_dagster(tag: str) -> int:
+    """杀掉残留进程，返回杀掉的个数。
+
+    为什么必须有这一步：本脚本在 finally 里 kill 自己起的那个进程**组**，但有两个漏洞 ——
+    ① 脚本被外部打断（超时被杀 / Ctrl-C / 上一处失败先退出）时 finally 不一定跑到；
+    ② 历史上 Popen 没开 `start_new_session`，daemon 拉起的 code server 不在同一组里。
+    留下的残留会干两件坏事：继续发 daemon 心跳（新 daemon 起来就报
+    「Another SCHEDULER daemon is still sending heartbeats」），以及按 `* * * * *`
+    每分钟排一个新 run —— 而 `max_concurrent_runs=1`，队列只进不出。
+
+    2026-12-07 全量回归就是这么红的：14 个 run 每分钟排一个、一个都没跑，
+    症状是「run 终态是 None」，病因在**上一轮**没收干净的孙进程。
+    """
+    left = stray_dagster_pids()
+    if not left:
+        return 0
+    for pid in left:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.time() + 20
+    while time.time() < deadline and stray_dagster_pids():
+        time.sleep(0.5)
+    for pid in stray_dagster_pids():  # 还赖着的直接 -9
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    time.sleep(1)
+    print(f"  [准备·{tag}] 清掉 {len(left)} 个残留 dagster 进程 {left}"
+          f"（否则它们会抢着排 run、并发发心跳）")
+    return len(left)
+
 
 # 期望被物化的 asset —— **手写在这里，不从 definitions 推**。
 # 从模块里读同一个常量来对比自己，是循环论证；这里写的是「我认为定时该跑什么」，
@@ -277,6 +338,11 @@ def main() -> int:
               True, "已停容器，跑完这里会重新拉起" if paused else "没有常驻容器在跑，无需让位")
         start = datetime.now(timezone.utc).replace(tzinfo=None)
         log_path = Path("/tmp") / f"m10_daemon_{int(time.time())}.log"
+        # 起之前先清场：**「同时只有一个 daemon」这件事必须由脚本保证，不能靠人手**
+        # （上一轮没收干净的孙进程会让本次 tick 排队排到天荒地老，而症状长在别处）。
+        reap_stray_dagster("启动前")
+        check("起 daemon 之前，宿主机上没有残留的 dagster 进程（清场失败就不该往下测）",
+              not stray_dagster_pids(), f"仍有 {stray_dagster_pids()}")
         # 日志必须落**文件**，不能用管道：Dagster 的 capture_logs 会起 tail 子进程继承
         # stdout，父进程退了它还握着管道写端 —— 那就是坑 20，这里不再踩第二次。
         log = log_path.open("w")
@@ -285,6 +351,9 @@ def main() -> int:
             cwd=str(ORCHESTRATION),
             env=child_env(CONTEXTA_SCHEDULE_CRON_OVERRIDE=FAST_CRON),
             stdout=log, stderr=subprocess.STDOUT,
+            # **必须自成进程组**：daemon 的 code server 是孙进程，
+            # terminate 父进程之后孙进程会活着继续发心跳、继续按 cron 排 run。
+            start_new_session=True,
         )
         try:
             beat = wait_for(
@@ -413,11 +482,19 @@ def main() -> int:
             except Exception as e:  # noqa: BLE001 - 查不了就当这一组失败，别吞
                 check("索引配对可查（PG + Nessie 都通）", False, f"{type(e).__name__}: {e}")
         finally:
-            proc.terminate()
+            # **杀进程组，不是杀进程**：daemon 的 code server 是孙进程，
+            # `proc.terminate()` 只送信号给 daemon 自己，孙进程会活下来继续发心跳。
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except OSError:
+                proc.terminate()
             try:
                 proc.wait(timeout=30)
             except subprocess.TimeoutExpired:  # pragma: no cover - 兜底
-                proc.kill()
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except OSError:
+                    proc.kill()
             log.close()
             # run 是 daemon 拉起的子进程。daemon 一 terminate，正在跑的那个 run 就**永远停在
             # STARTED** —— 而 run_coordinator 是 max_concurrent_runs=1，于是它把之后所有
@@ -437,6 +514,11 @@ def main() -> int:
                     pass
             if leftover:
                 print(f"  （收尾：取消了 {len(leftover)} 个没跑完的 run，避免堵住队列）")
+            # 再扫一遍：**这一扫不是冗余**。实测 dagster 的 code server 会自建会话
+            # （`start_new_session`），所以 killpg 够不着它 —— 上面那次 killpg 是快路径，
+            # 这里按进程名扫才是兜底。留下的会被**下一个** DoD 读到，
+            # 而那时症状完全不像「m10 漏杀」（是「run 终态 None」）。
+            reap_stray_dagster("收尾")
             # 把常驻服务还给人家。放在同一个 finally 里：中途 return 4 也必须恢复，
             # 否则一次失败的 DoD 会把生产上的定时器留在停止状态。
             if paused:
