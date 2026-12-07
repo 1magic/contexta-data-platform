@@ -236,9 +236,10 @@ def check(golden=None) -> dict:
         if stats["max_copies"] > 3:
             problems.append({
                 "kind": "corpus_dup", "case_id": "-",
-                "detail": f"语料里同一段正文最多有 {stats['max_copies']} 份副本"
-                          f"（DoD 每跑一次就往 _verify/ 里加一批，从不回收）。"
-                          f"每多一份，标一条 case 就要多填一个 id —— 先去收拾语料",
+                "detail": f"语料里同一段正文最多有 {stats['max_copies']} 份副本。"
+                          f"每多一份，标一条 case 就要多填一个 id —— "
+                          f"先看 `make corpus-check` 是谁贡献的，"
+                          f"再决定 `make retire` 退役还是补文档",
             })
     by_kind_problems: dict[str, int] = {}
     for p in problems:
@@ -285,7 +286,7 @@ def render_check(res: dict) -> str:
         "bad_format": "id 形状不对（拼错不会报错，只会永远不命中）",
         "missing_anchor": "锚点不在当前批次（索引重建过 / 抄错了）",
         "partial_copy": "同文副本没填全（会造成假的 miss）",
-        "corpus_dup": "语料有重复副本（标注成本随 verify 次数上涨）",
+        "corpus_dup": "语料有重复副本（标注成本按副本数翻倍）",
     }
     if not groups:
         lines.append("没有发现问题。")

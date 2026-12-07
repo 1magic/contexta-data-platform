@@ -325,10 +325,17 @@ def main() -> int:
     got = conn.execute(
         "SELECT count(*) FROM idx.chunk_lexical WHERE index_release_id = %s", (built.release_id,)
     ).fetchone()[0]
+    # 对照的是**服务视图**的块数，不是银层总块数 —— 两者现在会差一个退役清单。
+    # 这条断言问的是「该进索引的块，进全了吗」，而「该进」的定义就是 read_chunks：
+    # 有锚点 + 没退役。拿银层总块数当分母，会因为退役清单而永久变红，
+    # 而那种红会教人忽略这条断言（坑 59 的同一类：断言在验的不是我以为的东西）。
+    serving = len(lx.read_chunks())
+    with lx.pg_conn() as _c:
+        n_retired = _c.execute("SELECT count(*) FROM idx.retired_asset").fetchone()[0]
     check(
-        "索引行数 = 有锚点的块数",
-        got == expect,
-        f"索引 {got} 行 / 语料 {expect} 块",
+        "索引行数 = 服务视图的块数（有锚点 且 没退役）",
+        got == serving,
+        f"索引 {got} 行 / 服务视图 {serving} 块 / 银层 {expect} 块（退役 {n_retired} 个资产）",
     )
 
     # superseded 批次留着行是刻意的（回滚要用），所以这里查的不是「所有行都属于 ready」，
@@ -410,11 +417,18 @@ def main() -> int:
 
     spec = registry.load("seed_verify")
     key = f"{spec.root}{stamp}/lexprobe.md"
+    # **时间戳必须落进每一段正文，不能只写在标题里。**
+    # 第一版只把 stamp 放在标题：标题是单独一块，正文三块**逐字节相同**，
+    # 于是每跑一次回归就往语料里加一份「同文副本」。跑 22 次之后，
+    # 同一句话有 22 份副本，而标注判分是 set(top_ids) & set(evidence_ids) 交集 ——
+    # 标一条 case 要填 22 个锚点，明天变 23 个。基准会自己动（坑 62）。
+    # 现在每块的正文都带 stamp，同文副本恒为 1，而「E-1042」这个标识符仍在，
+    # ⑥ 那几条精确匹配的断言照样成立。
     body = (
         f"# 支付网关排障 {stamp}\n\n"
-        "错误码 E-1042 表示重复扣款，核对流水后原路退回。\n\n"
-        "错误码 E10420 表示通道超时，与重复扣款无关，排查网络抖动。\n\n"
-        "重启网关的步骤：先摘流量，再重启进程，最后回放积压消息。\n"
+        f"错误码 E-1042 表示重复扣款，核对流水后原路退回。（探针 {stamp}）\n\n"
+        f"错误码 E10420 表示通道超时，与重复扣款无关，排查网络抖动。（探针 {stamp}）\n\n"
+        f"重启网关的步骤：先摘流量，再重启进程，最后回放积压消息。（探针 {stamp}）\n"
     )
     fetch.client().pipe(
         key,

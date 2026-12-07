@@ -86,7 +86,6 @@ def main() -> int:
     try:
         with lx.pg_conn() as conn:
             release_id = lk._ready_release(conn)
-            # 找一个「有同文副本」的锚点：真实语料里现在满地都是（坑 62）。
             row = conn.execute(
                 "SELECT anchor_id, text FROM idx.chunk_lexical "
                 "WHERE index_release_id = %s AND text LIKE %s ORDER BY anchor_id LIMIT 1",
@@ -96,6 +95,32 @@ def main() -> int:
                 print("环境没起来：没有 ready 批次或找不到探针锚点")
                 return 3
             anchor, text = row
+
+        # ── 前置：自己造同文副本 ──────────────────────────────────────
+        # 第一版是「直接拿真实语料里的副本」—— 那时候语料里满地都是（22 份，
+        # 是 DoD 探针自己堆出来的，坑 62）。等那批副本被退役掉，这几条断言就一起红了，
+        # 而**它们红得毫无信息量**：语料变干净不是回归。
+        #
+        # 所以改成自己造。判据是：一条 DoD 断言该依赖「被测代码的行为」，
+        # 不该依赖「环境恰好脏」。靠脏环境才绿的断言，在环境干净的那天会骗人一整轮。
+        planted: list[str] = []
+        with lx.pg_conn() as conn:
+            for i in range(3):
+                cid, aid = f"chk_LKPROBE{i}", f"anc_LKPROBE{i}"
+                conn.execute(
+                    """
+                    INSERT INTO idx.chunk_lexical
+                           (index_release_id, chunk_id, asset_id, object_uri, anchor_id,
+                            chunk_no, char_start, char_end, text, normalized_idents, source_id)
+                    SELECT %s, %s, %s, %s, %s, 0, 0, 1, text, '', 'seed_verify'
+                      FROM idx.chunk_lexical
+                     WHERE index_release_id = %s AND anchor_id = %s
+                    """,
+                    (release_id, cid, f"doc_LKPROBE{i}", f"s3://probe/lkprobe_{i}.md",
+                     aid, release_id, anchor),
+                )
+                planted.append(cid)
+            conn.commit()
             copies = lk._same_text_anchors(conn, release_id, text)
 
         # ── ① fill 是文本手术 ─────────────────────────────────────────
@@ -144,7 +169,7 @@ def main() -> int:
 
         # ── ③ 同文副本：默认整组写进去 ────────────────────────────────
         print("\n③ 同文副本整组写入（判分是交集，漏填 = 假 miss）")
-        check("这个语料里确实有同文副本（否则这条测的是空气）",
+        check("同文副本能被找出来（本次造了 4 份，含原来那份）",
               len(copies) > 1, f"{len(copies)} 份：{copies[:3]}…")
         out2 = lk.fill("t-001", [anchor], golden=tmp, expand=True)
         _, cases2 = ev.load(tmp)
@@ -182,7 +207,7 @@ def main() -> int:
         check("一条没标时：报 unlabeled，且把它算作「不进分母」",
               any(p["kind"] == "unlabeled" for p in res0["problems"])
               and res0["stats"]["labeled"] == 0)
-        check("语料重复副本会被点出来（现在远超 3 份）",
+        check("语料里同文副本超过 3 份会被点出来（本次造了 4 份）",
               any(p["kind"] == "corpus_dup" for p in res0["problems"]),
               f"max_copies={res0['stats'].get('max_copies')}")
 
@@ -200,6 +225,16 @@ def main() -> int:
 
         print(f"\n（临时文件：{tmp}）")
     finally:
+        # 造出来的副本必须自己收走。理由和 m2 清 `_verify/` 一样：
+        # **测试自己负责准备干净的前置状态**，别指望下一个断言善后。
+        # m13 里有一条「索引行数 = 服务视图块数」，这些残留会让它红，
+        # 而报告只会说「索引多了 3 行」。
+        if planted:
+            with lx.pg_conn() as conn:
+                conn.execute(
+                    "DELETE FROM idx.chunk_lexical WHERE chunk_id = ANY(%s)", (planted,)
+                )
+                conn.commit()
         shutil.rmtree(tmpdir, ignore_errors=True)
 
     total = len(results)

@@ -211,6 +211,9 @@ verify-trace:    ## DoD：埋点（三段 span 结构 / 父子关系 / trace_id 
 verify-labelkit: ## DoD：标注辅助（fill 是文本手术不吞注释 / 拒写不存在锚点 / 同文副本整组）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m23_labelkit.py
 
+verify-retire:   ## DoD：退役清单（退役真的不进索引 / 可撤销 / 只扫测试源 / 理由必填）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m24_retire.py
+
 ## ── 回归门（手动，不进 make verify）─────────────────────────────────
 ## 退出码是这台门禁的输出：0 过 / 1 没过 / 3 没法比。
 ## **3 和 0 必须分开** —— 并进去就等于「没比过也算绿」，而那是这一层最容易犯的错。
@@ -268,6 +271,25 @@ label-pick:      ## 写入标注：make label-pick CASE=e-001 ANCHORS=anc_xxx[,a
 	@test -n "$(CASE)" -a -n "$(ANCHORS)" || { echo "用法：make label-pick CASE=e-001 ANCHORS=anc_xxx"; exit 2; }
 	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.labelkit fill \
 		--case $(CASE) --anchors $(ANCHORS) $(if $(NOEXPAND),--no-expand,)
+
+## ── 语料体检与退役（坑 62 / 待办 29）──────────────────────────────────
+## 体检的退出码 1 = 有需要人看一眼的事，不是「坏了」。
+## retire 只扫 serving: false 的源 —— 自动脚本碰真语料那一天，就是
+## 「检索结果少了一份文档而没人知道为什么」的那一天。
+
+corpus-check:    ## 语料体检：谁贡献了多少块 / 同文最多几份 / 退役挡了多少
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.corpus
+
+retire:          ## 预览要退役的同文副本：make retire [KEEP=1]；加 APPLY=1 才写库
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.retire suggest \
+		--keep $(or $(KEEP),1) $(if $(APPLY),--apply --reason "$(REASON)",)
+
+retire-list:     ## 看退役清单
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.retire list
+
+retire-undo:     ## 撤销退役：make retire-undo ASSET=doc_xxx（下次 make index 生效）
+	@test -n "$(ASSET)" || { echo "用法：make retire-undo ASSET=doc_xxx"; exit 2; }
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.retire undo $(ASSET)
 
 ## ── 发布控制面（手动操作，不进 make verify）────────────────────────────
 ## 这三个目标故意做得很薄：它们是**人做发布决定**的入口，不是自动化流水线。
@@ -379,7 +401,7 @@ verify-daemon:   ## DoD：常驻真常驻（容器在跑/kill 后自己回来/�
 race-probe:      ## 取证（不是 DoD）：多个 plan 同时跑会怎样；跑在 state 克隆库上，不碰真库
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/race_probe.py
 
-verify: purge-verify verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid verify-rebuild verify-release verify-eval verify-ledger verify-gate verify-trace verify-labelkit verify-rag verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 二十七项 DoD 都跑
+verify: purge-verify verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid verify-rebuild verify-release verify-eval verify-ledger verify-gate verify-trace verify-labelkit verify-retire verify-rag verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 二十八项 DoD 都跑
 
 tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
 	@test -n "$(NAME)" || { echo "用法：make tag NAME=release_2026_12_03"; exit 1; }

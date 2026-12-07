@@ -83,7 +83,7 @@ def write(
         """
         COPY idx.chunk_embedding (
             index_release_id, chunk_id, asset_id, object_uri, anchor_id,
-            chunk_no, char_start, char_end, text, embedding_model, vec
+            chunk_no, char_start, char_end, text, embedding_model, vec, source_id
         ) FROM STDIN
         """
     ) as copy:
@@ -101,6 +101,7 @@ def write(
                     r["text"] or "",
                     embedder.name,
                     _vec_literal(vec),
+                    r.get("source_id"),
                 )
             )
     return len(rows)
