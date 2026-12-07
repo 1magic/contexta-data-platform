@@ -102,6 +102,7 @@ for p in (str(PLATFORM), str(CTX / "data-model")):
 from serve import lexical_index as lx  # noqa: E402
 from serve import nessie  # noqa: E402
 from serve import release as rel  # noqa: E402
+from serve import writers  # noqa: E402
 
 # 一致性的四种状态。**「没法判断」和「不一致」必须分开**，
 # 和 eval_gate 的 insufficient_evidence、checklist 的 warn 是同一个判断：
@@ -629,7 +630,7 @@ def restore_release(by: str | None = None, env: str | None = None,
 
 
 def rollback_to(release_id: str, by: str | None = None, env: str | None = None,
-                with_data: bool = True) -> dict:
+                with_data: bool = True, window: dict | None = None) -> dict:
     """回滚到某个发布版本：指针和索引批次**在同一个事务里**一起改。
 
     三分之四的分值在拒绝条件上。能回的目标要同时满足：
@@ -640,14 +641,35 @@ def rollback_to(release_id: str, by: str | None = None, env: str | None = None,
 
     最后一条为什么也要拒：一个「成功」的空操作，是后面所有排查的起点。
     谁都不会先去怀疑「那次回滚其实什么也没做」。
+
+    `window` 只为测试注入（默认 None = 真去读 Dagster）。把它做成参数而不是
+    在测试里 mock 整个模块，是因为**探测结果是这个函数的输入**，不是它的实现细节 ——
+    和 `_check_target` 返回的那几个值同一个性质。生产调用不传。
     """
     env = env or rel.DEFAULT_ENV
     target, data_snapshot, old_ready, n = _check_target(release_id, env)
     old_pointer = _pointer(env)
 
+    # ---------- 第零件：窗口里有没有别的写入者（坑 76）
+    #
+    # 三件套退的是「此刻」。此刻之后，dagster 每个整点都会把刚退下去的那一格再推回来，
+    # 而回滚报告仍然写着 complete —— 2026-12-07 真跑时，间隔是 **4 秒**。
+    #
+    # 这里只挡硬冲突（有 run 正在跑）。「整点会来一个」**不挡**：生产上 daemon 是常驻的，
+    # 挡掉它等于让回滚在正常环境里永远做不了。那种情况记进报告，让人在复盘时看得见。
+    w = window if window is not None else writers.probe()
+    if w["verdict"] == writers.BUSY:
+        raise RollbackRefused("writer_busy", f"{w['detail']}。{w['advice']}")
+
     # ---------- 第一件 + 第二件：PG，一个事务（见模块头部「顺序不是随便定的」）
     _switch_pg(target, release_id, env, by)
     parts = [
+        # window 排在前面：它描述的是「这次回滚当时的环境」，不是一个改动。
+        # result 用 ok / warn 两档 —— 它**永远不是 failed**：窗口有写入者不是回滚失败，
+        # 是回滚成功之后会被覆盖的风险。把风险写成失败，人会去修回滚，而回滚没坏。
+        {"part": "window",
+         "result": ("ok" if w["verdict"] == writers.IDLE else "warn"),
+         "detail": writers.summary_line(w)},
         {"part": "index", "result": "ok", "detail": f"{old_ready} → {target}（{n} 行）"},
         {"part": "pointer", "result": "ok", "detail": f"{old_pointer} → {release_id}"},
     ]
@@ -836,6 +858,7 @@ def main(argv: list[str] | None = None) -> int:
     to.add_argument("--no-data", action="store_true",
                     help="只退指针和索引，不动 Nessie main（数据留在原地）")
     sub.add_parser("history", help="回滚账：谁在什么时候把什么退到了哪里")
+    sub.add_parser("writers", help="窗口体检：此刻（或整点）有没有别人在写 Nessie / idx（只读）")
     data = sub.add_parser("data", help="只看数据侧（第三件）")
     al = sub.add_parser("align-data", help="把数据侧对齐到索引钉的版本（修 data_lag）")
     al.add_argument("--by", default=os.environ.get("USER", "unknown"))
@@ -853,6 +876,15 @@ def main(argv: list[str] | None = None) -> int:
         # **注意 data_lag 不算 4**：两件一致、数据落后，服务是能用的（见模块头部），
         # 它是一个该修的状态，不是一个坏掉的状态。
         return 0 if st["verdict"] in (OK, NO_POINTER, NO_INDEX) else 4
+
+    if args.cmd == "writers":
+        # 只读。**故意不加 `--force` 之类的开关** —— 这里不是闸门，是体检；
+        # 闸门在 rollback_to() 里，判断只有一处。
+        w = writers.probe()
+        print(writers.summary_line(w))
+        if w.get("advice"):
+            print(f"建议：{w['advice']}")
+        return 1 if w["verdict"] == writers.BUSY else 0
 
     if args.cmd == "list":
         ts = targets()
@@ -934,7 +966,10 @@ def main(argv: list[str] | None = None) -> int:
     print(f"回滚到 {out['release_id']}（rollback_id={out['rollback_id']}，"
           f"结论 {out['outcome']}）")
     for p in out["parts"]:
-        mark = {"ok": "✓", "skipped": "·", "failed": "✗",
+        # `warn` 和 `failed` 用不同的符号，因为处置完全不同：
+        # warn 是「回滚成了，但之后可能被覆盖」，人该去看调度；failed 是「这一件没成」。
+        # 两者都打 `!` 的话，读的人分不出该修哪一边。
+        mark = {"ok": "✓", "warn": "!", "skipped": "·", "failed": "✗",
                 "compensated": "↩", "failed_compensate": "!"}.get(p["result"], "?")
         print(f"  {mark} {p['part']:<11} {p['result']:<11} {p['detail']}")
     print(f"\n回滚后状态：{out['after']['verdict']} —— {out['after']['detail']}")

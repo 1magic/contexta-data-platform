@@ -53,6 +53,7 @@ from serve import lexical_index as lx  # noqa: E402
 from serve import nessie  # noqa: E402
 from serve import release as rel  # noqa: E402
 from serve import rollback as rb  # noqa: E402
+from serve import writers  # noqa: E402
 from serve.embedding import HashEmbedder, get_embedder  # noqa: E402
 
 from lakehouse import catalog as _cat  # noqa: E402
@@ -207,6 +208,18 @@ def main() -> int:
     print(f"索引回滚 · 起始状态 ready={orig['ready']} pointer={orig['pointer']}")
     print("=" * 74)
 
+    # 本脚本里所有**真执行**的回滚都注入这个窗口：它验的是三件套本身，不是窗口门。
+    #
+    # 不注入的后果是这条 DoD 会**随运行时刻红**：整点 daemon 排一个 `ingest_all`，
+    # 在 QUEUED → STARTED 之间回滚就被自己的门挡住。那是一种「到期即红」——
+    # 而且它红得像功能坏了，实际什么都没坏。
+    #
+    # 窗口门由 ⑪ 单独验（构造输入 + 真 probe 各一次），所以这里注入不会让任何东西没人看。
+    IDLE_WINDOW = {"verdict": writers.IDLE, "runs": [], "queued": [],
+                   "heartbeat_age": 30.0, "schedules": [], "will_write": [],
+                   "detail": "DoD 注入：假设窗口里没有写入者（窗口本身由 ⑪ 验）",
+                   "advice": ""}
+
     # ---------- ① 环境 ----------
     print("\n① 三张表在，且有一个 ready 批次")
     if orig["ready"] is None:
@@ -346,7 +359,8 @@ def main() -> int:
     # 只测「两个读者」这一层，所以显式 --no-data。
     # 如果这里顺手把数据也退了，⑨「只退两件时 data_lag 必须 True」就永远验不出来 ——
     # 前一条把状态改成「三件齐」，后一条的输入就没了。测试之间互相掩盖比互相依赖更常见。
-    out = rb.rollback_to(REL_PREFIX + "old", by="verify/m25", env=ENV, with_data=False)
+    out = rb.rollback_to(REL_PREFIX + "old", by="verify/m25", env=ENV, with_data=False,
+                        window=IDLE_WINDOW)
     check("回滚后 ready 是旧批次", out["index_release"] == old_ready, f"{out['index_release']}")
     check("回滚后指针是旧 manifest", out["after"]["pointer_release"] == REL_PREFIX + "old",
           str(out["after"]["pointer_release"]))
@@ -371,7 +385,8 @@ def main() -> int:
 
     # ---------- ⑦ 可逆 ----------
     print("\n⑦ 可逆：再滚回新批次，一切复原")
-    back = rb.rollback_to(REL_PREFIX + "new", by="verify/m25", env=ENV, with_data=False)
+    back = rb.rollback_to(REL_PREFIX + "new", by="verify/m25", env=ENV, with_data=False,
+                          window=IDLE_WINDOW)
     check("再回滚一次成功", back["index_release"] == new_ready, back["index_release"])
     check("复原之后仍然 consistent", back["after"]["verdict"] == rb.OK, back["after"]["detail"])
     with lx.pg_conn() as conn:
@@ -424,7 +439,7 @@ def main() -> int:
         conn.commit()
 
     lag = rb.rollback_to(REL_PREFIX + "lag", by="verify/m25", env=ENV,
-                         with_data=False)["after"]
+                         with_data=False, window=IDLE_WINDOW)["after"]
     check("state() 里有 data_lag 这一档", isinstance(lag.get("data_lag"), bool),
           f"data_lag={lag.get('data_lag')}")
     check(
@@ -483,7 +498,8 @@ def main() -> int:
             seed_manifest(conn, REL_PREFIX + "tri", "irx_verifym25tri", d_old)
             conn.commit()
 
-        out = rb.rollback_to(REL_PREFIX + "tri", by="verify/m25", env=ENV, with_data=True)
+        out = rb.rollback_to(REL_PREFIX + "tri", by="verify/m25", env=ENV, with_data=True,
+                             window=IDLE_WINDOW)
         after = out["after"]
 
         check("回滚结论是 complete（三件都动了）", out["outcome"] == "complete", out["outcome"])
@@ -491,8 +507,14 @@ def main() -> int:
               nessie.head() == d_old, f"{nessie.head()[:12]} vs {d_old[:12]}")
         check("退完之后 data_lag 变 False（三件互指，不再是「已知缺口」）",
               after.get("data_lag") is False, str(after.get("data_lag")))
-        check("三件逐件都是 ok", [p["part"] for p in out["parts"] if p["result"] == "ok"]
-              == ["index", "pointer", "data"], str([(p["part"], p["result"]) for p in out["parts"]]))
+        # window 那一项**不是三件套之一**：它描述的是回滚当时的环境，不是一个改动。
+        # 不过滤掉它的话，这条断言会随「窗口里有没有写入者」在 3 项 / 4 项之间跳 ——
+        # 那正是「到期即红」的写法，而它红得完全不像环境问题。
+        trio = [p["part"] for p in out["parts"]
+                if p["part"] != "window" and p["result"] == "ok"]
+        check("三件套逐件都是 ok（window 由 ⑪ 单独验，不混进来）",
+              trio == ["index", "pointer", "data"],
+              str([(p["part"], p["result"]) for p in out["parts"]]))
         tag_after = {r["name"] for r in _refs() if r["type"] == "TAG"} - guard_tags_before
         check("回滚前自动打了保护 tag（回程票）", len(tag_after) == 1, str(tag_after))
 
@@ -531,6 +553,109 @@ def main() -> int:
         check("退到一个不在历史里的 commit 会被拒（assign 不校验可达性）",
               e.reason == "data_not_in_history", e.reason)
     check("被拒之后 main 没动", nessie.head() == orig_head, nessie.head()[:12])
+
+    # ---------- ⑪ 回滚窗口：执行者之外还有谁可能写 ----------
+    print("\n⑪ 回滚窗口：执行者以外还有谁可能写")
+
+    # 纯函数部分全部用构造输入。为什么不真起一个 run：那要么慢（等排程），
+    # 要么最后没人验 —— 而这一组的核心恰恰是「判定有没有写对」。
+    sched = [{"name": "ingest_all_hourly", "status": "DECLARED_IN_CODE"}]
+    stopped = [{"name": "ingest_all_hourly", "status": "STOPPED"}]
+
+    w_sched = writers.classify(runs=[], heartbeat_age=30.0, schedules=sched)
+    check("DECLARED_IN_CODE 的 schedule **算会跑**",
+          w_sched["verdict"] == writers.SCHEDULED,
+          f"{w_sched['verdict']}（判据写成 status == RUNNING 的话这里会是 idle，"
+          f"而本地正是这个状态 —— 门永远不响）")
+    check("会跑的 schedule 名字被列出来（不是只说一句「有人写」）",
+          w_sched["will_write"] == ["ingest_all_hourly"], str(w_sched["will_write"]))
+
+    w_stopped = writers.classify(runs=[], heartbeat_age=30.0, schedules=stopped)
+    check("全部 STOPPED 且心跳新鲜 → idle（daemon 活着不等于有人写）",
+          w_stopped["verdict"] == writers.IDLE, w_stopped["verdict"])
+
+    for st in ("STARTING", "STARTED", "CANCELING"):
+        w = writers.classify(runs=[{"run_id": "r", "status": st, "job_name": "ingest_all"}],
+                             heartbeat_age=30.0, schedules=sched)
+        check(f"{st} 的 run 算「正在写」（硬冲突）", w["verdict"] == writers.BUSY, w["verdict"])
+
+    # QUEUED 单独一档，这是跑这一组时真撞出来的：整点 daemon 排了一个 run，
+    # 在 QUEUED → STARTED 之间回滚被自己的门挡住 —— 挡得对，但结论错了，
+    # 排队中的 run 一行都还没写。而队列会堵（max_concurrent_runs=1），
+    # 一个卡住的 QUEUED 如果算硬冲突，**回滚就永远做不了**。
+    w_queued = writers.classify(
+        runs=[{"run_id": "r", "status": "QUEUED", "job_name": "ingest_all"}],
+        heartbeat_age=30.0, schedules=sched)
+    check("QUEUED 不算「正在写」，单独一档（否则卡住的队列把回滚锁死）",
+          w_queued["verdict"] == writers.WAITING, w_queued["verdict"])
+
+    w_stale = writers.classify(runs=[], heartbeat_age=writers.STALE_SECS + 60, schedules=sched)
+    check("心跳过期 → stale（daemon 可能正在重启，不能当没人写）",
+          w_stale["verdict"] == writers.STALE,
+          f"{w_stale['verdict']}，阈值 {writers.STALE_SECS:.0f}s")
+
+    w_none = writers.classify(runs=[], heartbeat_age=None, schedules=sched)
+    check("从来没有心跳 → idle（没有 daemon，就没有人来执行 schedule）",
+          w_none["verdict"] == writers.IDLE, w_none["verdict"])
+
+    # ---------- 真探一次：此刻这台机器到底谁在写 ----------
+    real = writers.probe()
+    check("真跑一次 probe() 能给出结论（读不到会是 unknown，那也是一句话）",
+          real["verdict"] in (writers.BUSY, writers.WAITING, writers.SCHEDULED,
+                              writers.STALE, writers.IDLE, writers.UNKNOWN),
+          f"{real['verdict']} / {real['detail'][:60]}")
+    check("schedules 名单里只有 schedule —— sensor（alert_on_run_failure）不算",
+          not any(s["name"] == "alert_on_run_failure" for s in real["schedules"]),
+          str([s["name"] for s in real["schedules"]]))
+
+    # ---------- 有 run 在跑时，回滚必须被拒，且**库里一行没动** ----------
+    busy = {**real, "verdict": writers.BUSY, "will_write": ["ingest_all_hourly"],
+            "detail": "构造：一个 run 正在跑", "advice": "等它跑完",
+            "runs": [{"run_id": "x", "status": "STARTED", "job_name": "ingest_all"}]}
+    # 目标**必须自己挑一个合法的**：`_check_target` 在窗口检查之前跑，
+    # 拿一个已经是 ready 的目标去测，命中的是 `already_ready` —— 那条拒绝更早，
+    # 而且它更该先说（目标错了就换个目标，跟有没有 run 在跑无关）。
+    # 这不是缺陷，是优先级：**先问「你要去哪」，再问「路上有没有人」**。
+    tgt = next((t for t in rb.targets(env=ENV)
+                if t["blocked_by"] is None and not t["is_ready"]), None)
+    before_busy = snapshot()
+    if tgt is None:
+        check("有一个可回的非 ready 目标用来测门", False, "没有可用目标")
+    else:
+        try:
+            rb.rollback_to(tgt["release_id"], by="verify/m25", env=ENV,
+                           with_data=False, window=busy)
+            check("有 run 正在跑时回滚被拒", False, "<没拒绝>")
+        except rb.RollbackRefused as e:
+            check("有 run 正在跑时回滚被拒，reason=writer_busy",
+                  e.reason == "writer_busy", f"{e.reason}（目标 {tgt['release_id']}）")
+    after_busy = snapshot()
+    check("被拒之后 ready 与指针都没动 —— 拒绝必须是零写入",
+          after_busy["ready"] == before_busy["ready"]
+          and after_busy["pointer"] == before_busy["pointer"],
+          f"{before_busy} → {after_busy}")
+
+    # ---------- 窗口状态要进账，不能只在当场打印一行 ----------
+    # 做法：带一份「整点会有人写」的窗口真跑一次回滚，然后看账里写的是什么。
+    # 只断言「parts 里有 window」是不够的 —— 那样把它写成 ok 也会过，
+    # 而「有写入者却记成 ok」正是坑 76 的那句「报告还写着 complete」。
+    sched_window = {**real, "verdict": writers.SCHEDULED,
+                    "will_write": ["ingest_all_hourly"],
+                    "detail": "SCHEDULER 心跳 5s 前还在，且 ingest_all_hourly 不是 STOPPED"
+                              " —— 下一个整点会写 main",
+                    "advice": ""}
+    if tgt is not None:
+        rb.rollback_to(tgt["release_id"], by="verify/m25", env=ENV,
+                       with_data=False, window=sched_window)
+    hs = rb.history(env=ENV, limit=1)
+    rec = hs[0] if hs else None
+    win = next((p for p in (rec or {}).get("parts", []) if p["part"] == "window"), None)
+    check("回滚账里有 window 这一项", win is not None,
+          str(rec and [p["part"] for p in rec["parts"]]))
+    check("有写入者时 window 记的是 warn（不是 ok、也不是 failed）",
+          win is not None and win["result"] == "warn", str(win))
+    check("window 的 detail 说清是谁会写，不是一句「有风险」",
+          win is not None and "ingest_all_hourly" in win["detail"], str(win and win["detail"]))
 
     # ---------- 收尾 ----------
     cleanup(orig)

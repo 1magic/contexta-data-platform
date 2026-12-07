@@ -234,7 +234,7 @@ verify-recycle:  ## DoD：索引批次回收（plan 只读 / 删干净 / 账留�
 ## "overriding commands for target 'rollback'"，然后**静默地**只保留后一个 ——
 ## 于是 `make rollback ROLLBACK=list` 跑的是分支回退的用法检查，报「用法：…HASH=…」，
 ## 看起来像参数写错了。同名目标是 Make 里少数几个「合并冲突」没人报错的地方。
-svc-rollback:    ## 服务回滚：ROLLBACK=check|list|history|to <id>|align-data|restore（指针悬空时续接）
+svc-rollback:    ## 服务回滚：ROLLBACK=check|list|history|to <id>|align-data|restore|writers（窗口体检：谁可能在写）
 	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.rollback $(or $(ROLLBACK),check)
 
 ## 索引批次回收：plan 只读，apply 才删

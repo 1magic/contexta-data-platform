@@ -38,7 +38,7 @@
 | **埋点** | ✅ 结构成立，span 能落地 | `retrieve / validate / generate` 三段 span + `rag.answer` 根 + `http.request` 入口。**三条路径三种形状**：正常四段齐；拒答只有 `retrieve`（**没有 `generate`**，这是「没证据不调模型」的结构证据）；降级四段齐但 `generate` 上标 `llm.degraded=true` 且 status **不是 ERROR**（降级是设计好的第二条路，标 ERROR 会让告警天天响；真故障才标，m22 有对照用例）。业务 `trace_id` 16 位（给人）与 OTel 32 位（给系统）并存，前者挂在**每一个** span 上。**span 现在有去处**：`CONTEXTA_OTEL_EXPORT=file|console|otlp`，默认仍是不导出（没有 collector，开了也只是往不存在的端口发，而那种失败静默）—— `file` 这一档不依赖新包，m22 第⑨组用干净子进程 + 对照组验「设了变量就落地、不设就不生成」。`/healthz` 的 `tracing` 改为三态（`off` / `on:discarded` / `on:file:…`）：`on` 本身不是答案 |
 | **回归门** | ⚠️ 机制成立，**现在返回 3** | `make gate` 拿上一版分数当基线，跌超阈值即 fail。三种结局必须分开：`pass` / `fail` / **`insufficient_evidence`**（没法比）—— 把第三种写成 pass 的后果不是当下的错，是长期的：基线一直 null、门禁天天绿，半年后所有人都以为「它在保护我们」，而它一次都没比过。**核心指标 `top_k_hit_rate` 不可比时整体不给 pass**（只看 `refusal_accuracy` 得出的 pass 一个字都没说检索质量，而大多数人只看颜色不看列名）。两个阈值缺一不可：`max_drop` 防跳水、`min_value` 防阴跌（只留前者，连续小幅下滑三个月后 95%→70% 全绿）。**现在的真结论是 3**：金标集 4/6 未标注，核心指标是 null —— 这是实话，不是故障。**2026-12-07 补一道口子**：没有基线时不再判 `insufficient_evidence`，改判**绝对下限**（`reason: "first_release"`）—— 原来那条路是个死锁：没有基线 → 不肯给结论 → 发布被拒 → 永远没有基线。「没法比」这一态必须留着，但它只适用于有基线而不可比，不适用于还没有基线 |
 | **上线清单** | ⚠️ 机制成立，**1 项阻断** | `make checklist`：五项都带**判据 + 证据 + 结论**，不接受「已确认」这种字 —— 一个写着「数据对账：已确认」的清单，读者分不出「真对过」「以为对过」「没对但不想被问」。三态 `ok / warn / blocked`，**warn 是「现在判断不了」，不是「差不多通过」**。现在的真实结论：2 通过 / 2 待定 / 1 阻断（评测证据 blocked —— 一份报告都没有，`make release` 会拒）。它**故意不进 `make verify`**：它现在必然有阻断项，一个天天红的 DoD 只会教育所有人「红是正常的」 |
-| **回滚三件套** | ✅ 成立 | `serve/rollback.py` + `serve/recycle.py` + `serve/nessie.py` + `make svc-rollback` / `make recycle` + `verify/m25`（43 条断言）+ `verify/m26`（19 条）+ `verify/m27`（13 条，发布态自洽）。**两个读者之外还有第三个状态：指针指向的批次可以整个消失**（`m17` 真清空索引），那时服务「自称有一版、检索什么都返回不了」，而 30 项 DoD 全绿 —— 见坑 81。现在 `m17` 收尾会续接（`ROLLBACK="restore"`，`outcome=restored`，评测证据标 `inherited`），`m27` 负责让「悬空」在回归里是红的。**写它之前，「superseded 批次是回滚的退路」是七处注释里的一句话，没有一行代码能把 ready 切回去。** 核心是「两个读者」：发布指针（`ops.release_pointer → manifest.components.index_release`）和检索（`idx.index_release WHERE state='ready'`）是两个独立的读者，只改一个**两边都不报错** —— 指针说 A 版、检索用 B 版。所以回滚必须一个事务同时写 `idx` 和 `ops`。**三件套**：指针 / 索引批次 / **数据版本（Nessie main）**。第三件的关键发现：**表的历史在 Nessie 的 commit 里，不在 Iceberg 的 snapshot 里** —— `silver.doc_chunk` 是**视图**（`FOR TIMESTAMP AS OF` 报 `NOT_SUPPORTED: Views do not support versioning`），物理表 `$snapshots` 只有 **1 条**（SQLMesh 用 CREATE OR REPLACE，每次重建都截断历史），而把 main assign 到 30 个 commit 之前，同一句 `count(*)` 从 346 变 **339**，视图定义一字未改。顺序「先 PG 后 Nessie」不是随便定的：两个中间态不等价（索引旧+数据新 = 旧锚点还在、引用点得开；索引新+数据旧 = 新锚点不在 → 引用全剔 → 拒答）。回滚前自动打 `pre_rollback_*` tag —— 不打的话回程票当场作废（**hash 不能当 ref 用**，引用名得字母开头）。**顺带修了一个一直没跑通的东西**：`lakehouse.catalog.assign_ref` 只发 query 不带 body，Nessie 回 400 `assignTo must not be null`，所以 `make rollback HASH=` **从来没成功执行过**（坑 69）。**回收（待办 16）的前提是「退得回去」**：语料 144 块却存了 428 行（3 倍），而删多余批次只有在「能从 manifest 的 data_snapshot 重建」时才是删除而不是销毁 —— 所以这两件事必须一起做，且顺序不能反。**2026-12-07 真跑过一遍**（发布 v1 `rel_20261207_065921_25ecfa` → 改一篇手册发 v2 `rel_20261207_070150_7a799f` → `svc-rollback to v1`）：`parts = {pointer: true, index: true, data: true}`、`data_lag=False`、检索真的返回回滚前的那段文字（`ramp 10,50,100` 而不是 v2 的 `5,25,100`）。**真跑暴露了三件单测造不出来的事**：① 文档改版后 v1/v2 两版内容同时进了索引（坑 75 的姊妹坑，修在 `doc_chunk` 只切 `current_asset_id`）；② 回滚完成 4 秒后 dagster 定时作业把 main 又写回去了，而回滚报告还写着 `complete`（坑 76）；③ SQLMesh 的**物理层和虚拟层可以不同步** —— `--restate-model` 只重跑物理层，视图可以一直指着旧表（坑 77）|
+| **回滚三件套** | ✅ 成立 | `serve/rollback.py` + `serve/recycle.py` + `serve/nessie.py` + `make svc-rollback` / `make recycle` + `verify/m25`（59 条断言）+ `verify/m26`（19 条）+ `verify/m27`（13 条，发布态自洽）。**回滚窗口里有谁在写**（待办 35 / 坑 82）：`serve/writers.py` + `make svc-rollback ROLLBACK=writers`，五种状态分得开 —— `busy`（有 run 正在跑，**硬拒**）/ `queued`（排队中，还没写，不拒）/ `scheduled`（整点会来，不拒）/ `stale`（daemon 可能正在重启）/ `unknown`（读不到，**这一项没看成**，不拒）。回滚账里多一件 `window`，`result` 是 `ok` 或 `warn` —— **永远不是 failed**：窗口有写入者不是回滚失败，是回滚成功之后会被覆盖的风险，写成 failed 人会去修一件没坏的事。**两个读者之外还有第三个状态：指针指向的批次可以整个消失**（`m17` 真清空索引），那时服务「自称有一版、检索什么都返回不了」，而 30 项 DoD 全绿 —— 见坑 81。现在 `m17` 收尾会续接（`ROLLBACK="restore"`，`outcome=restored`，评测证据标 `inherited`），`m27` 负责让「悬空」在回归里是红的。**写它之前，「superseded 批次是回滚的退路」是七处注释里的一句话，没有一行代码能把 ready 切回去。** 核心是「两个读者」：发布指针（`ops.release_pointer → manifest.components.index_release`）和检索（`idx.index_release WHERE state='ready'`）是两个独立的读者，只改一个**两边都不报错** —— 指针说 A 版、检索用 B 版。所以回滚必须一个事务同时写 `idx` 和 `ops`。**三件套**：指针 / 索引批次 / **数据版本（Nessie main）**。第三件的关键发现：**表的历史在 Nessie 的 commit 里，不在 Iceberg 的 snapshot 里** —— `silver.doc_chunk` 是**视图**（`FOR TIMESTAMP AS OF` 报 `NOT_SUPPORTED: Views do not support versioning`），物理表 `$snapshots` 只有 **1 条**（SQLMesh 用 CREATE OR REPLACE，每次重建都截断历史），而把 main assign 到 30 个 commit 之前，同一句 `count(*)` 从 346 变 **339**，视图定义一字未改。顺序「先 PG 后 Nessie」不是随便定的：两个中间态不等价（索引旧+数据新 = 旧锚点还在、引用点得开；索引新+数据旧 = 新锚点不在 → 引用全剔 → 拒答）。回滚前自动打 `pre_rollback_*` tag —— 不打的话回程票当场作废（**hash 不能当 ref 用**，引用名得字母开头）。**顺带修了一个一直没跑通的东西**：`lakehouse.catalog.assign_ref` 只发 query 不带 body，Nessie 回 400 `assignTo must not be null`，所以 `make rollback HASH=` **从来没成功执行过**（坑 69）。**回收（待办 16）的前提是「退得回去」**：语料 144 块却存了 428 行（3 倍），而删多余批次只有在「能从 manifest 的 data_snapshot 重建」时才是删除而不是销毁 —— 所以这两件事必须一起做，且顺序不能反。**2026-12-07 真跑过一遍**（发布 v1 `rel_20261207_065921_25ecfa` → 改一篇手册发 v2 `rel_20261207_070150_7a799f` → `svc-rollback to v1`）：`parts = {pointer: true, index: true, data: true}`、`data_lag=False`、检索真的返回回滚前的那段文字（`ramp 10,50,100` 而不是 v2 的 `5,25,100`）。**真跑暴露了三件单测造不出来的事**：① 文档改版后 v1/v2 两版内容同时进了索引（坑 75 的姊妹坑，修在 `doc_chunk` 只切 `current_asset_id`）；② 回滚完成 4 秒后 dagster 定时作业把 main 又写回去了，而回滚报告还写着 `complete`（坑 76）；③ SQLMesh 的**物理层和虚拟层可以不同步** —— `--restate-model` 只重跑物理层，视图可以一直指着旧表（坑 77）|
 | **请求台账** | ✅ 机制成立，流量未成 | `ops.chat_log`（append-only，一次问答一行）+ `ops.bad_case`（待办，可流转）。**核心是快照**：每次检索的 `chunk_id`+分数存进 `retrieval` jsonb，所以「用 trace_id 复现当次检索」不是再跑一遍，而是逐条比 —— 四种 verdict 指向四个不同的人（检索没变 / 确定性坏了 / 批次换了 / 语料里真没有）。回放只跑到 `retrieve()` 不重答，变量减到一个：索引。`origin` 必填无默认（评测 60 条 + DoD 20 条 + 线上 200 条混着算 P95 得到的是第四个数）。**修掉了一条自己造的错**：DoD 走真接口，`_record()` 曾把 origin 写死 `api`，于是 33 行测试流量冒充线上流量、把 P95/覆盖率/成本一起拉偏且看起来完全正常。现在写入侧读 `CONTEXTA_RECORD_ORIGIN`（DoD 设成 `verify`），清理侧 `purge()` 硬拒 `api`，`make verify` 开头先清 verify。**没成的是流量**：`origin=api` 现在是 0 行 —— 这个项目还没有用户，而 0 比伪装成 33 更可信 |
 | **混合检索** | ✅ 成立 | RRF 融合（k=60，只看排名，分数不混用）。**向量路没有「没有」这个答案** —— 它永远返回 k 条，所以融合前每路要过相关度门槛（实测噪声上界 0.1326 / 真实下界 0.3078，门槛取 0.20；换编码器忘了重量，DoD 会红）。反事实：语料里不存在的概念 → 词法 0 条 / 向量 5 条 / **融合 0 条**，关掉门槛则 10 条。**未验**：计划的 `hybrid ≥ vector + 5pt` —— 语料是合成的、没有标注集，不假装能测 |
 | **RAG 骨架** | ✅ 成立 | 一条命中三种结局，各自可区分：**正常**五字段齐全（`release_id` 等于当前 ready 批次、`evidence_ids` 与 citations 逐条对齐）；**降级**（provider 挂了）摆原文 + 引用、`degraded:true` 而不是拒答；**拒答**三种原因分得开（`no_hits` / `unanchorable` / `anchor_check_unavailable`）。引用真能回溯：每条按 locator 字符区间截回原文与 `quote` 对齐。三段反事实：索引里塞一条锚点不存在的行 → 拒答（塞之前是 `no_hits`，说明不是碰巧）；Trino 指到不存在的端口 → fail-closed 而不是放行；同幂等键发两次 → 库里 1 行且 `executed_at` 逐字节相同。G1 门通：`chat → retrieve → generate → citations` 一条链，假数据也带引用 |
@@ -2589,7 +2589,7 @@ span 会被丢弃，**那种状态和「正常埋点」在外部观察上完全�
 ---
 
 
-## 六十五个坑（都踩过了，别再踩第二遍）
+## 八十二个坑（都踩过了，别再踩第二遍）
 
 
 ### 坑 1：`Cannot obtain metadata` —— 真因在 Nessie，不在 Trino
@@ -4129,6 +4129,46 @@ code server 会自建会话，于是 `proc.terminate()` 只杀掉 daemon 本体�
 判据：**一个测试如果会破坏生产状态，它必须自带复原，而且复原动作要有账**。
 「我制造的状态」也是一笔账 —— 和进程、和 run 一样。
 
+### 坑 82：`DECLARED_IN_CODE` 不是 `RUNNING`，但它一样会跑
+
+坑 76 的第 1 条纪律写着「回滚窗口里得有办法停写入者」。照它做闸门时，第一个判据就是错的：
+
+```python
+if schedule.status == RUNNING:      # ← 这道门永远不会响
+    refuse()
+```
+
+`ingest_all_hourly` 的真实状态是 **`DECLARED_IN_CODE`** —— 不是 `RUNNING`，也不是 `STOPPED`。
+字面上读，「没启动」像是「不会跑」；但它的语义是「代码里声明了，由 daemon 决定何时执行」，
+对「会不会跑」的回答和 `RUNNING` 完全一样。README 里那句「默认状态 RUNNING，
+不用记得去按开关」也是错的，真正的默认是 `DECLARED_IN_CODE`。
+
+判据必须是 `status != STOPPED`。**这类错误的特征是「门装好了、一次都没响过」**，
+而它和「一切正常」长得一模一样 —— 下一次真出事时，人才会发现门上没有弹簧。
+
+写完这道门，跑 `m25` 又撞出第二件事：**`QUEUED` 不能算「正在写」**。
+
+整点 daemon 排了一个 `ingest_all`，在 `QUEUED → STARTED` 之间有那么几十秒。
+回滚恰好落在那一刻，被判 `writer_busy` 挡住 —— 挡得对，**结论错了**：排队中的 run
+一行数据都还没写。更麻烦的是队列会堵（`max_concurrent_runs=1`，坑 80 记过「只进不出」），
+一个卡住的 `QUEUED` 如果算硬冲突，**回滚就永远做不了**。
+
+> 用一个「以防万一」把最需要恢复的动作锁死，比不检查更坏。
+
+所以分成两档：`STARTING / STARTED / CANCELING` 是 `busy`（硬拒）；
+`QUEUED` 是 `queued`（不拒，但说清「队列里有 N 个在等，去看是什么」）。
+另外 `UNKNOWN`（读不到 Dagster）也**不拒** —— 那时多半是整个平台没起，强行拒绝等于
+让「平台没起时连回滚都做不了」。三种不拒的状态各自有名字，因为处置完全不同。
+
+第三件事是 DoD 自己：`m25` 里那几条**真执行**的回滚，会随「跑在整点前后」而红。
+那是一种新的「到期即红」—— 它红得像功能坏了，实际什么都没坏。修法是给 `rollback_to()`
+加一个 `window` 参数（默认 `None` = 真探测），DoD 注入一个固定窗口：
+**它验的是三件套，不是窗口门**，窗口另有一组 `⑪` 专职验。这不是绕过，
+是把「测什么」和「测的时候环境是什么」分开。
+
+判据：**装了一道门之后，必须问一句「它什么时候会响」**。答不上来的门，
+和没有门的区别只是多了一行代码。
+
 ---
 
 ## 目录
@@ -4457,12 +4497,30 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     并写死恢复条件（接真嵌入后必须回到 0.80 以上并重标无答案类）。
     **这一项要一直红着**，调低门禁不等于达标。
 
-35. **回滚窗口里的写入者还没有制度化的停法**（2026-12-07 记）：三件套真跑时，
-    回滚完成 4 秒后 dagster 定时作业把 Nessie main 又写回去了（坑 76）。
-    本地的手法是 `docker stop ctx-dagster-daemon` —— **手工的，容易忘，而且回滚脚本不知道
-    自己是不是在窗口里**。要做的：`svc-rollback` 开头检查「这个环境还有没有在跑的 schedule」，
-    有就拒绝并给出停哪个的提示；或者干脆把「暂停该环境的 schedule」做成回滚的前置步骤。
-    生产上停整个调度器是错误答案 —— 那会把不相关的源一起赔进去。
+35. ~~**回滚窗口里的写入者还没有制度化的停法**~~ —— **已做（2026-12-07）**：
+    `serve/writers.py` + `make svc-rollback ROLLBACK=writers` + m25 ⑪（16 条断言）。
+    三件套真跑时，回滚完成 4 秒后 dagster 把 Nessie main 又写回去了（坑 76）；
+    而回滚脚本**不知道自己是不是站在那个窗口里**。现在它知道了。
+
+    **做了什么**：执行前探一次窗口（正在跑的 run / SCHEDULER 心跳 / schedule 状态），
+    有 run 正在跑就拒（`writer_busy`），其余情况把结论写进回滚账的 `window` 那一件。
+    三种「不拒但要说」的状态各自有名字：`queued` / `scheduled` / `stale`，
+    加上 `unknown`（读不到 Dagster，这一项**没看成**）。
+
+    **没做什么，以及为什么**：**没有自动暂停 schedule**。两个理由 ——
+    ① 回滚脚本去改调度器状态，是让恢复动作顺便承担一个新的写入职责，
+       而它自己崩在中间时，留下的状态是「调度停着、没人知道」，那时没有任何 DoD 会红；
+    ② README 早就写过「生产上停整个调度器是错误答案」。只停一个 schedule 是对的方向，
+       但那是调度层的能力（按环境/按源暂停），不该长在回滚脚本里。
+
+    所以这次交付的是**知情的门**：它不替人做决定，它让人在动手前就知道自己是不是裸奔。
+    **仍然手工的那一步**：真要让 `main` 待在你退回去的位置，还是得
+    `docker stop ctx-dagster-daemon`（本地）或暂停该环境的 schedule（生产）。
+    但现在报告会写明「这次回滚是在窗口里有写入者的情况下做的」——
+    坑 76 那句「报告还写着 complete」不会再出现。
+
+    **附带发现**：`ingest_all_hourly` 的真实状态是 `DECLARED_IN_CODE` 而不是 `RUNNING`，
+    以及 `QUEUED` 不能算硬冲突 —— 两条都写进坑 82 了。
 
 36. **融合现在是负增益：hybrid 比 vector 单路低 15 个点**（2026-12-07 记，真读数）：
 
