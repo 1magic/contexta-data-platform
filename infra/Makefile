@@ -246,6 +246,16 @@ sweep:           ## 按规则扫一遍台账捞坏例：make sweep [ORIGIN=api]
 purge-verify:    ## 清掉 verify 来源的台账（api 拒清）
 	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.badcase purge $(or $(ORIGIN),verify)
 
+## 和 purge-verify 成对：开头清台账，开跑前收探针。
+## 放在 verify 的**开头**而不是结尾，是为了让「单独跑一条 DoD」仍然有探针可用
+## （m14 问 E-1042、m16 问「重启网关」，它们依赖上一轮造的探针）。
+## 放在结尾的话，下一次 `make verify-rag` 会因为「上一轮刚被清干净」而红，
+## 而那种红和「检索坏了」长得一模一样。
+prune-verify:    ## 探针批次只留最新 3 批（不会碰 serving: true 的源）
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.retire prune --keep-batches 3 --apply \
+		--reason "本轮回归开始前收上一轮的探针批次：更早的探针没有断言在用，只会稀释服务视图"
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.lexical_index
+
 ## ── 评测（手动跑，不进 make verify）──────────────────────────────────
 ## verify-eval 验的是「判分机制对不对」，这里跑的是「这一版到底答得怎么样」。
 ## 两者会一起变绿：把 runner 写错和把系统改坏，都可能让 verify 过而分数掉 ——
@@ -401,7 +411,7 @@ verify-daemon:   ## DoD：常驻真常驻（容器在跑/kill 后自己回来/�
 race-probe:      ## 取证（不是 DoD）：多个 plan 同时跑会怎样；跑在 state 克隆库上，不碰真库
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/race_probe.py
 
-verify: purge-verify verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid verify-rebuild verify-release verify-eval verify-ledger verify-gate verify-trace verify-labelkit verify-retire verify-rag verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 二十八项 DoD 都跑
+verify: purge-verify prune-verify verify-pg verify-raw verify-ingest verify-bronze verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid verify-rebuild verify-release verify-eval verify-ledger verify-gate verify-trace verify-labelkit verify-retire verify-rag verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state verify-run-storage verify-schedule verify-retry-alert verify-daemon  ## 二十八项 DoD 都跑
 
 tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
 	@test -n "$(NAME)" || { echo "用法：make tag NAME=release_2026_12_03"; exit 1; }

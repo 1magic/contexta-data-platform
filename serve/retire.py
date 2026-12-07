@@ -192,6 +192,81 @@ def suggest(source_ids: list[str] | None = None, *, keep: int = 1) -> dict:
     }
 
 
+def stale_batches(source_ids: list[str] | None = None, *, keep_batches: int = 3) -> dict:
+    """按**批次目录**退役：测试源只保留最新的 N 个批次目录，其余全退。
+
+    为什么还需要这一条：`suggest()` 治的是「同文副本」（同一句话多份），
+    而 `m2` 每轮造 3 份**内容各不相同**的文档 —— 它们不是副本，suggest 抓不到。
+    于是总量照涨：一轮回归 +15 块左右，`make corpus-check` 里 seed_verify 那一行的
+    占比从 7% 一路涨到 22%。副本问题解决了，膨胀问题没有。
+
+    判据区别：suggest 问「这句话重复了吗」，prune 问「这批探针还留着干什么」。
+    探针的价值在**它被造出来的那一轮**（那一轮的断言用它），之后它就是历史。
+
+    仍然只扫 `serving: false` 的源。keep_batches 默认 3 不是 1：
+    同一个 verify 里 m2 / m9 / m13 三个探针落在三个不同时间戳目录，
+    只留 1 个会把另外两个当场退掉，而它们的断言还在后面等着。
+    """
+    from trino.dbapi import connect
+    from ingest import registry
+
+    if source_ids is None:
+        source_ids = registry.test_sources()
+    if not source_ids:
+        return {"keep": [], "retire": [], "batches": 0}
+
+    conn = connect(
+        host=os.environ.get("TRINO_HOST", "localhost"),
+        port=int(os.environ.get("TRINO_PORT", "8080")),
+        user="contexta",
+        catalog="iceberg",
+        schema="silver",
+    )
+    cur = conn.cursor()
+    with lx.pg_conn() as _c:
+        already = {r[0] for r in _c.execute("SELECT asset_id FROM idx.retired_asset").fetchall()}
+
+    keep_ids: list[str] = []
+    drop_ids: list[str] = []
+    n_batches = 0
+    for sid in source_ids:
+        spec = registry.load(sid)
+        # 必须带 s3:// 前缀：object_uri 是带协议的完整 URI，
+        # 只截 `contexta-landing/_verify` 会剩下 `/_verify/2026...`，
+        # 于是每个资产都被归到同一个「批次」`_verify` —— 全部算成本批，
+        # 一个都不退。这种错不会报错，只会打印「1 个批次目录」，看着还挺合理。
+        prefix = f"s3://{spec.root}".rstrip("/")
+        cur.execute(
+            f"""
+            SELECT DISTINCT asset_id, object_uri
+              FROM {lx.CHUNK_TABLE}
+             WHERE source_id = '{sid}'
+            """
+        )
+        per_batch: dict[str, list[str]] = {}
+        for aid, uri in cur.fetchall():
+            # 批次目录 = 源 root 之后的第一段。取不到（URI 形状变了）就跳过这个资产 ——
+            # 宁可少退，也不要按错误的切分把真数据划进「旧批次」。
+            rest = (uri or "")[len(prefix):].lstrip("/")
+            batch = rest.split("/", 1)[0] if "/" in rest else ""
+            if not batch:
+                continue
+            per_batch.setdefault(batch, []).append(aid)
+
+        batches = sorted(per_batch, reverse=True)   # 时间戳目录，字典序即时间序
+        n_batches += len(batches)
+        for b in batches[:keep_batches]:
+            keep_ids += [a for a in per_batch[b] if a not in already]
+        for b in batches[keep_batches:]:
+            drop_ids += [a for a in per_batch[b] if a not in already]
+
+    return {
+        "keep": sorted(set(keep_ids)),
+        "retire": sorted(set(drop_ids)),
+        "batches": n_batches,
+    }
+
+
 def stats() -> dict:
     with lx.pg_conn() as conn:
         n = conn.execute("SELECT count(*) FROM idx.retired_asset").fetchone()[0]
@@ -216,6 +291,11 @@ def main(argv: list[str] | None = None) -> int:
     u = sub.add_parser("undo", help="撤销退役：undo <asset_id>")
     u.add_argument("asset_id")
 
+    pr = sub.add_parser("prune", help="按批次目录退役：测试源只留最新 N 批")
+    pr.add_argument("--keep-batches", type=int, default=3)
+    pr.add_argument("--apply", action="store_true")
+    pr.add_argument("--reason", default="")
+
     args = ap.parse_args(argv)
 
     if args.cmd == "list":
@@ -230,6 +310,20 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "stats":
         print(json.dumps(stats(), ensure_ascii=False))
+        return 0
+
+    if args.cmd == "prune":
+        res = stale_batches(keep_batches=args.keep_batches)
+        print(f"{res['batches']} 个批次目录，保留最新 {args.keep_batches} 个："
+              f"留 {len(res['keep'])} 个资产，待退役 {len(res['retire'])} 个")
+        if not args.apply:
+            print("（预览，没写库。真要写：加 --apply --reason \"...\"）")
+            return 0
+        if not args.reason:
+            print("[拒绝] --apply 必须带 --reason。")
+            return 2
+        n = retire(res["retire"], args.reason)
+        print(f"写入 {n} 行。下次重建索引生效：make index")
         return 0
 
     if args.cmd == "undo":

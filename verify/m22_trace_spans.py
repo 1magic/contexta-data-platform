@@ -137,8 +137,12 @@ def main() -> int:
 
     print("\n③b 属性带得住排查要用的信息")
     ret = by_name("retrieve")[0]
+    # 不断言 `hits == 3`：这是 top_k，不是命中数。语料一瘦（探针批次被退役），
+    # 同一条问句能召回 3 条也可能 2 条 —— 而那是**检索正常的证据**，不是回归。
+    # 这条断言问的是「span 上有没有排查要用的信息」，所以验的是「有值且在范围内」。
+    # 钉死 3 的版本会在语料变小的那天红，而那种红和「埋点坏了」长得一模一样。
     check("retrieve 上有 hits 与 strategy",
-          ret.attributes.get("retrieval.hits") == 3
+          0 < (ret.attributes.get("retrieval.hits") or 0) <= 3
           and ret.attributes.get("retrieval.strategy") == r.query_strategy,
           f"hits={ret.attributes.get('retrieval.hits')} strategy={ret.attributes.get('retrieval.strategy')}")
     val = by_name("validate")[0]

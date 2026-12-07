@@ -164,6 +164,29 @@ def main() -> int:
     else:
         check("当前没有待退役的同文副本（体检已收敛）", True, "suggest 返回空")
 
+    # ---------- ⑤b 按批次退役 ----------
+    print("\n⑤b prune：按批次目录退，只碰测试源")
+    st = rt.stale_batches(keep_batches=3)
+    check("批次目录能按源 root 正切成多个（切错会全归成一批，一个都不退）",
+          st["batches"] > 3, f"{st['batches']} 个批次目录")
+    testing = set(registry.test_sources())
+
+    from trino.dbapi import connect
+    _c = connect(host="localhost", port=8080, user="contexta",
+                 catalog="iceberg", schema="silver")
+    _cur = _c.cursor()
+    if st["retire"]:
+        ids = ", ".join(f"'{a}'" for a in st["retire"][:300])
+        _cur.execute(f"SELECT DISTINCT source_id FROM iceberg.silver.doc_chunk "
+                     f"WHERE asset_id IN ({ids})")
+        srcs = {r[0] for r in _cur.fetchall()}
+        check("prune 要退的资产全部来自测试源", srcs <= testing, f"涉及源 {srcs}")
+    else:
+        check("prune 没有可退的（上一轮刚收过）", True, "空集")
+    check("prune 的保留集与退役集不相交（一个资产不能既留又退）",
+          not (set(st["keep"]) & set(st["retire"])),
+          f"留 {len(st['keep'])} / 退 {len(st['retire'])}")
+
     # 理由必填：太短的拒绝
     try:
         rt.retire(["doc_deadbeefdeadbeef"], "清理")
