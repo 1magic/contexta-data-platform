@@ -38,6 +38,27 @@
 于是金标集慢慢变成一个「什么都能答对」的集合，拒答能力从来没被测过，
 而它在真实使用里恰恰是最要紧的 —— 用户问一个库里没有的东西，
 系统一本正经地编，比它说「没找到」糟糕得多。
+
+
+────────────────────────────────────────────────────────────────────────
+dev / holdout：调参和出结论不能是同一批题
+────────────────────────────────────────────────────────────────────────
+41 条上量出「hybrid 比 vector 低 15.2pt」之后，一个很自然的下一步是调权重把它调上去。
+**但那 41 条已经当过验收集了。** 在上面试 20 组参数、挑最好的那组，
+挑出来的是「在这 41 条上最好看」，不是「融合变好了」——
+差别不会出现在报告里，它会出现在三个月后「当时明明提升了，线上怎么没有」。
+
+所以切一份 holdout（切法见 `golden_v1.yaml` 的 `split:` 块，写死 id 不随机）：
+
+    dev      调参随便试，试多少次都不心疼
+    holdout  只出结论，**只跑一次**
+
+纪律怎么落地：`publish()` 把 `split` 写进 `ops.eval_report`，于是
+「这份 holdout 被看过了几次」变成一个能 SELECT 出来的数，而不是一个要靠人记住的约定。
+`holdout_runs()` 就是那个查询；跑第二次时 CLI 会明确警告。
+
+`split='full'` 留着不并进 `dev`：以前那些 41 条的报告，正是在「验收集上试参数」
+的证据（待办 36 记的就是这件事）。改写成 dev 会让这段历史消失。
 """
 
 from __future__ import annotations
@@ -72,6 +93,10 @@ DEFAULT_GOLDEN = DATA_MODEL / "evals" / "golden_v1.yaml"
 # 策略类答错一档是「答错」，而复盘时要找的人不同（前者查切片与召回，后者查语料）。
 # 合成一类的代价不是分不清，是 by_kind 那张表看不出是哪一半在退化。
 KINDS = ("error_code", "procedure", "policy", "multi_hop", "no_answer")
+
+# 三种切分。`full` 不是 `dev + holdout` 的别名 —— 它是 v1 时代「不切」的那份，
+# 现在仍然可跑（用来对比「同一批题上，切之前和切之后的数是不是同一个」）。
+SPLITS = ("full", "dev", "holdout")
 
 # 六个指标的位置。前三个现在填得出来，后三个等真模型 / 真实语料。
 # **留空比编一个数好**：一个恒为 0 的延迟指标会让人以为「很快」。
@@ -178,7 +203,71 @@ def load(path: str | Path | None = None) -> tuple[dict, list[Case]]:
             f"无答案类 {no_answer_n}/{len(cases)} = {ratio:.0%}，要求 ≥ {min_ratio:.0%}。"
             "不足就测不出拒答能力，而那正是 RAG 最该被验证的能力",
         )
+    validate_split(raw, cases)
     return raw, cases
+
+
+def holdout_ids(raw: dict) -> set[str]:
+    """从 YAML 的 `split:` 块取 holdout 的 id 集合。没写就是空集（= 不切）。"""
+    block = raw.get("split") or {}
+    return {str(x) for x in (block.get("holdout") or [])}
+
+
+def validate_split(raw: dict, cases: list[Case]) -> None:
+    """切分必须自洽。**这是结构校验，不是模型评估** —— 它能拦住的错都很蠢，
+    但每一个都蠢得足以让结论失效：
+
+      · holdout 里的 id 在 cases 里不存在（改名了没同步）→ 切分静默变小
+      · 两边都空的 kind（某个类全进了 holdout）→ 那一类在 dev 上无法调参
+      · holdout 为空但写了 split 块 → 「以为切了，其实没切」，最坏的一种
+      · holdout 覆盖全部 cases → dev 一条不剩，调参无从谈起
+      · 无答案类在 holdout 里一条都没有 → 拒答指标在验收集上是 null，
+        而 null 看起来像「还没评」，不会有人去修
+    """
+    block = raw.get("split") or {}
+    if not block:
+        return  # 没写就是没切，合法（v0 那种小集合）
+
+    hold = holdout_ids(raw)
+    all_ids = {c.id for c in cases}
+    if not hold:
+        raise DatasetRejected(
+            "split_empty", "写了 split 块但 holdout 是空的 —— 那等于没切，而报告会显示 split=holdout"
+        )
+    unknown = hold - all_ids
+    if unknown:
+        raise DatasetRejected("split_unknown_id", f"holdout 里有不存在的 id：{sorted(unknown)[:5]}")
+    if len(hold) >= len(cases):
+        raise DatasetRejected("split_all_holdout", f"holdout 覆盖了全部 {len(cases)} 条，dev 一条不剩")
+
+    by_kind: dict[str, list[str]] = {}
+    for c in cases:
+        by_kind.setdefault(c.kind, []).append(c.id)
+    for kind, ids in by_kind.items():
+        h = [i for i in ids if i in hold]
+        if not h:
+            raise DatasetRejected(
+                "split_kind_missing",
+                f"{kind} 这一类（{len(ids)} 条）全在 dev 上，holdout 里一条没有 —— "
+                "这一类在验收集上测不出东西，而 by_kind 那张表只会少一行，不会红",
+            )
+        if len(h) == len(ids):
+            raise DatasetRejected(
+                "split_kind_all_holdout",
+                f"{kind} 这一类全在 holdout 上，dev 里一条没有 —— 这一类无法参与调参",
+            )
+
+
+def cases_for(raw: dict, cases: list[Case], split: str) -> list[Case]:
+    """按切分挑出要跑的那些条目。`full` 原样返回（不排序，保持 YAML 里的顺序）。"""
+    if split not in SPLITS:
+        raise ValueError(f"未知切分 {split!r}（可选：{', '.join(SPLITS)}）")
+    if split == "full":
+        return cases
+    hold = holdout_ids(raw)
+    if split == "holdout":
+        return [c for c in cases if c.id in hold]
+    return [c for c in cases if c.id not in hold]
 
 
 # ------------------------------------------------------------------ 判分
@@ -206,15 +295,36 @@ def run(
     mode: str = "hybrid",
     top_k: int = 5,
     label: str = "",
+    split: str = "full",
+    fusion_kwargs: dict | None = None,
 ) -> dict:
     """跑完整评测，返回报告 dict。不落库（落库由 `publish()` 或 CLI 决定）。"""
+    if split == "holdout" and fusion_kwargs:
+        # **这条是硬约束，不是提醒。** 「不拿 holdout 调参」写在任何地方都只是劝告，
+        # 因为想调的人总能跑一遍、看一眼、再改回去 —— 而那一刻 holdout 已经
+        # 参与了判断，报告上却什么都看不出来。
+        #
+        # 把它做成「带参数就拒绝」，代价是「我想在 holdout 上复现某组参数」做不到。
+        # 那个代价可以接受：复现本来就该在 dev 上做，holdout 只回答
+        # 「默认参数下，融合是不是还不如单路」这一个问题。
+        raise DatasetRejected(
+            "holdout_tuning_refused",
+            "holdout 只能用默认参数跑。带 fusion_kwargs 跑一次，它就不再是 holdout 了 —— "
+            "调参请用 split='dev'（serve.tune 就是干这个的）。",
+        )
     raw, cases = load(path)
     scoring = raw.get("scoring") or {}
     top_k = int(scoring.get("top_k", top_k))
+    cases = cases_for(raw, cases, split)
+    if not cases:
+        # 不抛异常是因为调用方可能是 `tune` 那种批量循环，抛了就要每处 try。
+        # 但空报告会被 summarize 算成一堆 null —— 所以在这里就拦住，
+        # 让「切分选错了」变成一句明确的话，而不是一份全是横线的报告。
+        raise DatasetRejected("split_empty_run", f"split={split} 挑不出任何条目")
 
     outcomes: list[CaseOutcome] = []
     for case in cases:
-        r = rag.answer(case.question, top_k=top_k, mode=mode)
+        r = rag.answer(case.question, top_k=top_k, mode=mode, fusion_kwargs=fusion_kwargs)
         d = r.as_dict()
         # `top_k_hit_rate` 量的必须是**检索**：top-k 的结果里有没有期望锚点。
         #
@@ -239,11 +349,15 @@ def run(
             )
         )
 
-    return summarize(outcomes, mode=mode, top_k=top_k, label=label, source=str(path or DEFAULT_GOLDEN))
+    return summarize(
+        outcomes, mode=mode, top_k=top_k, label=label,
+        source=str(path or DEFAULT_GOLDEN), split=split,
+    )
 
 
 def summarize(
-    outcomes: list[CaseOutcome], mode: str, top_k: int, label: str, source: str
+    outcomes: list[CaseOutcome], mode: str, top_k: int, label: str, source: str,
+    split: str = "full",
 ) -> dict:
     answered = [o for o in outcomes if o.case.kind != "no_answer"]
     no_answer = [o for o in outcomes if o.case.kind == "no_answer"]
@@ -290,6 +404,9 @@ def summarize(
         "mode": mode,
         "top_k": top_k,
         "source": source,
+        # 切分必须进报告。否则「hybrid 41 条 0.697」和「hybrid 15 条 0.60」
+        # 并排放在一起时，看不出分母不是同一批题 —— 而两张表的列头一模一样。
+        "split": split,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "n_cases": len(outcomes),
         # 这一列要显眼：它涨上去意味着这份报告能说明的东西变少了，
@@ -332,13 +449,15 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
     with lx.pg_conn() as conn:
         conn.execute(
             """
-            INSERT INTO ops.eval_report (eval_report_id, golden_set_size, metrics, passed, note)
-            VALUES (%s, %s, %s::jsonb, %s, %s)
+            INSERT INTO ops.eval_report
+                (eval_report_id, golden_set_size, metrics, passed, note, split)
+            VALUES (%s, %s, %s::jsonb, %s, %s, %s)
             ON CONFLICT (eval_report_id) DO UPDATE
                SET golden_set_size = EXCLUDED.golden_set_size,
                    metrics = EXCLUDED.metrics,
                    passed = EXCLUDED.passed,
-                   note = EXCLUDED.note
+                   note = EXCLUDED.note,
+                   split = EXCLUDED.split
             """,
             (
                 eid,
@@ -346,10 +465,53 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
                 json.dumps(report["metrics"], ensure_ascii=False),
                 passed,
                 f"{report['label']} / {report['n_cases']} 条（已标注 {labeled}）",
+                report.get("split", "full"),
             ),
         )
         conn.commit()
-    return {"eval_report_id": eid, "golden_set_size": labeled, "passed": passed}
+    return {
+        "eval_report_id": eid,
+        "golden_set_size": labeled,
+        "passed": passed,
+        "split": report.get("split", "full"),
+    }
+
+
+def holdout_runs(conn=None) -> list[dict]:
+    """这个数据集上的 holdout 被跑过几次，按时间倒序。
+
+    **这是纪律的物理载体，不是统计报表。** 「holdout 只用一次」这句话
+    写在任何地方都只是一句劝告；写进库里之后，第二次跑就有一个数可以指着它。
+
+    返回空列表 = 还没跑过（可以跑）。返回 1 条 = 跑过了（结论已经出了，
+    再跑得到的是「另一个结论」，不是「更可靠的结论」）。
+    """
+    sql = """
+        SELECT eval_report_id, split, golden_set_size, metrics, created_at
+          FROM ops.eval_report
+         WHERE split = 'holdout'
+         ORDER BY created_at DESC
+    """
+    own = conn is None
+    ctx = lx.pg_conn() if own else None
+    c = ctx.__enter__() if own else conn
+    try:
+        rows = c.execute(sql).fetchall()
+    finally:
+        if own:
+            ctx.__exit__(None, None, None)
+    out = []
+    for r in rows:
+        m = r[3] or {}
+        out.append({
+            "eval_report_id": r[0],
+            "split": r[1],
+            "n": r[2],
+            "top_k_hit_rate": m.get("top_k_hit_rate"),
+            "refusal_accuracy": m.get("refusal_accuracy"),
+            "created_at": r[4].isoformat() if r[4] else None,
+        })
+    return out
 
 
 def main() -> int:  # pragma: no cover - CLI
@@ -363,13 +525,17 @@ def main() -> int:  # pragma: no cover - CLI
     ap.add_argument("--label", default=None, help="报告里的标签（默认用 mode，compare 时必用）")
     ap.add_argument("--publish", action="store_true", help="同时写进 ops.eval_report")
     ap.add_argument("--compare", action="store_true", help="三路都跑，打印对比表")
+    ap.add_argument("--split", default="full", choices=SPLITS,
+                    help="跑哪一部分：full=全量 / dev=调参 / holdout=出结论（只跑一次）")
     args = ap.parse_args()
 
     try:
         if args.compare:
             reports = {}
             for m in ("lexical", "vector", "hybrid"):
-                reports[m] = run(args.golden, mode=m, top_k=args.top_k, label=m)
+                reports[m] = run(args.golden, mode=m, top_k=args.top_k,
+                                 label=f"{m}@{args.split}", split=args.split)
+            print(f"切分 {args.split}：{reports['hybrid']['n_cases']} 条")
             print(f"{'模式':10s} {'top-k 命中':>10s} {'引用正确':>10s} {'拒答准确':>10s}  未标注")
             for m, r in reports.items():
                 mt = r["metrics"]
@@ -382,12 +548,20 @@ def main() -> int:  # pragma: no cover - CLI
                 Path(args.out).write_text(
                     json.dumps(reports, ensure_ascii=False, indent=2), encoding="utf-8"
                 )
+            if args.publish:
+                for r in reports.values():
+                    publish(r)
+                print("三份报告都已落库（split=%s）" % args.split)
             return 0
 
+        if args.split == "holdout":
+            _warn_if_holdout_used()
+
         report = run(args.golden, mode=args.mode, top_k=args.top_k,
-                     label=args.label or args.mode)
-        print(json.dumps({k: report[k] for k in ("label", "n_cases", "n_unlabeled", "metrics", "by_kind")},
-                         ensure_ascii=False, indent=2))
+                     label=args.label or f"{args.mode}@{args.split}", split=args.split)
+        print(json.dumps(
+            {k: report[k] for k in ("label", "split", "n_cases", "n_unlabeled", "metrics", "by_kind")},
+            ensure_ascii=False, indent=2))
         if args.out:
             Path(args.out).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
             print(f"报告已写入 {args.out}")
@@ -397,6 +571,29 @@ def main() -> int:  # pragma: no cover - CLI
     except DatasetRejected as e:
         print(f"[拒收] {e.reason}：{e.detail}")
         return 4
+
+
+def _warn_if_holdout_used() -> None:
+    """跑 holdout 之前先查它被跑过几次。
+
+    写成「警告」而不是「拒绝」：拒绝会让人绕过它（换个 id 就跑了），
+    而警告会让人在按回车前看见那个数字。**能让人停一下的设计，
+    比能让人撞墙的设计活得久。**
+    """
+    try:
+        prev = holdout_runs()
+    except Exception as e:  # 库没起来不该挡住评测本身
+        print(f"[提示] 查不到历史 holdout 次数（{type(e).__name__}: {e}）")
+        return
+    if not prev:
+        print("[holdout] 第一次跑这份验收集。结论可以写，但只能写一次。")
+        return
+    print(f"[警告] 这份 holdout 已经跑过 {len(prev)} 次：")
+    for r in prev:
+        print(f"        {r['created_at']}  {r['eval_report_id']}  n={r['n']}  "
+              f"top-k={r['top_k_hit_rate']}")
+    print("       用第二次就不是 holdout 了 —— 它已经参与了你的判断。")
+    print("       要继续请说明「这次是复现已有结论，不是选参数」。")
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -210,8 +210,48 @@ def _vector_hits(conn, question: str, limit: int) -> list[dict]:
     return vx.search(conn, vx.encode_query(emb, question), limit)
 
 
+def _gate_by_top1(rows: list[dict], source: str,
+                  cutoffs: dict[str, float] | None = None) -> list[dict]:
+    """按 top1 判断这一路对「这个问句在语料里有没有答案」的表态。
+
+    **为什么这一层必须做，而不是留给融合层**（2026-12-08 实测）：
+    门槛原来只写在 `fusion.fuse()` 里，于是「能不能说没有」变成了融合模式的
+    专有能力 —— `mode='vector'` 永远返回 k 条，永远不拒答。实测 holdout 上
+    `vector` 的 `refusal_accuracy` 是 **0.0**，而它同时是命中率最高的模式（92%）。
+    两者合起来的意思是：**最准的那条路，恰恰最会编。**
+
+    更关键的对照：把这道门加在 vector 单路上之后，
+    `vector` 的结果与 `hybrid` **逐条相同**（dev 67%/67%，holdout 75%/75%）。
+    也就是说 hybrid 能拒答，靠的不是融合，是这道门；
+    融合本身在这套编码器下的贡献是零（甚至为负：它让词法路的
+    33% 去稀释向量路的 85%）。见 infra/README 待办 36 的结案记录。
+
+    门槛是**查询级**的：只看 top1，低于门槛整路清空。
+    逐条筛会把「第 2 名 0.193」也当成噪声丢掉（噪声上界 0.1326），
+    于是融合只拿到 1 条候选，退化成「一条向量结果 + 若干词法结果」。
+    """
+    if not rows:
+        return rows
+    # 门槛可以从外面覆盖。**必须能覆盖**，否则「关掉门槛会怎样」这个反事实
+    # 实验做不了 —— 而 m19 正是靠它证明「拒答能力来自门槛」。
+    # 第一版这里写死了 DEFAULT_CUTOFFS，于是 `ev.run(mode='vector',
+    # fusion_kwargs={'cutoffs': {'vector': -1}})` 这个调用**静默无效**：
+    # 参数被收下了、没人用、也不报错，实验结论反着读。
+    cuts = {**fusion.DEFAULT_CUTOFFS, **(cutoffs or {})}
+    cutoff = cuts.get(source)
+    if cutoff is None:
+        return rows
+    top = rows[0].get("score")
+    if top is None:
+        # 缺分数 = 这一路的契约坏了。放行会静默地全部通过门槛，
+        # 挡掉会让「这一路没召回」—— 两种都不报错，所以在这里炸。
+        raise ValueError(f"来源 {source!r} 的行缺 score 列，无法判断相关度")
+    return rows if top >= cutoff else []
+
+
 def retrieve(
-    question: str, limit: int, mode: str | None = None
+    question: str, limit: int, mode: str | None = None,
+    fusion_kwargs: dict | None = None,
 ) -> tuple[list[dict], dict, str]:
     """检索 + 取批次信息。返回 (hits, release, strategy)。
 
@@ -245,6 +285,9 @@ def retrieve(
 
         if mode == "vector":
             vec_hits = _vector_hits(conn, question, limit)
+            # 单路也必须能说「没有」。见 `_gate_by_top1`。
+            vec_hits = _gate_by_top1(vec_hits, "vector",
+                                     (fusion_kwargs or {}).get("cutoffs"))
             strategy = "vector"
         elif mode == "hybrid":
             vec_hits = _vector_hits(conn, question, PER_ROUTE)
@@ -261,7 +304,8 @@ def retrieve(
         elif mode == "vector":
             hits = vec_hits
         else:
-            hits = fusion.fuse({"lexical": lex_hits, "vector": vec_hits}, limit=limit)
+            hits = fusion.fuse({"lexical": lex_hits, "vector": vec_hits}, limit=limit,
+                               **(fusion_kwargs or {}))
 
         # 邻居扩展放在**融合之后**，三路共用。
         #
@@ -372,6 +416,7 @@ def answer(
     provider_name: str | None = None,
     trace_id: str | None = None,
     mode: str | None = None,
+    fusion_kwargs: dict | None = None,
 ) -> AnswerResult:
     t0 = time.perf_counter()
     tid = trace_id or new_trace_id()
@@ -386,7 +431,8 @@ def answer(
         "rag.top_k": top_k,
     }) as root:
         with tracing.span("retrieve") as sp_ret:
-            hits, release, strategy = retrieve(question, top_k, mode=mode)
+            hits, release, strategy = retrieve(question, top_k, mode=mode,
+                                               fusion_kwargs=fusion_kwargs)
             tracing.annotate(sp_ret, **{
                 "retrieval.strategy": strategy,
                 "retrieval.hits": len(hits),

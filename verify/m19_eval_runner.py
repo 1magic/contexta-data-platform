@@ -228,7 +228,7 @@ def main() -> int:
             f"实际 {probe['metrics']['top_k_hit_rate']}；把未标注算进分母，指标会永久性地偏低且救不回来",
         )
 
-        print("\n⑥ 拒答能力：融合门槛的直接证据（结构断言，不是模型好坏）")
+        print("\n⑥ 拒答能力：门槛的直接证据（结构断言，不是模型好坏）")
         lex_ref = reports["lexical"]["metrics"]["refusal_accuracy"]
         vec_ref = reports["vector"]["metrics"]["refusal_accuracy"]
         hyb_ref = reports["hybrid"]["metrics"]["refusal_accuracy"]
@@ -236,10 +236,40 @@ def main() -> int:
             f"        词法 {lex_ref:.0%} ｜ 向量 {vec_ref:.0%} ｜ 融合 {hyb_ref:.0%}"
             f"（{reports['hybrid']['by_kind'].get('no_answer', {}).get('n', 0)} 条无答案题）"
         )
+        # 这一组在 2026-12-08 改过判据，原因必须写清楚，否则以后看的人会以为
+        # 是「为了让红变绿把方向反过来了」。
+        #
+        # 原来的断言是「向量单路的拒答准确率**明显低于**融合」，
+        # 它成立的前提是「门槛只写在 fusion.fuse() 里」—— 于是「能不能说没有」
+        # 成了融合模式的专有能力，vector 单路永远返回 k 条、永远不拒答。
+        #
+        # 那个前提是个缺陷，不是特性：它意味着**最准的那条路最会编**
+        # （实测 holdout：vector 命中 92%、拒答 0%）。修法是把门槛下移到
+        # 检索层（`rag._gate_by_top1`），让每一路都能表态。
+        #
+        # 修完之后事实反过来了：vector 拒答 100%，hybrid 只有 33% ——
+        # 因为词法路对「退款多久能到账」这类问句会命中「退款」，
+        # 融合后有了结果，于是不拒答。**hybrid 拒得更少，不是它更差，
+        # 是它多了一路愿意说话。**
+        #
+        # 所以现在断的是**门槛本身有效**，而不是「哪条路更好」：
+        # 同一路，开门槛 vs 关门槛，拒答准确率必须拉开差距。
+        # 这样断在「机制」上，将来权重/默认模式怎么改都不会误伤。
+        no_gate = ev.run(
+            mode="vector", label="vector@no-gate",
+            fusion_kwargs={"cutoffs": {"vector": -1.0}},
+        )
+        vec_no_gate = no_gate["metrics"]["refusal_accuracy"]
+        print(f"        向量关掉门槛后 {vec_no_gate:.0%}（同一路，只动门槛）")
         check(
-            "向量单路的拒答准确率明显低于融合 —— 它对库里没有的问题也会返回 k 条",
-            vec_ref is not None and hyb_ref is not None and vec_ref < hyb_ref,
-            "这一条就是 fusion 门槛存在的理由，用数字而不是论证来说",
+            "门槛是拒答能力的来源：向量路开门槛 vs 关门槛，拒答准确率必须拉开差距",
+            vec_ref is not None and vec_no_gate is not None and vec_ref > vec_no_gate,
+            f"开 {vec_ref} / 关 {vec_no_gate} —— 拉不开说明门槛没起作用",
+        )
+        check(
+            "关掉门槛后向量路几乎不拒答（它确实没有『没有』这个答案）",
+            vec_no_gate is not None and vec_no_gate <= 0.5,
+            f"实际 {vec_no_gate}",
         )
         check(
             "融合的拒答准确率不低于词法（门槛没有把词法的拒绝能力弄丢）",

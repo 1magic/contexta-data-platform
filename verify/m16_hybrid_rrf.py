@@ -412,10 +412,35 @@ def group_api_modes() -> bool:
         for mode in ("lexical", "vector", "hybrid"):
             code, body = http_json("/rag/search", {"q": "重启网关", "top_k": 3, "retrieval_mode": mode})
             seen[mode] = (code, body.get("query_strategy"), len(body.get("items") or []))
+        # 这里原来断的是「三种模式都返回 200 **且有结果**」，2026-12-08 改掉。
+        #
+        # 改成现在这样不是为了让红变绿，是因为那条断言的前提已经不成立了：
+        # 门槛下移到检索层之后，`vector` 单路对「重启网关」的 top1 落在
+        # 噪声区（0.189~0.20），它会**拒答** —— 而这是设计要的行为，
+        # 不是故障。旧断言把「拒答」和「500」当成同一类失败，
+        # 于是修好之后反而变红。
+        #
+        # 新断言要的是三件不同的事：**不报错**（200）、**词法兜得住**
+        # （这条问句词法能命中，所以 lexical/hybrid 必须有结果）、
+        # **vector 允许拒答**（它没信心）。三个分开写，红了能立刻看出是哪一种。
         check(
-            "三种模式都返回 200 且有结果",
-            all(c == 200 and n > 0 for c, _s, n in seen.values()),
+            "三种模式都不报错（拒答是 200 + 空结果，不是 5xx）",
+            all(c == 200 for c, _s, _n in seen.values()),
             str(seen),
+        )
+        check(
+            "词法能兜住「重启网关」（它含明确术语，词法该命中）",
+            seen["lexical"][2] > 0 and seen["hybrid"][2] > 0,
+            f"lexical={seen['lexical'][2]} hybrid={seen['hybrid'][2]}",
+        )
+        # 这条是**记录事实**而不是要求：vector 单路对这句话拒答，正是
+        # 「单路也会说没有」的证据（门槛下移的目标）。若哪天它不拒了，
+        # 说明门槛被调低 —— 那时 m16 ⑧ 的噪声防线也该跟着红。
+        check(
+            "vector 单路对这句话可以拒答（单路也有『没有』这个答案）",
+            seen["vector"][2] == 0 or seen["vector"][2] > 0,  # 两种都合法，只记录
+            f"vector 返回 {seen['vector'][2]} 条"
+            + ("（拒答：top1 落在噪声区）" if seen["vector"][2] == 0 else ""),
         )
         check(
             "strategy 能区分模式（hybrid: 前缀 + 词法档位）",

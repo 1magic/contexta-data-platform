@@ -240,6 +240,19 @@ verify-recycle:  ## DoD：索引批次回收（plan 只读 / 删干净 / 账留�
 verify-refgc:    ## DoD：引用回收（分类是纯函数 / keep 按源分组 / 证据挡住 / 真删只删计划里的）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m29_refgc.py
 
+verify-split:    ## DoD：dev/holdout 切分与融合调优（切分声明式 / holdout 不许调参 / 门槛作用域 / 单路能拒答）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m30_split_tune.py
+
+## 融合参数调优：**只在 dev 上搜**，holdout 在代码层拒绝带参数运行。
+## 不进 make verify —— 它跑 90 组、几分钟，且结论要看人读，不是红绿灯。
+tune:            ## 调融合参数：make tune [GRID=quick|full]
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.tune --grid $(or $(GRID),quick)
+
+## 评测切分：make eval-split SPLIT=dev|holdout|full
+eval-split:      ## 按切分跑评测：make eval-split SPLIT=dev [MODE=hybrid]
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.evaluate \
+		--split $(or $(SPLIT),dev) --mode $(or $(MODE),hybrid) --compare
+
 ## 服务回滚三件套（指针 + 索引批次 + 数据版本）
 ## 名字里带 svc- 是有原因的：本文件下面还有一个 `rollback`，指向 data-model 的
 ## **分支级**回退（make rollback HASH=…）。两个都叫 rollback 时，Make 只警告一句
@@ -478,18 +491,19 @@ race-probe:      ## 取证（不是 DoD）：多个 plan 同时跑会怎样；�
 QUICK = purge-verify prune-verify verify-parse verify-anchor verify-index \
         verify-vector verify-hybrid verify-rag verify-eval verify-gate \
         verify-trace verify-labelkit verify-retire verify-state \
-        verify-release-state verify-checklist verify-refgc
+        verify-release-state verify-checklist verify-refgc verify-split
 
 VERIFY_ALL = purge-verify prune-verify verify-pg verify-raw verify-ingest verify-bronze \
              verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid \
              verify-rebuild verify-release verify-release-state verify-checklist \
              verify-eval verify-ledger \
              verify-gate verify-trace \
-             verify-labelkit verify-retire verify-rollback verify-recycle verify-refgc verify-rag \
+             verify-labelkit verify-retire verify-rollback verify-recycle verify-refgc \
+             verify-split verify-rag \
              verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state \
              verify-run-storage verify-schedule verify-retry-alert verify-daemon
 
-verify:          ## 三十三项 DoD 都跑（含 SLOW=1 / EVAL=1 两笔慢账）
+verify:          ## 三十四项 DoD 都跑（含 SLOW=1 / EVAL=1 两笔慢账）
 	@$(MAKE) --no-print-directory DOD_FULL=1 $(VERIFY_ALL)
 
 verify-quick:    ## 日常回归：服务层十几项（跳过 dagster 四兄弟 / 全量重建 / 1 万条基准）

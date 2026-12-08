@@ -87,12 +87,62 @@ DEFAULT_CUTOFFS: dict[str, float] = {
 # 融合后保留多少条。计划的 §B12 写的是「向量 50 + 词法 50 → 融合留 20」。
 DEFAULT_LIMIT = 20
 
+# 门槛作用在哪一层。**这个参数是 2026-12-08 补的，因为原来那一层写错了。**
+#
+# 模块 docstring 里的原话是「向量路缺席了『否定』这个能力」—— 那是一个
+# **查询级**的判断：这一路对「这个问句在语料里有没有答案」没有表态能力。
+# 但实现写成了逐条过滤（候选级）：分数低于门槛的行一个个丢掉。
+#
+# 两者在最关键的地方分道扬镳：
+#
+#   查询「备份怎么恢复」的向量分：0.201, 0.193, 0.149, 0.149, 0.126 …
+#   · 候选级（门槛 0.20）→ 只剩 1 条进融合，其余 49 条全被丢
+#   · 查询级（门槛 0.20）→ top1 = 0.201 ≥ 0.20，整路 50 条都进融合
+#
+# 前者让「融合」退化成「一条向量结果 + 若干词法结果」，而向量单路本来是
+# 76% —— 这才是 hybrid 67% < vector 76% 的主因（待办 36 原先的诊断
+# 「两路质量悬殊」只说对了一半，另一半在这里）。
+#
+# 根子是**量纲错配**：0.20 是用「top1 的分布」量出来的（噪声上界 0.1326 /
+# 真实下界 0.3078），却被用来过滤 top50 里的每一条。第 2 名 0.193 明明
+# 远高于噪声上界，还是被当成噪声丢掉 —— 因为它是「第 2 名」，不是「top1」。
+#
+# 查询级不是放松门槛：一个真的不存在的概念，top1 只有 0.08 < 0.20，
+# 整路照样清空，`m16 ④` 的「融合后 0 条」仍然成立。**变的是「谁跟谁比」**，
+# 不是「门槛多高」。
+#
+# 留 `candidate` 是为了能跑反事实（m16 会用它证明差异真实存在），
+# 不是给线上留一个「万一想退回去」的开关 —— 那个开关只会让人退回去而不解释。
+CUTOFF_SCOPES = ("query", "candidate")
+DEFAULT_CUTOFF_SCOPE = "query"
+
+# 每一路的权重。默认全 1.0 = 等权 = RRF 原论文的做法。
+#
+# **为什么现在把它做成参数（2026-12-08）**：待办 36 记的实测是 hybrid 0.697
+# < vector 0.849。等权的前提是「两路质量相当」，而实测词法 33% / 向量 85% ——
+# 前提不成立。等权融合在这个局面下的效果是**用一路 33% 去稀释一路 85%**。
+#
+# 但「加个权重参数」本身不是答案，只是把问题变成可测量的：
+# 如果 dev 上搜出来的最优权重是 `lexical≈0`，那结论不是「调好了」，
+# 是**「这套编码器下融合不该开」** —— 两个结论长得像，含义完全相反。
+# 调参结果见 `serve/tune.py` 与 infra/README 待办 36 的结案记录。
+#
+# 归一化：`fuse()` 内部把权重除以最大值，所以 {"lexical":1,"vector":2} 与
+# {"lexical":0.5,"vector":1} 完全等价。这不是偷懒 —— RRF 分只用于排序，
+# 整体乘一个常数不改变任何顺序，留着会让「权重 0.1/0.2」看起来像是「都很低」。
+DEFAULT_WEIGHTS: dict[str, float] = {
+    "lexical": 1.0,
+    "vector": 1.0,
+}
+
 
 def fuse(
     rankings: dict[str, list[dict]],
     cutoffs: dict[str, float] | None = None,
     k: int = RRF_K,
     limit: int = DEFAULT_LIMIT,
+    weights: dict[str, float] | None = None,
+    cutoff_scope: str = DEFAULT_CUTOFF_SCOPE,
 ) -> list[dict]:
     """把若干路的排序合成一个。
 
@@ -109,11 +159,28 @@ def fuse(
       ranks      各路排名，如 {"lexical": 3, "vector": 40}（排查时最有用的一列）
     """
     cuts = {**DEFAULT_CUTOFFS, **(cutoffs or {})}
+    wts = _normalized_weights(weights)
+    if cutoff_scope not in CUTOFF_SCOPES:
+        raise ValueError(f"未知门槛作用域 {cutoff_scope!r}（可选：{', '.join(CUTOFF_SCOPES)}）")
 
     merged: dict[str, dict] = {}
 
     for source, rows in rankings.items():
         cutoff = cuts.get(source, float("-inf"))
+
+        # ── 查询级门槛：先判「这一路对这个问题有没有答案」──────────────
+        # 只看 top1。它低于门槛 → 这一路整体清空（它答不上来）；
+        # 高于门槛 → 整路放行，后面的候选不再逐条比门槛。
+        #
+        # 为什么不是逐条比：门槛是「有答案 / 没答案」的分界线，
+        # 它的分母是「一次查询」，不是「一条候选」。拿它去筛第 30 名，
+        # 等于问「第 30 名够不够格当第一名」—— 这个问题没有意义。
+        if cutoff_scope == "query" and rows:
+            top = rows[0].get("score")
+            if top is None:
+                raise ValueError(f"来源 {source!r} 的行缺 score 列，无法判断相关度")
+            if top < cutoff:
+                continue
 
         # ── 同分块共享名次（competition ranking）──────────────────────────
         # RRF 的全部信息都在 `rank` 里。所以「名次」必须是这条路**真的排出来的**，
@@ -143,7 +210,7 @@ def fuse(
             # 界面表现是「这一路没召回任何东西」，查起来要翻三处代码。
             if score is None:
                 raise ValueError(f"来源 {source!r} 的行缺 score 列，无法判断相关度")
-            if score < cutoff:
+            if cutoff_scope == "candidate" and score < cutoff:
                 # 注意：**不是 break**。向量路的返回是降序，理论上之后的都更低 ——
                 # 但词法路是 `ORDER BY score DESC, object_uri`，同分不同块时
                 # 顺序由 object_uri 决定，不能假设单调。continue 只多遍历几行，
@@ -166,7 +233,7 @@ def fuse(
                     "sources": [],
                     "ranks": {},
                 }
-            slot["rrf_score"] += 1.0 / (k + rank)
+            slot["rrf_score"] += wts.get(source, 1.0) / (k + rank)
             slot["sources"].append(source)
             slot["ranks"][source] = rank
 
@@ -178,18 +245,43 @@ def fuse(
     return out[:limit]
 
 
+def _normalized_weights(weights: dict[str, float] | None) -> dict[str, float]:
+    """把权重归一化到最大值为 1。
+
+    归一化的理由不是「好看」，是**让参数空间没有冗余方向**：
+    RRF 分只用于排序，整体乘一个常数不改变任何顺序。不归一化的话，
+    `{"lexical":0.1,"vector":0.2}` 和 `{"lexical":1,"vector":2}` 是同一个模型
+    却被当成两组参数，网格搜索会把同一组结果搜两遍，而报告里出现两个不同的
+    「最优值」—— 挑哪个都行，也就意味着「最优权重是多少」这个问题没有答案。
+
+    **非法值 fail-closed**：负数权重会让「排得越后分越高」，这是符号错误，
+    不是调参；全 0 会让所有候选同分，排序退化成 chunk_id 字典序。
+    两者都不报错地跑出结果，而结果是错的 —— 所以在这里拦住。
+    """
+    w = {**DEFAULT_WEIGHTS, **(weights or {})}
+    for src, v in w.items():
+        if not isinstance(v, (int, float)) or v < 0:
+            raise ValueError(f"来源 {src!r} 的权重必须是非负数，实际 {v!r}")
+    top = max(w.values()) if w else 0.0
+    if top <= 0:
+        raise ValueError("所有权重都是 0 —— 融合分全为 0，排序会退化成 chunk_id 字典序")
+    return {src: v / top for src, v in w.items()}
+
+
 def fuse_two(
     lexical: list[dict],
     vector: list[dict],
     cutoffs: dict[str, float] | None = None,
     k: int = RRF_K,
     limit: int = DEFAULT_LIMIT,
+    weights: dict[str, float] | None = None,
 ) -> list[dict]:
     """`fuse` 的两路便捷写法。存在的理由只在可读性：
     调用点是 `fuse_two(lex=..., vec=...)` 比 `fuse({"lexical":..., "vector":...})` 少一层缩进，
     而融合的调用点会出现在检索、DoD、评测三处。
     """
-    return fuse({"lexical": lexical, "vector": vector}, cutoffs=cutoffs, k=k, limit=limit)
+    return fuse({"lexical": lexical, "vector": vector},
+                cutoffs=cutoffs, k=k, limit=limit, weights=weights)
 
 
 def explain(rows: list[dict]) -> str:
