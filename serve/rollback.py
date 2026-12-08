@@ -99,6 +99,7 @@ for p in (str(PLATFORM), str(CTX / "data-model")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+from serve import datafiles  # noqa: E402
 from serve import lexical_index as lx  # noqa: E402
 from serve import nessie  # noqa: E402
 from serve import release as rel  # noqa: E402
@@ -278,8 +279,8 @@ def state(env: str | None = None) -> dict:
 # ------------------------------------------------------- 第三件：数据侧（Nessie）
 
 
-def _probe_data(timeout: float = 25.0) -> tuple[bool, str]:
-    """真读一次 silver，回答「数据侧此刻能不能用」。
+def _probe_data() -> tuple[bool, str, dict]:
+    """真读一次 silver，回答「数据侧此刻能不能用」。**两关都过才算能。**
 
     ── 为什么不是「assign 返回 204 就算成功」──
     assign 只改一个引用，它不看被指过去的那棵树上到底有什么。退得太远的话，
@@ -291,26 +292,24 @@ def _probe_data(timeout: float = 25.0) -> tuple[bool, str]:
     `doc_chunk` 有行、`evidence_anchor` 有行 —— 缺任何一个，服务在线那条引用路径
     （`citations.fetch_anchors`）都会瘸一条腿。只差一行也算失败，
     因为这时候的失败是**整批**的，不是某一条脏数据。
-    """
-    from trino.dbapi import connect
 
-    try:
-        conn = connect(
-            host=os.environ.get("TRINO_HOST", "localhost"),
-            port=int(os.environ.get("TRINO_PORT", "8080")),
-            user="contexta", catalog="iceberg", schema="silver",
-        )
-        cur = conn.cursor()
-        counts = {}
-        for t in ("doc_chunk", "evidence_anchor"):
-            cur.execute(f"SELECT count(*) FROM iceberg.silver.{t}")
-            counts[t] = cur.fetchone()[0]
-    except Exception as e:  # noqa: BLE001 —— 跨存储读的失败种类太多，统一成「读不了」
-        return False, f"数据侧读不出来：{type(e).__name__}: {str(e)[:160]}"
-    empty = [t for t, n in counts.items() if not n]
-    if empty:
-        return False, f"数据侧读得到表但没行：{'/'.join(empty)} —— 退过头了"
-    return True, f"doc_chunk={counts['doc_chunk']} / anchor={counts['evidence_anchor']}"
+    ── 第二关是 2026-12-08 加的，因为第一关比它想表达的弱一格 ──
+    原来的判据是 `SELECT count(*)`。`EXPLAIN ANALYZE` 量出来：
+
+        SELECT count(*)        → TableScan Layout: []   Input: 795 rows (0B)
+        SELECT count(chunk_id) → TableScan               Input: 795 rows (19.41kB)
+                                                        Physical input: 44.92kB
+
+    第一行读的是 manifest 里记的 `record_count`，**一列都不读，文件都不打开**。
+    所以那批 parquet 全没了，`count(*)` 照样返回 795。待办 33 尾巴上那句
+    「不校验 MinIO 里的文件是否被 GC」，说的就是这个。
+
+    现在两关：真读一列 + 逐个 HEAD manifest 声明的文件（存在 + 大小一致）。
+    细节和「四种失败为什么要分开」在 `serve/datafiles.py` 头部。
+    返回三元组：拦不拦 / 给人看的一句话 / 结构化结论。
+    """
+    r = datafiles.check()
+    return r["ok"], r["detail"], r
 
 
 def data_state(commit: str | None = None) -> dict:
@@ -354,19 +353,34 @@ def data_rollback(commit: str, *, verify: bool = True, dry_run: bool = False) ->
     nessie.assign(commit, expected=cur_head)
 
     result = {"from": cur_head, "to": commit, "guard_tag": guard,
-              "verified": False, "detail": ""}
+              "verified": False, "detail": "", "objects": None,
+              "files": 0, "bytes": 0}
     if verify:
-        ok, detail = _probe_data()
+        ok, detail, objs = _probe_data()
         result["verified"] = ok
         result["detail"] = detail
+        result["objects"] = objs["verdict"]
+        result["files"] = objs["files"]
+        result["bytes"] = objs["bytes"]
         if not ok:
             # 退过去了但读不了 —— **立刻退回原位**，不把一个读不了的数据版本留给服务。
             # 这条路径看起来是「回滚失败」，其实是回滚在保护自己：
             # 它宁可退回一个能用的版本，也不留一个看起来对齐、实际查不动的位置。
             nessie.assign(cur_head, expected=commit)
-            raise RollbackRefused("data_unreadable",
+            # 退回原位之后**再读一次**。原来那句话写的是「原位置可读」，而它是在
+            # 没验证的情况下写的 —— 如果整个桶都坏了（GC 删了 main 还指着的文件），
+            # 退回去一样读不出来，那句话就是骗人的。两种情况的处置方向完全不同：
+            # 「退过头了」→ 换个近一点的 commit；「桶坏了」→ 去查存储，别再回滚。
+            back_ok, back_detail, _ = _probe_data()
+            tail = (f"原位置可读：{back_detail}" if back_ok
+                    else f"⚠ 原位置也读不出来：{back_detail}")
+            reason = {
+                datafiles.MISSING: "data_files_missing",
+                datafiles.MISMATCH: "data_files_truncated",
+            }.get(objs["verdict"], "data_unreadable")
+            raise RollbackRefused(reason,
                                   f"{detail}（已自动退回 {cur_head[:12]}，"
-                                  f"原位置可读 ref={guard}）")
+                                  f"ref={guard}；{tail}）")
     return result
 
 

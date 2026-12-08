@@ -262,6 +262,13 @@ eval-split:      ## 按切分跑评测：make eval-split SPLIT=dev [MODE=hybrid]
 svc-rollback:    ## 服务回滚：ROLLBACK=check|list|history|to <id>|align-data|restore|writers（窗口体检：谁可能在写）
 	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.rollback $(or $(ROLLBACK),check)
 
+## 数据文件校验：manifest 声明的每个 parquet 都在桶里、大小都对
+## 单独一个入口，是因为它不只服务于回滚 —— 将来接存储治理（Nessie GC）时，
+## 「这次清理有没有删错」要靠它回答。退出码分三种：0 通过 / 1 数据坏了 / 2 探针没电。
+data-files:      ## 数据文件校验：逐个 HEAD manifest 声明的 parquet（JSON=1 看全结构）
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.datafiles $(if $(JSON),--json,) \
+		$(if $(ENDPOINT),--endpoint $(ENDPOINT),)
+
 ## 索引批次回收：plan 只读，apply 才删
 recycle:         ## 回收索引批次：make recycle RECYCLE=plan|apply [KEEP=1] [BEFORE=2026-12-07T07:00]
 	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.recycle $(or $(RECYCLE),plan) \

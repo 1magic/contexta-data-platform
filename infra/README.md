@@ -38,7 +38,7 @@
 | **埋点** | ✅ 结构成立，span 能落地 | `retrieve / validate / generate` 三段 span + `rag.answer` 根 + `http.request` 入口。**三条路径三种形状**：正常四段齐；拒答只有 `retrieve`（**没有 `generate`**，这是「没证据不调模型」的结构证据）；降级四段齐但 `generate` 上标 `llm.degraded=true` 且 status **不是 ERROR**（降级是设计好的第二条路，标 ERROR 会让告警天天响；真故障才标，m22 有对照用例）。业务 `trace_id` 16 位（给人）与 OTel 32 位（给系统）并存，前者挂在**每一个** span 上。**span 现在有去处**：`CONTEXTA_OTEL_EXPORT=file|console|otlp`，默认仍是不导出（没有 collector，开了也只是往不存在的端口发，而那种失败静默）—— `file` 这一档不依赖新包，m22 第⑨组用干净子进程 + 对照组验「设了变量就落地、不设就不生成」。`/healthz` 的 `tracing` 改为三态（`off` / `on:discarded` / `on:file:…`）：`on` 本身不是答案 |
 | **回归门** | ⚠️ 机制成立，**现在返回 3** | `make gate` 拿上一版分数当基线，跌超阈值即 fail。三种结局必须分开：`pass` / `fail` / **`insufficient_evidence`**（没法比）—— 把第三种写成 pass 的后果不是当下的错，是长期的：基线一直 null、门禁天天绿，半年后所有人都以为「它在保护我们」，而它一次都没比过。**核心指标 `top_k_hit_rate` 不可比时整体不给 pass**（只看 `refusal_accuracy` 得出的 pass 一个字都没说检索质量，而大多数人只看颜色不看列名）。两个阈值缺一不可：`max_drop` 防跳水、`min_value` 防阴跌（只留前者，连续小幅下滑三个月后 95%→70% 全绿）。**现在的真结论是 3**：金标集 4/6 未标注，核心指标是 null —— 这是实话，不是故障。**2026-12-07 补一道口子**：没有基线时不再判 `insufficient_evidence`，改判**绝对下限**（`reason: "first_release"`）—— 原来那条路是个死锁：没有基线 → 不肯给结论 → 发布被拒 → 永远没有基线。「没法比」这一态必须留着，但它只适用于有基线而不可比，不适用于还没有基线 |
 | **上线清单** | ⚠️ 机制成立，**1 项阻断** | `make checklist`：五项都带**判据 + 证据 + 结论**，不接受「已确认」这种字 —— 一个写着「数据对账：已确认」的清单，读者分不出「真对过」「以为对过」「没对但不想被问」。三态 `ok / warn / blocked`，**warn 是「现在判断不了」，不是「差不多通过」**。现在的真实结论：2 通过 / 2 待定 / 1 阻断（评测证据 blocked —— 一份报告都没有，`make release` 会拒）。它**故意不进 `make verify`**：它现在必然有阻断项，一个天天红的 DoD 只会教育所有人「红是正常的」 |
-| **回滚三件套** | ✅ 成立 | `serve/rollback.py` + `serve/recycle.py` + `serve/nessie.py` + `make svc-rollback` / `make recycle` + `verify/m25`（59 条断言）+ `verify/m26`（35 条）+ `verify/m27`（13 条，发布态自洽）。**回滚窗口里有谁在写**（待办 35 / 坑 82）：`serve/writers.py` + `make svc-rollback ROLLBACK=writers`，五种状态分得开 —— `busy`（有 run 正在跑，**硬拒**）/ `queued`（排队中，还没写，不拒）/ `scheduled`（整点会来，不拒）/ `stale`（daemon 可能正在重启）/ `unknown`（读不到，**这一项没看成**，不拒）。回滚账里多一件 `window`，`result` 是 `ok` 或 `warn` —— **永远不是 failed**：窗口有写入者不是回滚失败，是回滚成功之后会被覆盖的风险，写成 failed 人会去修一件没坏的事。**两个读者之外还有第三个状态：指针指向的批次可以整个消失**（`m17` 真清空索引），那时服务「自称有一版、检索什么都返回不了」，而 30 项 DoD 全绿 —— 见坑 81。`m27` 负责让「悬空」在回归里是红的，`m17` 收尾则**把清空前的索引原样放回**（`serve/index_keep.py`，不再是「续接一个替代品」—— 续接修得了指针，修不了退路，见坑 83）。**写它之前，「superseded 批次是回滚的退路」是七处注释里的一句话，没有一行代码能把 ready 切回去。** 核心是「两个读者」：发布指针（`ops.release_pointer → manifest.components.index_release`）和检索（`idx.index_release WHERE state='ready'`）是两个独立的读者，只改一个**两边都不报错** —— 指针说 A 版、检索用 B 版。所以回滚必须一个事务同时写 `idx` 和 `ops`。**三件套**：指针 / 索引批次 / **数据版本（Nessie main）**。第三件的关键发现：**表的历史在 Nessie 的 commit 里，不在 Iceberg 的 snapshot 里** —— `silver.doc_chunk` 是**视图**（`FOR TIMESTAMP AS OF` 报 `NOT_SUPPORTED: Views do not support versioning`），物理表 `$snapshots` 只有 **1 条**（SQLMesh 用 CREATE OR REPLACE，每次重建都截断历史），而把 main assign 到 30 个 commit 之前，同一句 `count(*)` 从 346 变 **339**，视图定义一字未改。顺序「先 PG 后 Nessie」不是随便定的：两个中间态不等价（索引旧+数据新 = 旧锚点还在、引用点得开；索引新+数据旧 = 新锚点不在 → 引用全剔 → 拒答）。回滚前自动打 `pre_rollback_*` tag —— 不打的话回程票当场作废（**hash 不能当 ref 用**，引用名得字母开头）。**顺带修了一个一直没跑通的东西**：`lakehouse.catalog.assign_ref` 只发 query 不带 body，Nessie 回 400 `assignTo must not be null`，所以 `make rollback HASH=` **从来没成功执行过**（坑 69）。**回收（待办 16）的前提是「退得回去」**：语料 144 块却存了 428 行（3 倍），而删多余批次只有在「能从 manifest 的 data_snapshot 重建」时才是删除而不是销毁 —— 所以这两件事必须一起做，且顺序不能反。**2026-12-07 真跑过一遍**（发布 v1 `rel_20261207_065921_25ecfa` → 改一篇手册发 v2 `rel_20261207_070150_7a799f` → `svc-rollback to v1`）：`parts = {pointer: true, index: true, data: true}`、`data_lag=False`、检索真的返回回滚前的那段文字（`ramp 10,50,100` 而不是 v2 的 `5,25,100`）。**真跑暴露了三件单测造不出来的事**：① 文档改版后 v1/v2 两版内容同时进了索引（坑 75 的姊妹坑，修在 `doc_chunk` 只切 `current_asset_id`）；② 回滚完成 4 秒后 dagster 定时作业把 main 又写回去了，而回滚报告还写着 `complete`（坑 76）；③ SQLMesh 的**物理层和虚拟层可以不同步** —— `--restate-model` 只重跑物理层，视图可以一直指着旧表（坑 77）|
+| **回滚三件套** | ✅ 成立 | `serve/rollback.py` + `serve/recycle.py` + `serve/nessie.py` + `make svc-rollback` / `make recycle` + `verify/m25`（73 条断言）+ `verify/m26`（35 条）+ `verify/m27`（13 条，发布态自洽）。**回滚窗口里有谁在写**（待办 35 / 坑 82）：`serve/writers.py` + `make svc-rollback ROLLBACK=writers`，五种状态分得开 —— `busy`（有 run 正在跑，**硬拒**）/ `queued`（排队中，还没写，不拒）/ `scheduled`（整点会来，不拒）/ `stale`（daemon 可能正在重启）/ `unknown`（读不到，**这一项没看成**，不拒）。回滚账里多一件 `window`，`result` 是 `ok` 或 `warn` —— **永远不是 failed**：窗口有写入者不是回滚失败，是回滚成功之后会被覆盖的风险，写成 failed 人会去修一件没坏的事。**两个读者之外还有第三个状态：指针指向的批次可以整个消失**（`m17` 真清空索引），那时服务「自称有一版、检索什么都返回不了」，而 30 项 DoD 全绿 —— 见坑 81。`m27` 负责让「悬空」在回归里是红的，`m17` 收尾则**把清空前的索引原样放回**（`serve/index_keep.py`，不再是「续接一个替代品」—— 续接修得了指针，修不了退路，见坑 83）。**写它之前，「superseded 批次是回滚的退路」是七处注释里的一句话，没有一行代码能把 ready 切回去。** 核心是「两个读者」：发布指针（`ops.release_pointer → manifest.components.index_release`）和检索（`idx.index_release WHERE state='ready'`）是两个独立的读者，只改一个**两边都不报错** —— 指针说 A 版、检索用 B 版。所以回滚必须一个事务同时写 `idx` 和 `ops`。**三件套**：指针 / 索引批次 / **数据版本（Nessie main）**。第三件的关键发现：**表的历史在 Nessie 的 commit 里，不在 Iceberg 的 snapshot 里** —— `silver.doc_chunk` 是**视图**（`FOR TIMESTAMP AS OF` 报 `NOT_SUPPORTED: Views do not support versioning`），物理表 `$snapshots` 只有 **1 条**（SQLMesh 用 CREATE OR REPLACE，每次重建都截断历史），而把 main assign 到 30 个 commit 之前，同一句 `count(*)` 从 346 变 **339**，视图定义一字未改。顺序「先 PG 后 Nessie」不是随便定的：两个中间态不等价（索引旧+数据新 = 旧锚点还在、引用点得开；索引新+数据旧 = 新锚点不在 → 引用全剔 → 拒答）。回滚前自动打 `pre_rollback_*` tag —— 不打的话回程票当场作废（**hash 不能当 ref 用**，引用名得字母开头）。**顺带修了一个一直没跑通的东西**：`lakehouse.catalog.assign_ref` 只发 query 不带 body，Nessie 回 400 `assignTo must not be null`，所以 `make rollback HASH=` **从来没成功执行过**（坑 69）。**回收（待办 16）的前提是「退得回去」**：语料 144 块却存了 428 行（3 倍），而删多余批次只有在「能从 manifest 的 data_snapshot 重建」时才是删除而不是销毁 —— 所以这两件事必须一起做，且顺序不能反。**2026-12-07 真跑过一遍**（发布 v1 `rel_20261207_065921_25ecfa` → 改一篇手册发 v2 `rel_20261207_070150_7a799f` → `svc-rollback to v1`）：`parts = {pointer: true, index: true, data: true}`、`data_lag=False`、检索真的返回回滚前的那段文字（`ramp 10,50,100` 而不是 v2 的 `5,25,100`）。**真跑暴露了三件单测造不出来的事**：① 文档改版后 v1/v2 两版内容同时进了索引（坑 75 的姊妹坑，修在 `doc_chunk` 只切 `current_asset_id`）；② 回滚完成 4 秒后 dagster 定时作业把 main 又写回去了，而回滚报告还写着 `complete`（坑 76）；③ SQLMesh 的**物理层和虚拟层可以不同步** —— `--restate-model` 只重跑物理层，视图可以一直指着旧表（坑 77）；④ **数据侧的探针原来只读元数据** —— `count(*)` 的物理输入是 0 B，文件全没了照样绿，现在补上「真读一列 + 逐个 HEAD」（坑 91）|
 | **引用回收** | ⚠️ 机制成立，欠账 689 | `serve/refgc.py` + `make refgc` + `verify/m29`（32 条）。**先看量到的数**：Nessie 里 **691 个 tag**，689 个是接入锚点（`<源>.<batch>.<commit8>`），2 个是回程票，0 个发布锚点 —— 待办 10 写下时那句「还来得及定规矩」描述的是一个三周前才存在的世界。判据不是年龄，是**谁还指着它**：删 tag 不删数据（commit 在历史 DAG 里还在），删的是**可寻址性** —— `hash` 不能当 ref 用，所以「按那一批重读」只有具名引用做得到。保护集五类：`main` / `release_*` / 被 `run_evidence.detail->>'tag'` 指着 / **每个源最近 20 个** / 名字不认识的。**「每个源」这三个字是实测撞出来的**：全局取最近 20 个时，421 个 `seed_verify` 锚点会把四个生产源挤得一个不剩，而报告照样写着「保护了 20 个」。默认 `safe` 档实测可删 **0 个** —— 剩下 689 个全被证据链指着，这不是工具没干活，是**第一次把账算清**：`reclaimable_now` / `blocked_by_evidence` / `orphan_evidence` 三笔分开记，因为指向三个不同动作（删 / 定保留期 / 查事故）。第三笔是顺手量出来的：**32 条**证据指着但引用已经没了 —— 「拿 `detail->>'tag'` 读那一批」这条路在 721 次里**已经失败过 32 次**，而此前没有任何代码同时看「证据」和「引用」两边，所以它一直不可见。要动那 689 个得 `--tier aged`，代价写在删之前（`would_orphan_evidence`）——**保留期是要人做的决定，不是一条参数顺手做掉的** |
 | **请求台账** | ✅ 机制成立，流量未成 | `ops.chat_log`（append-only，一次问答一行）+ `ops.bad_case`（待办，可流转）。**核心是快照**：每次检索的 `chunk_id`+分数存进 `retrieval` jsonb，所以「用 trace_id 复现当次检索」不是再跑一遍，而是逐条比 —— 四种 verdict 指向四个不同的人（检索没变 / 确定性坏了 / 批次换了 / 语料里真没有）。回放只跑到 `retrieve()` 不重答，变量减到一个：索引。`origin` 必填无默认（评测 60 条 + DoD 20 条 + 线上 200 条混着算 P95 得到的是第四个数）。**修掉了一条自己造的错**：DoD 走真接口，`_record()` 曾把 origin 写死 `api`，于是 33 行测试流量冒充线上流量、把 P95/覆盖率/成本一起拉偏且看起来完全正常。现在写入侧读 `CONTEXTA_RECORD_ORIGIN`（DoD 设成 `verify`），清理侧 `purge()` 硬拒 `api`，`make verify` 开头先清 verify。**没成的是流量**：`origin=api` 现在是 0 行 —— 这个项目还没有用户，而 0 比伪装成 33 更可信 |
 | **混合检索** | ⚠️ 结构成立，**增益为零** | RRF 融合（k=60，只看排名，分数不混用）。**向量路没有「没有」这个答案** —— 它永远返回 k 条，所以每路要过相关度门槛（实测噪声上界 0.1890 / 真实下界 0.2225，门槛取 0.20；换编码器忘了重量，DoD 会红）。反事实：语料里不存在的概念 → 词法 0 条 / 向量 5 条 / **融合 0 条**，关掉门槛则 10 条。**2026-12-08 切 dev/holdout 后的结论**：门槛下移到检索层（`rag._gate_by_top1`）让单路也能拒答之后，hybrid 与 vector 的命中率**逐条相同**（dev 67%/67%，holdout 75%/75%），拒答率 hybrid 反而低 40~67pt（80% vs 40% / 100% vs 33%）。**融合在这套编码器下的独立贡献是零**，`hybrid ≥ vector + 5pt` 的前置是换真嵌入，不是继续调参（坑 88 / 待办 36）。 |**未验**：计划的 `hybrid ≥ vector + 5pt` —— 语料是合成的、没有标注集，不假装能测 |
@@ -4620,6 +4620,67 @@ retired_asset 的作用域  ⊂  serving:false 的源
 
 ---
 
+### 坑 91：判据停在元数据层，而它想证明的事在对象层 —— `count(*)` 一个字节都不读
+
+待办 33 的尾巴上挂了很久的一句话：
+
+> `_probe_data()` 只查 `doc_chunk` / `evidence_anchor` 两张表的行数，不校验 MinIO 里的
+> 文件是否被 GC —— assign 不检查这个，被 GC 掉的话查的时候才炸。
+
+它读起来像一句「以后再说」的备注。量了一下，它是一条**判据失效**：
+
+```
+EXPLAIN ANALYZE SELECT count(*)        FROM iceberg.silver.doc_chunk
+    TableScan[...]  Layout: []          Input: 795 rows (0B)
+EXPLAIN ANALYZE SELECT count(chunk_id) FROM iceberg.silver.doc_chunk
+    TableScan[...]                      Input: 795 rows (19.41kB)
+                                        Physical input: 44.92kB
+```
+
+`Layout: []` = **一列都不读**；`0B` 是因为 Trino 直接用 manifest 里记的 `record_count`
+回答了 `count(*)`，**连 parquet 文件都不打开**。也就是说那批文件全被删光，
+这条探针照样返回 795、照样判「数据侧可用」，而第一次真读那一列的人才会炸。
+
+**这一课不是「再加一层保险」，是「判据的强度可以量」。** 问一句「它到底读了多少字节」
+比问「它检查了吗」有用得多 —— 一个自称在检查存储、实际只读了元数据的检查，
+和它想检查的东西之间隔着一整个 Iceberg 元数据层。
+
+**修法两关**（`serve/datafiles.py`）：
+
+1. **真读一列**：`count(<NOT NULL 的 id 列>)`。物理输入 > 0 才算读过。
+   `count(可空列)` 会把 NULL 数掉，一张全 NULL 的列会让探针误报「没行」。
+2. **逐个 HEAD**：`$files` 元数据表拿到 manifest 声明的每个文件（**含 delete 文件**，
+   merge-on-read 之后 position delete 被删会让查询静默少行），
+   再对桶里发 HEAD，比 `file_size_in_bytes`。**只判 `exists()` 不够** ——
+   被截断、半写入的对象**仍然存在**，只在读的时候炸。
+
+三个坑在实现里各占一行注释，但都会咬人：
+
+- **`$files` 挂不到视图上。** `doc_chunk` / `evidence_anchor` 都是视图，必须从
+  `information_schema.views.view_definition` 里解析出
+  `FROM iceberg.sqlmesh__silver.silver__doc_chunk__2702960575` —— 而这个名字带
+  SQLMesh 版本号，**换个 commit 就换名字**。写死的话今天绿、下次 plan 之后悄悄失效，
+  症状是「文件校验永远通过」。
+- **四种失败必须分开**：`missing`（manifest 指着、桶里没有）/ `mismatch`（在但大小不对）
+  → 数据坏了，回滚必须拒；`unreachable`（探针自己连不上）/ `unresolved`（视图解析不出来、
+  `$files` 查不动）→ **不是数据坏了**。
+  它们不拦回滚，理由是出现的前提：第一关刚从**这个桶**里读出了字节，桶就是通的；
+  这时 HEAD 失败只可能是探针进程自己的 endpoint / 凭据不对（宿主机与容器两套网络位置，
+  坑 3 的同一个来源），`$files` 失败只可能是视图定义的写法变了。
+  为一个配置 / 解析问题去回退一次成功的回滚，是拿体检仪的电池去修身体。
+  **这一条也防了一种很难看的错**：解析器一改就判 `unreadable`，于是一批本来该成功的
+  回滚被拒，而人会去查数据。
+- **「不拦」不等于「不管」**：`m25` ⑫ 有一条断言「真环境里 verdict 不许是 unreachable」，
+  另有一条断言「没电的时候 detail 里必须带 endpoint」。配置没生效和配置生效走同一条
+  代码路径时，只有结构断言抓得住 —— 坑 87 / 89 的同一课。
+
+**顺带修了一句谎话**：回滚被拒时原来写「已自动退回 X，原位置可读」，
+而「可读」是没验证就写下的。现在退回原位之后**再探一次**：能读才是「退过头了」
+（换个近一点的 commit），读不了就是「桶本身坏了」（去查存储，别再回滚）。
+两种情况给下一个人指的处置方向完全相反。
+
+---
+
 ## 目录
 
 ```
@@ -4995,8 +5056,10 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     顺带否掉了原方案里「让读者按 manifest 钉的 commit 读」这条路：
     Trino 认不出 `catalog@ref`（CATALOG_NOT_FOUND），而 Iceberg 层的 time travel
     在这个项目里根本用不上（`silver.doc_chunk` 是视图，物理表只有 1 个 snapshot）。
-    **仍然没做**：`_probe_data()` 只查 `doc_chunk` / `evidence_anchor` 两张表的行数，
-    不校验 MinIO 里的文件是否被 GC —— assign 不检查这个，被 GC 掉的话查的时候才炸。
+    **尾巴（2026-12-08 已收）**：`_probe_data()` 原来只查两张表的行数，不校验 MinIO 里的
+    文件是否被 GC —— 而实测那两句 `count(*)` 的**物理输入是 0 B**（读的是 manifest 的
+    `record_count`，连 parquet 都不打开）。现在两道闸：真读一列 + 逐个 HEAD manifest
+    声明的每个文件（存在 + 大小一致），见 `serve/datafiles.py` / `make data-files` / 坑 91。
 
 34. ~~**语料是假的，所以分数也是假的**~~ —— **已做（2026-12-07，ADR 0012）**：
     `seeds/corpus/` 15 篇真实运维手册 + `make seed-corpus`；`evals/golden_v1.yaml` 41 条

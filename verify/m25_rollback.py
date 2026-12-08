@@ -29,6 +29,12 @@
   ⑦ 可逆：再滚回新批次，一切复原。
   ⑧ `targets()`：能回的都列出来，不能回的带**理由**（不是不出现）。
   ⑨ `data_lag`：回滚之后数据没退这件事必须被报出来，而不是被「回滚成功」盖过去。
+  ⑫ 数据侧的判据必须落到**对象**上。这一节先量一件事：同一张表
+     `count(*)` 的物理输入是 **0 B**（读的是 manifest 的 record_count，文件都不打开），
+     `count(列)` 才真读。不先把这个数量出来，后面所有断言都只是在说「又加了一段代码」。
+     然后用**构造输入**验三种失败分得开（missing / mismatch / unreachable），
+     并断言真环境里不许是 unreachable —— 配置没生效和配置生效走同一条代码路径时，
+     只有结构断言抓得住（坑 87 / 89）。见 `serve/datafiles.py` 与坑 91。
 
 退出码：
   0  全过
@@ -40,6 +46,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -49,6 +56,7 @@ for p in (str(PLATFORM), str(CTX / "data-model")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+from serve import datafiles as df  # noqa: E402
 from serve import lexical_index as lx  # noqa: E402
 from serve import nessie  # noqa: E402
 from serve import release as rel  # noqa: E402
@@ -91,6 +99,24 @@ def refused(fn, *a, **kw) -> str:
         return "<没拒绝>"
     except rb.RollbackRefused as e:
         return e.reason
+
+
+_UNIT = {"B": 1, "kB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3}
+
+
+def physical_input(sql: str) -> float:
+    """`EXPLAIN ANALYZE` 里 TableScan 的物理输入字节数。**没有这一行 = 一个字节没读。**
+
+    ⑫ 用它把「为什么需要文件级校验」钉在回归里：同一张表，`count(*)` 的物理输入是 0，
+    `count(列)` 不是。判据的强度是可以用一个数字量的，不该只写在注释里。
+    """
+    cur = df.trino_conn().cursor()
+    cur.execute(f"EXPLAIN ANALYZE {sql}")
+    text = cur.fetchone()[0]
+    m = re.search(r"Physical input: ([\d.]+)\s*(k?M?G?B)\b", text)
+    if not m:
+        return 0.0
+    return float(m.group(1)) * _UNIT.get(m.group(2), 1)
 
 
 class ProbeEmbedder(HashEmbedder):
@@ -503,6 +529,11 @@ def main() -> int:
         after = out["after"]
 
         check("回滚结论是 complete（三件都动了）", out["outcome"] == "complete", out["outcome"])
+        # 第三件的验收现在有两关：真读一列 + 逐个 HEAD。三件套真跑时它必须也跑，
+        # 否则「文件级校验」就只活在一个谁也不会调用的函数里。
+        check("数据侧的文件级校验跟着三件套一起跑了，且通过",
+              (out.get("data") or {}).get("objects") == df.OK,
+              str((out.get("data") or {}).get("objects")))
         check("数据侧真移动了 —— nessie.head() 变成 manifest 记的那个 commit",
               nessie.head() == d_old, f"{nessie.head()[:12]} vs {d_old[:12]}")
         check("退完之后 data_lag 变 False（三件互指，不再是「已知缺口」）",
@@ -656,6 +687,69 @@ def main() -> int:
           win is not None and win["result"] == "warn", str(win))
     check("window 的 detail 说清是谁会写，不是一句「有风险」",
           win is not None and "ingest_all_hourly" in win["detail"], str(win and win["detail"]))
+
+    # ---------- ⑫ 数据侧的第二关：判据必须落到对象上 ----------
+    print("\n⑫ 文件级校验：assign 之后，manifest 说的那批 parquet 还在不在")
+    #
+    # 这一节存在的理由，是原来那个判据**比它想表达的意思弱一格**：
+    # `SELECT count(*)` 读的是 manifest 里的 record_count，一个字节都不读。
+    # 所以先量这一件事，再验新加的关卡本身 —— 顺序不能反：
+    # 不先证明旧判据是空的，后面所有断言都只是在说「又加了一段代码」。
+    pi_star = physical_input("SELECT count(*) FROM iceberg.silver.doc_chunk")
+    pi_col = physical_input("SELECT count(chunk_id) FROM iceberg.silver.doc_chunk")
+    check("count(*) 的物理输入是 0 —— 它读的是元数据，不是文件", pi_star == 0, f"{pi_star} B")
+    check("count(列) 的物理输入 > 0 —— 这才是「真读了一次」", pi_col > 0, f"{pi_col} B")
+
+    cur = df.trino_conn().cursor()
+    phys = {t: df.resolve(cur, "silver", t) for t, _ in df.LOGICAL}
+    check("两张逻辑表都解析到了物理表（$files 挂不到视图上）",
+          all(len(v) == 1 for v in phys.values()), str(phys))
+    # 物理表名带 SQLMesh 的版本号 —— 这一条断言防的是「解析写死成某个具体名字」：
+    # 那样今天绿、下次 plan 一换物理表就悄悄失效，而症状是「文件校验永远通过」。
+    check("物理表名带版本号（换 commit 就换名字，不能写死）",
+          all(re.search(r"__\d+$", v[0][1]) for v in phys.values()), str(phys))
+
+    r = df.check()
+    check("真环境里文件级校验通过，且不是 unreachable",
+          r["verdict"] == df.OK, f"{r['verdict']}: {r['detail'][:110]}")
+    check("HEAD 成功数 == manifest 声明的文件数", r["checked"] == r["files"],
+          f"{r['checked']}/{r['files']}")
+    check("读到的字节数 > 0", r["bytes"] > 0, f"{r['bytes']} B")
+
+    # 三种失败用**构造输入**证，不拿真数据去造病态现场 ——
+    # 真删一个 parquet 要能恢复，而那正好是这次要防的事故。
+    sample = df.manifest_files(cur, *phys["doc_chunk"][0])[0]
+    got, _ = df.head([{**sample, "path": sample["path"] + ".gone"}])
+    check("桶里没有的对象判 missing（不是异常、也不是 ok）",
+          bool(got) and got[0]["state"] == df.MISSING, str(got[:1]))
+    got, _ = df.head([{**sample, "bytes": sample["bytes"] + 1}])
+    check("大小不符判 mismatch，并把两个数都报出来",
+          bool(got) and got[0]["state"] == df.MISMATCH
+          and got[0]["actual"] == sample["bytes"], str(got[:1]))
+    bad = {**df.io_properties(), "s3.endpoint": "http://127.0.0.1:1"}
+    got, err = df.head([sample], props=bad)
+    check("连不上时不装成 ok —— 单独一档，不混进「数据坏了」", err is not None, str(err)[:80])
+    out = df.check(props=bad)
+    # 「不拦」和「不管」是两件事：拦回滚会让一次成功的回滚因为探针没电而退回，
+    # 但 verdict 必须说出真相，否则坑 87 换个地方重演。
+    check("unreachable 不拦回滚（数据已经真读过一次），但 verdict 要说出来",
+          out["ok"] is True and out["verdict"] == df.UNREACHABLE,
+          f"ok={out['ok']} verdict={out['verdict']}")
+    check("没电的时候 detail 里带 endpoint —— 否则分不清是配错还是数据坏",
+          "127.0.0.1:1" in out["detail"], out["detail"][:90])
+
+    # 还有一条路会挂：视图定义换了写法（SQLMesh 改名 / 加了 CTE），解析不出物理表。
+    # 它必须判 unresolved 而不是 unreadable —— 后者是「数据坏了」，会拦回滚，
+    # 于是探针自己的解析器一改，就有一批本来该成功的回滚被拒。
+    real_mf = df.manifest_files
+    df.manifest_files = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("解析炸了"))
+    try:
+        broken = df.check()
+    finally:
+        df.manifest_files = real_mf
+    check("解析 / $files 挂掉时判 unresolved（探针侧），不判 unreadable（数据侧）",
+          broken["verdict"] == df.UNRESOLVED and broken["ok"] is True,
+          f"{broken['verdict']} ok={broken['ok']}")
 
     # ---------- 收尾 ----------
     cleanup(orig)
