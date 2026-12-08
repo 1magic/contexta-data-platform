@@ -231,6 +231,9 @@ verify-rollback: ## DoD：还原（两个读者一起动 / 三件套 / 单门改
 verify-release-state: ## DoD：发布态自洽（自称的版本真的存在 / 链条闭合 / 悬空会被抓到 / 复原不多做）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m27_release_state.py
 
+verify-checklist: ## DoD：上线清单两层分离（判定层是纯函数 / 每个分支都构造得出来 / 取数失败≠通过）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m28_checklist.py
+
 verify-recycle:  ## DoD：索引批次回收（plan 只读 / 删干净 / 账留痕 / 没有可回目标时整批不删）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m26_recycle.py
 
@@ -457,17 +460,18 @@ race-probe:      ## 取证（不是 DoD）：多个 plan 同时跑会怎样；�
 QUICK = purge-verify prune-verify verify-parse verify-anchor verify-index \
         verify-vector verify-hybrid verify-rag verify-eval verify-gate \
         verify-trace verify-labelkit verify-retire verify-state \
-        verify-release-state
+        verify-release-state verify-checklist
 
 VERIFY_ALL = purge-verify prune-verify verify-pg verify-raw verify-ingest verify-bronze \
              verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid \
-             verify-rebuild verify-release verify-release-state verify-eval verify-ledger \
+             verify-rebuild verify-release verify-release-state verify-checklist \
+             verify-eval verify-ledger \
              verify-gate verify-trace \
              verify-labelkit verify-retire verify-rollback verify-recycle verify-rag \
              verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state \
              verify-run-storage verify-schedule verify-retry-alert verify-daemon
 
-verify:          ## 三十一项 DoD 都跑（含 SLOW=1 / EVAL=1 两笔慢账）
+verify:          ## 三十二项 DoD 都跑（含 SLOW=1 / EVAL=1 两笔慢账）
 	@$(MAKE) --no-print-directory DOD_FULL=1 $(VERIFY_ALL)
 
 verify-quick:    ## 日常回归：服务层十几项（跳过 dagster 四兄弟 / 全量重建 / 1 万条基准）
