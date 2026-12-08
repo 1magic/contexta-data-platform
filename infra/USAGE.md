@@ -1,0 +1,804 @@
+# Contexta 使用手册
+
+> **这份文档回答「怎么用」。** 「为什么这样做」在 [`README.md`](README.md)（5300 行，
+> 记的是坑与设计理由）。两份不重叠：这里只写入口、参数、预期输出、出错先看哪。
+>
+> 所有示例输出都是**真跑出来的**（2026-12-08，本机），不是示意。
+
+---
+
+## 0. 先回答那个问题：有没有 UI
+
+**没有自研前端。** 整个仓库里没有一行 HTML / TSX / Vue，没有 `static/` 也没有 `templates/`。
+对外只有一套 JSON 接口。
+
+但「没有 UI」不等于「只能盲敲命令」—— 现成能用的界面有五个，都是别人给的：
+
+| 界面 | 地址 | 怎么起 | 能干什么 | 不能干什么 |
+|---|---|---|---|---|
+| **API 文档（Swagger）** | http://127.0.0.1:8000/docs | `make api` | 手点调 6 个接口、看请求/响应结构 | 不是给终端用户的产品界面 |
+| **Dagster UI** | http://localhost:3000 | `make dagster` | 看 asset 依赖图、run 历史、日志、手动触发 | 启动慢；**和容器 daemon 冲突，见下方警告** |
+| **Trino UI** | http://localhost:8080 | 随 `make up` 起 | 跑 SQL、看查询计划与物理读数 | 只有查询，没有数据管理 |
+| **MinIO Console** | http://localhost:9001 | 随 `make up` 起 | 浏览桶、看对象、下载 parquet | `minioadmin` / `minioadmin`（本地开发凭据） |
+| **Nessie UI** | http://localhost:19120 | 随 `make up` 起 | 看分支 / tag / 提交历史 | 只读浏览 |
+
+> ⚠️ **`make dagster` 与容器里的 `dagster-daemon` 是二选一，不是叠加。**
+> `dagster dev` 自己会起一个 daemon；容器里那个也在跑。两个 daemon 看同一份 PG 里的
+> schedule 状态，**同一个整点会被 tick 两次**（同一小时跑两遍全量）。
+> 想看 UI：先 `make daemon-down`，看完 `make daemon-up` 恢复。
+>
+> 只想让它按点跑、不想开界面 → `make daemon-status` 查心跳就够了，不用起 UI。
+
+**为什么没有自研 UI**：这套东西的使用者是「做数据的人」，不是「查资料的客服」。
+P1 的验收标准是链路带电（能采、能洗、能答、能回滚），UI 排在接口稳定之后。
+真要给终端用户用，接 `/copilot/chat` 即可 —— 一个聊天框 + 引用列表就够，不需要新造后台。
+
+---
+
+## 1. 五分钟上手
+
+### 1.1 前置
+
+```bash
+cd /Users/meng/Projects/git/Contexta
+cp data-platform/infra/.env.example data-platform/infra/.env   # 只需一次
+cd data-platform/infra
+make env          # 建 .venv 并装两个仓的依赖（.venv 在 Contexta/ 根，两仓共用）
+make up           # 起 PG / MinIO / Nessie / Trino + 常驻 daemon（首次会构建镜像）
+make migrate      # PG 侧建表（只有 data-platform 能跑 DDL）
+```
+
+### 1.2 确认它活着
+
+```bash
+make health
+```
+
+```
+[1/4] 容器状态
+NAME                 STATUS
+ctx-dagster-daemon   Up About a minute
+ctx-minio            Up 3 days (healthy)
+ctx-nessie           Up 3 days (healthy)
+ctx-postgres         Up 3 days (healthy)
+ctx-trino            Up 3 days (healthy)
+
+[2/4] Nessie /api/v1/config      OK
+[3/4] MinIO 桶                   contexta/  contexta-landing/
+[4/4] Trino SELECT 1             1
+```
+
+四项有一项红就先修它，别往下走 —— 后面的每条命令都依赖这四样。
+
+### 1.3 三条最短路径
+
+| 我想…… | 命令 | 花多久 |
+|---|---|---|
+| 看检索效果 | `make api` → 打开 `/docs` → 调 `/rag/answer` | 1 分钟 |
+| 灌一批新文档走完全链路 | `make seed-corpus` → `make ingest` → `make parse` → `make index` | 10~15 分钟 |
+| 确认系统没退化 | `make verify` | 12 分钟（34 项 DoD，近千条断言） |
+
+---
+
+## 2. 功能地图
+
+按「数据从哪来 → 到哪去 → 谁能用」排：
+
+| 能力域 | 一句话 | 主入口 | 验收 |
+|---|---|---|---|
+| **接入** | S3 落地桶 → 门禁 → raw 表，提交式推进 | `make ingest` | `make verify-ingest` |
+| **转换** | raw → bronze → silver，SQLMesh 管口径与快照 | `make transform` | `make verify-bronze` / `verify-silver` |
+| **解析** | 字节 → 正文 → 切块 + 逐字锚点 | `make parse` | `make verify-parse` / `verify-anchor` |
+| **索引** | 切块 → 词法索引 + 向量索引，可整批重建 | `make index` | `make verify-index` / `verify-vector` / `verify-rebuild` |
+| **检索** | 两路召回 + RRF 融合 + 噪声门槛 | `/rag/search` | `make verify-hybrid` |
+| **问答** | 检索 → 引用校验 → 生成，证据不成立就拒答 | `/rag/answer` | `make verify-rag` |
+| **评测** | 41 条标注集，三态判分，dev/holdout 分离 | `make eval` | `make verify-eval` |
+| **回归门** | 新报告 vs 基线，阴跌要拦 | `make gate` | `make verify-gate` |
+| **发布** | 六组件齐 + 评测证据 + 红线，缺一拒发 | `make release` | `make verify-release` |
+| **回滚** | 代码 / 索引 / 数据三件一起退 | `make svc-rollback` | `make verify-rollback` |
+| **治理** | 同文副本退役、索引批次回收、引用 tag 回收 | `make retire` / `recycle` / `refgc` | 各自 `verify-*` |
+| **观测** | 请求台账、坏例回捞、埋点、告警 | `make ledger` / `badcases` / `alert-test` | `make verify-ledger` / `verify-trace` |
+
+全量命令列表：`make help`（110 个目标，每个带一行注释）。
+
+---
+
+## 3. 数据接入
+
+### 3.1 先认识数据源
+
+```bash
+make sources
+```
+
+```
+seed_s3_apac     doc_asset@1.0.0      s3://contexta-landing/seed_s3_apac/     [生产]
+seed_s3_emea     doc_asset@1.0.0      s3://contexta-landing/seed_s3_emea/     [生产]
+seed_ticket_apac ticket_event@1.0.0   s3://contexta-landing/seed_ticket_apac/ [生产]
+seed_ticket_emea ticket_event@1.0.0   s3://contexta-landing/seed_ticket_emea/ [生产]
+seed_verify      doc_asset@1.0.0      s3://contexta-landing/_verify/          [测试]
+```
+
+**`[测试]` 那个是你该用的。** 它 `serving: false` —— 灌多少轮都不会进生产检索。
+验证、试错、跑 DoD 一律用它，否则测试数据会混进线上答案，而且不会报错。
+
+新增一个源 = 在 `data-model/sources/` 加一个 YAML。`serving` 字段**必填且没有缺省值**
+（曾经写成默认 `true`，结果漏写就静默进生产）。
+
+### 3.2 造数
+
+```bash
+make seed SRC=seed_verify              # 20 份假文档，其中 2 份故意坏的
+make seed-corpus                       # 真实运维文档（seeds/corpus/，15 篇）
+make seed-corpus ONLY=09               # 只传第 9 篇
+```
+
+「2 份故意坏的」是给门禁用的 —— 接入作业必须拒掉它们，否则 `make verify-ingest` 会红。
+
+### 3.3 跑一次接入
+
+```bash
+make ingest SRC=seed_verify            # 增量（按水位）
+make ingest SRC=seed_verify FULL=1     # 忽略水位，全量重扫
+make ingest SRC=seed_verify BATCH=batch_20261208_01   # 指定批次号（重跑同一批）
+```
+
+四步走，输出就是这四行：
+
+```
+① fetch   2 个对象
+② gate    过 2 条，拒 0 条
+③ land    落 0 行，重复跳过 2 行
+④ record  水位推到 2026-12-08T07:18:29Z
+```
+
+**「落 0 行、跳过 2 行」不是失败，是幂等生效。** 判据是「同一批数据跑两遍，第二遍行数不变」。
+看到这个说明是对的。
+
+水位是**提交式推进**：只有 land 成功才推水位。中途挂了下次会重扫，不会漏数据。
+
+### 3.4 验收
+
+```bash
+make verify-ingest
+```
+
+六条：门禁真的拒了坏数据 / 幂等 / 锚点是 (ref, hash) / 提交式推进 / 失败可见 / 跨引擎可读。
+
+---
+
+## 4. 转换与清洗
+
+### 4.1 只看不动
+
+```bash
+make plan        # SQLMesh 只出计划，不落库
+```
+
+**改任何 `.sql` 之前先跑这个。** 它会告诉你「打算重算哪几张、影响多少行」，
+比改完直接 apply 再后悔便宜。
+
+### 4.2 重算 bronze
+
+```bash
+make transform
+```
+
+两步，缺一不可：
+
+1. `sqlmesh plan --auto-apply` —— 应用模型定义变更（没改就是一句 `No changes`）
+2. `sqlmesh plan --restate-model bronze.doc_asset --restate-model bronze.ticket_event` —— 强制重算
+
+**为什么必须显式 restate**：`bronze` 的源是 EXTERNAL 表（raw 表），SQLMesh 看不见它的
+**内容**变化，只看得见定义变化。不 restate 就停在旧快照上，看起来跑了其实没生效。
+更坑的是：带 `--restate-model` 的 plan **不做模型 diff** —— 所以改完 SQL 直接 restate
+会静默沿用旧 snapshot。这就是必须跑两次的原因。
+
+### 4.3 解析与切块
+
+```bash
+make parse
+```
+
+同样是两步：`parse.run`（按内容指纹幂等）→ `restate silver.doc_chunk`。
+
+输出：
+
+```
+解析完成：写入 0 行，跳过 913 行
+```
+
+**「跳过 913」= `bronze.doc_text` 的总行数** —— 这个数对不上就说明没真读到数据。
+写入 0 是因为全解析过了。
+
+### 4.4 验收
+
+```bash
+make verify-bronze     # 稳定名字 / 口径对 / 去重真生效 / 无改动不重刷
+make verify-silver     # 当前态 / 一对象一行 / upsert 不追加 / 重建不丢
+make verify-parse      # 失败可见 / 块数同口径 / 锚点逐字回指 / id 稳定
+make verify-anchor     # 双向覆盖 / resolved 有判别力 / locator 结构受控
+```
+
+---
+
+## 5. 索引
+
+### 5.1 建索引
+
+```bash
+make index          # 增量：语料没变就空转（秒级）
+make index-force    # 强制重建：改了抽取/规范化逻辑、或换了编码器
+```
+
+两路一起建：`idx.chunk_lexical`（Postgres 全文 + 子串）和 `idx.chunk_embedding`（HNSW 向量）。
+批次号形如 `irx_e33f1cbaa061113e`，从数据指纹 + 编码器名算出来 —— 所以「同一份数据 + 同一个编码器」
+永远得到同一个批次号，这是可重建性的基础。
+
+### 5.2 看账
+
+```bash
+make index-stats
+```
+
+```
+irx_e33f1cbaa061113e  ready        349/349   data=8c70912d3511  2026-12-08 08:12:42
+irx_b3872558a52eda22  superseded   349/349   data=fd7873c9a136  2026-12-08 08:08:19
+irx_556fd045aafec3dc  superseded   349/349   data=be7abeb94a80  2026-12-08 01:48:29
+```
+
+三列要看：`ready` 的是服务正在用的；`349/349` 是「向量数 / 块数」，对不上就是半成品；
+`data=` 是它从哪版数据建的。
+
+### 5.3 重建与残留
+
+```bash
+make verify-rebuild    # 真清空 idx.* 再重灌，检索结果必须逐条一致
+make index-keep        # 看有没有残留的备份表
+make index-restore     # 把备份放回真表（只有重建崩在半路时才需要）
+```
+
+`verify-rebuild` 是索引可信的唯一硬证据：清空后重灌，同样的问句必须返回同样的结果。
+它依赖编码器**确定性** —— 换真嵌入模型时这条最容易先红（见 `EMBEDDING_SWITCH.md`）。
+
+### 5.4 换编码器
+
+```bash
+cat infra/EMBEDDING_SWITCH.md
+```
+
+**只改 `CONTEXTA_EMBEDDING_MODEL` 一行是不够的**：九个量出来的数会一起失效，
+包括「确定性」（远程 API 按 batch 最长序列 padding，同一句单独编 vs 混编可能差在第 7 位）。
+清单里有十步顺序和「哪些红是预期内的」。
+
+---
+
+## 6. 检索与问答（API）
+
+### 6.1 起服务
+
+```bash
+make api                  # 127.0.0.1:8000
+make api PORT=9000        # 换端口
+```
+
+打开 http://127.0.0.1:8000/docs 可以直接点。下面是 curl 版。
+
+### 6.2 接口清单
+
+| 接口 | 方法 | 干什么 | 幂等键 |
+|---|---|---|---|
+| `/healthz` | GET | 我还活着、我看的是哪一批 | — |
+| `/release/current` | GET | 发布指针认为在跑哪一版 | — |
+| `/rag/search` | POST | 给**候选**，不校验引用 | 否 |
+| `/rag/answer` | POST | 给**结论**，每条带可点开的引用 | 否 |
+| `/copilot/chat` | POST | 单轮会话（answer + 会话外壳） | **必填** |
+| `/tool/call` | POST | 结构化工具（如查工单） | **必填** |
+| `/feedback` | POST | 对某次回答表态（只记差评） | — |
+| `/replay/{trace_id}` | GET | 用 trace_id 复现当次检索 | — |
+| `/ops/summary` | GET | 延迟 P95 / 覆盖率 / 单次成本 | — |
+
+**为什么分成这么多个而不是一个 `/ask`**：它们失败的方式不一样。
+search 挂了是索引问题，answer 拒答是数据问题，tool 挂了是上游系统。
+合成一个接口，所有失败都长成 500。
+
+### 6.3 健康检查
+
+```bash
+curl -s http://127.0.0.1:8000/healthz | python3 -m json.tool
+```
+
+```json
+{
+  "status": "ok",
+  "pg": "ok",
+  "release_id": "irx_e33f1cbaa061113e",
+  "data_release_id": "8c70912d35114a005a623c43030d371bfeb81adc468566fa1fc51e81216d2366",
+  "chunk_count": 349,
+  "published_release_id": "rel_20261208_015258_rd6eb1",
+  "tracing": "on:discarded"
+}
+```
+
+**它永远返回 200，坏消息写在 body 里。** 一个健康检查在依赖挂掉时返 500，会让编排器
+重启一个本来好好的进程 —— 而真正的问题在依赖。
+
+`status` 三种值，处置完全不同：
+
+| 值 | 意思 | 该做什么 |
+|---|---|---|
+| `ok` | 正常 | 不用管 |
+| `no_index` | 还没建索引（不是坏了） | `make index` |
+| `degraded` | PG 连不上 | 查 PG |
+
+`tracing` 也有三种，别当成一个开关看：`off`（没装）/ `on:discarded`（装了但没去处，span 被丢弃）/
+`on:file:/path`（真在写）。
+
+### 6.4 问答
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/rag/answer \
+  -H 'Content-Type: application/json' \
+  -d '{"q":"证书轮换的步骤是什么","top_k":3}' | python3 -m json.tool
+```
+
+真跑出来的结果：
+
+```
+answer: 依据 3 条材料回答「证书轮换的步骤是什么」：
+        - [1] # TLS 证书轮换流程
+        - [2] 平台对外域名使用 90 天有效期的证书，由 `certbot` 自动续期，…
+        - [3] ## 步骤三：切换主证书
+refused: False
+release_id: irx_e33f1cbaa061113e
+trace_id: 810a2ebf7d2f4613
+query_strategy: hybrid:term
+provider: mock
+evidence_ids: ['anc_5ED395E86DBBA2DA', 'anc_9B68DE2EBB01C67F', 'anc_34A7BE171F8380DC']
+```
+
+响应字段：
+
+| 字段 | 含义 |
+|---|---|
+| `answer` | 回答正文（mock provider 是「摆原文 + 编号」，不编结论） |
+| `citations[]` | 每条含 `n` / `chunk_id` / `asset_id` / `object_uri` / `evidence_id` / `locator{start,end}` / `quote` |
+| `evidence_ids` | 这次用到的锚点 id |
+| `release_id` | 用的哪批索引 |
+| `trace_id` | 拿它去 `/replay` 或 `/feedback` |
+| `refused` / `refusal_reason` | 拒答标志与理由（`no_hits` / `no_evidence` …） |
+| `degraded` / `degraded_reason` | 生成侧挂了但检索还在 → **降级不是拒答** |
+| `query_strategy` | `hybrid:ident` / `hybrid:whole` / `hybrid:term` / `hybrid:none` |
+| `provider` | 这次用的生成器（`mock` / `openai-compatible`） |
+| `unknown_citation_numbers` | 模型编出来的、原文里不存在的引用号 |
+
+### 6.5 拒答长什么样
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/rag/answer \
+  -H 'Content-Type: application/json' \
+  -d '{"q":"公司年会在哪里举办","top_k":3}'
+```
+
+```
+answer: 没有检索到与该问题相关的资料。
+refused: True
+refusal_reason: no_hits
+evidence_ids: []
+query_strategy: hybrid:none
+```
+
+**拒答也是 HTTP 200。** 用 4xx 表达拒答的后果：客户端要么把「没找到资料」当 bug 报给用户，
+要么在 catch 里把它和服务故障混在一起重试 —— 而重试对拒答毫无用处。
+
+### 6.6 检索（只看候选）
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/rag/search \
+  -H 'Content-Type: application/json' -d '{"q":"证书轮换","top_k":2}'
+```
+
+```
+query_strategy: hybrid:whole   items=2
+ - chk_0C9BCE67516D623E  # TLS 证书轮换流程
+ - chk_5E9FFE76293C818A  平台对外域名使用 90 天有效期的证书…
+```
+
+和 answer 的区别：**search 不做引用校验**（它不构成断言，只是候选）。
+所以它可能返回空列表，也可能返回「不太相关」的东西 —— 那是它的职责。
+
+`retrieval_mode` 可切 `hybrid` / `lexical` / `vector`。暴露成请求参数不是为了给终端用户用，
+是为了让「融合到底有没有用」能在**同一个进程、同一份数据**上对比出来。
+
+### 6.7 工具调用与幂等
+
+```bash
+KEY="doc-demo-$(date +%s)"
+for i in 1 2; do
+  curl -s -X POST http://127.0.0.1:8000/tool/call \
+    -H 'Content-Type: application/json' \
+    -d "{\"tool\":\"get_ticket\",\"params\":{\"ticket_id\":\"T-1001\"},\"idempotency_key\":\"$KEY\"}"
+  echo
+done
+```
+
+```
+replayed= False | executed_at= 2026-12-08T08:17:09.622623+00:00
+replayed= True  | executed_at= 2026-12-08T08:17:09.622623+00:00
+```
+
+**`executed_at` 两次逐字节相同，就是「没重跑」的证据。** 看 `replayed` 字段不够 ——
+那只是个自述；时间戳不变才是事实。
+
+同一个 key 配不同请求 → **409**，不是静默返回旧结果。那是客户端 bug，藏起来只会在别处以
+「数据不对」的形式出现。
+
+---
+
+## 7. 反馈与坏例回捞
+
+### 7.1 报一条差评
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/feedback \
+  -H 'Content-Type: application/json' \
+  -d '{"trace_id":"810a2ebf7d2f4613","helpful":false,"note":"引用对不上原文"}'
+```
+
+**只处理差评。** 好评返回 `{"recorded": false}` —— 待办的语义是「有人要动手」，
+一条好评要谁动手？混进去只会让人以后不看列表。
+
+差评 severity 直接给 3（最高）：规则捞的坏例有几百条，人报的只有一条，
+而人报的那一条一定最疼。
+
+### 7.2 看与捞
+
+```bash
+make badcases                    # 未处理的坏例，按严重度倒序
+make replay TID=810a2ebf7d2f4613 # 用当次快照重跑检索，四种结论
+make sweep                       # 按规则扫台账，批量捞
+make ledger                      # 延迟 P95 / 覆盖率 / 单次成本
+make ledger ORIGIN=api WINDOW="30 days"
+```
+
+`replay` 的价值在于：它比的是**当次检索快照**和**现在重跑的结果**。
+「改了之后有没有变好」只有这个能回答，否则只能靠感觉。
+
+---
+
+## 8. 评测与回归门
+
+### 8.1 标注集
+
+`data-model/evals/golden_v1.yaml`，41 条，分 dev 26 / holdout 15。
+
+```bash
+make label CASE=e-001            # 列出这条的候选锚点（不改文件）
+make label-pick CASE=e-001 ANCHORS=anc_xxx,anc_yyy   # 写入
+make label-check                 # 锚点还在不在当前批次、同文副本填全没
+```
+
+**dev 用来调参，holdout 不许碰。** 这不是纪律问题，是结构约束：
+`run(split='holdout', fusion_kwargs=...)` 会直接拒收。
+
+### 8.2 跑评测
+
+```bash
+make eval                        # 全量
+make eval-split SPLIT=dev        # 只跑 dev
+make eval-split SPLIT=holdout MODE=vector
+make eval CMP=1                  # 三路对比（hybrid / lexical / vector）
+```
+
+结果落 `ops.eval_report`，可以 `SELECT` 出「验收集被看过几次」。
+
+### 8.3 回归门
+
+```bash
+make gate                        # 新报告 vs 基线
+make gate BASELINE=eval_20261207_070145_hybrid
+make gate JSON=1
+```
+
+三种结论，**别混成两种**：
+
+| 结论 | 意思 | 处置 |
+|---|---|---|
+| `pass` | 没退化 | 可以发 |
+| `fail` | 退化超阈值 | 拦 |
+| `insufficient_evidence` | **没法比**（没基线 / 分母为 0） | 先去立基线，不是「通过」 |
+
+把「没法比」当成「通过」，是这个门最容易被绕过的方式。
+
+### 8.4 调融合参数
+
+```bash
+make tune GRID=quick
+```
+
+只在 dev 上搜。**它报分布不报冠军** —— 26 条上 1 条 = 3.8pt，90 组里最优的那组
+几乎必然是噪声。要看的是「哪些参数区间稳定偏高」，不是一个数。
+
+---
+
+## 9. 发布与回滚
+
+### 9.1 发布
+
+```bash
+make release             # 生成 manifest；六组件齐 + 评测证据 + 红线，任一不过就拒绝
+make release-current     # 看服务此刻认为自己在跑哪一版
+make release-switch REL=rel_xxx BY=你的名字
+```
+
+被拒时会说清理由（哪个组件缺、哪条红线没过）。**它是拒绝，不是警告** ——
+所以不要加 `--force` 绕过，那等于把清单撕了。
+
+### 9.2 上线清单
+
+```bash
+make checklist
+```
+
+每项都带判据、证据、结论，三态：
+
+```
+✓ 通过    ⚠ 待定（现在判断不了，理由写在结论里）    ✗ 阻断（必须处理完才能上线）
+```
+
+**「待定」不是通过。** 当前实跑：3 项通过 / 1 项待定 / 1 项阻断 —— 阻断的是「回滚可用」，
+见第 16 节。
+
+### 9.3 回滚
+
+```bash
+make svc-rollback                 # 体检：现在能不能回、回到哪
+make svc-rollback ROLLBACK=list   # 有哪些版本可回
+make svc-rollback ROLLBACK=history
+make svc-rollback ROLLBACK="to <id>"      # 真回滚
+make svc-rollback ROLLBACK=writers        # 谁可能在写（窗口体检）
+```
+
+回滚是**三件一起退**：代码（Nessie 引用）、索引（`ops.release_pointer`）、数据（Iceberg 分支）。
+只退一件是「看起来回滚了」—— 指针说一套、检索用另一套，两个都不报错。
+
+拒绝时不会留半成品：探针失败会**自动退回原位**。
+
+### 9.4 数据文件校验
+
+```bash
+make data-files
+make data-files JSON=1
+```
+
+逐个 HEAD manifest 声明的每个 parquet，校验「对象存在」且「大小与 manifest 记的一致」。
+退出码三态：
+
+| 码 | 意思 | 处置 |
+|---|---|---|
+| 0 | 文件都在、大小都对 | — |
+| 1 | 数据坏了（missing / mismatch） | 查存储，别回滚 |
+| 2 | 探针没电（endpoint / 凭据不对） | 换机器或换凭据，**别动数据** |
+
+**只判 `exists()` 不够** —— 被截断、半写入的对象仍然存在，只在读的时候炸。
+
+---
+
+## 10. 数据治理
+
+### 10.1 语料体检（先跑这个）
+
+```bash
+make corpus-check
+```
+
+```
+  源                   块数      占比
+  seed_s3_apac       307    88%
+  seed_s3_emea        42    12%
+
+全量语料  809 块（银层，含已退役）
+差额      460 块 ＝ serving 闸挡掉 460 ＋ 退役闸挡掉 0
+退役清单  0 条：有效 0 ｜ 空转 0
+同文副本  最多 2 份（1 是健康值；这就是标一条要填几个锚点）
+```
+
+「差额」要拆成两个数看，因为处置相反：serving 挡得多是**健康**的（测试源不进索引），
+退役挡得多是**跑偏**的（真语料被误杀）。
+
+### 10.2 退役同文副本
+
+```bash
+make retire              # 预览
+make retire APPLY=1      # 真写库（下次 make index 生效）
+make retire-list         # 看清单
+make retire-undo ASSET=doc_xxx
+make retire-gc APPLY=1   # 清空转的记录（作用在 serving:false 源上的）
+```
+
+同文副本（内容完全相同的两份文档）会让检索把同一个答案出现两遍，也会让标注变成
+「一条要填两个锚点」。退役**不是删数据**，是让索引不再收它。
+
+### 10.3 索引批次回收
+
+```bash
+make recycle RECYCLE=plan
+make recycle RECYCLE=apply KEEP=1 BEFORE=2026-12-07T07:00
+```
+
+`plan` 只读。没有可回目标时**整批不删** —— 删了就没法回滚了。
+
+### 10.4 引用 tag 回收
+
+```bash
+make refgc REFGC=plan      # 792 个 tag 里哪些能删（实测：可删 0 / 被证据挡 790）
+make refgc REFGC=apply BEFORE=2026-11-01
+make refgc REFGC=audit     # 欠账：证据指着但没有引用 = 32 条
+```
+
+**删 tag 删的是「可寻址性」，不是数据。** commit 还在历史里，但 `hash` 不能当 `ref` 用 ——
+「按那一批重读」只有具名引用做得到。所以被 `run_evidence` 指着的 tag 一律不删。
+
+`apply` 必须先有范围（`--before` 或显式 `--all`）。保护集五类：main / `release_*` /
+被证据指着的 / 每个源最近 20 个 / 名字不认识。
+
+---
+
+## 11. 观测与告警
+
+```bash
+make alert-test          # 真发一条假告警
+make ledger              # 三个指标
+make probe               # P0 探针：CREATE SCHEMA/TABLE/VIEW 再读回
+```
+
+`alert-test` 三个退出码分开：**没配 = 2 / 发失败 = 1 / 发出去了 = 0**。
+「没配」和「发失败」合成一个 1 的后果是：你会以为通道坏了去修通道，其实只是没配。
+
+告警配置在 `.env`：
+
+```bash
+CONTEXTA_ALERT_WEBHOOK=
+CONTEXTA_ALERT_FORMAT=
+```
+
+**容器里必须显式透传**（`docker-compose.yml` 的 `dagster-daemon.environment`）——
+容器不读 `.env`。这是本项目反复踩的坑（坑 87 / 89 / 92）。
+
+---
+
+## 12. 调度
+
+```bash
+make daemon-status       # 调度活着没：查 PG 里的心跳与 tick，不看进程名
+make daemon-up           # 起容器常驻服务
+make daemon-down         # 停（手动停了不会被自动拉回来，这是刻意的）
+make daemon-restart      # 改完 definitions / 配置后用（代码是挂载的，不用重建镜像）
+make dagster             # 起 UI（http://localhost:3000）—— 与 daemon 二选一！
+make orchestrate SRC=seed_verify   # 手动跑一次完整链路（宿主机，约 12 分钟）
+```
+
+`ps | grep dagster` 是骗人的：`dagster dev` 自带一个 daemon，手工起的另一个长得一模一样。
+**查心跳，不查进程名。**
+
+容器里跑 `dagster job launch` 要用 `-f`，不能用 `-m`：
+
+```bash
+docker exec -w /ctx/data-platform ctx-dagster-daemon \
+  dagster job launch -f /ctx/data-platform/orchestration/definitions.py -j ingest_all
+```
+
+`workspace.yaml` 用的是 `python_file`，location 名是 `definitions`，不是模块路径。
+用 `-m` 会入队成功但 daemon 报 `DagsterCodeLocationNotFoundError` —— 「入队成功」和
+「跑得起来」是两件事。
+
+---
+
+## 13. 三个常用剧本
+
+### 剧本 A：来了一批新文档
+
+```bash
+make seed-corpus                      # 或把文件丢进 s3://contexta-landing/<源>/ 再 make ingest
+make ingest SRC=seed_s3_apac
+make parse                            # 解析 + 重切
+make index                            # 建索引（语料变了才会真跑）
+make index-stats                      # 确认新批次 ready
+make corpus-check                     # 看新文档贡献了多少块
+```
+
+### 剧本 B：想确认系统没退化
+
+```bash
+make verify          # 34 项 DoD，约 12 分钟
+```
+
+`make` 遇错即停 —— **跑到最后一项就说明前面都过**，不用翻日志找红。
+
+单项排查用 `make verify-<名字>`，比如 `make verify-rag`。
+
+### 剧本 C：线上答错了，要定位
+
+```bash
+make badcases                                  # 有没有人报
+make replay TID=810a2ebf7d2f4613               # 复现当次检索
+make eval CMP=1                                # 三路对比，看是检索问题还是生成问题
+make gate                                      # 跟基线比，是退化还是本来就这样
+```
+
+判据：`refused=true` 是**数据问题**（没检索到），`degraded=true` 是**生成侧挂了**，
+`unknown_citation_numbers` 非空是**模型编引用**。三种处置完全不同。
+
+---
+
+## 14. 排障对照表
+
+| 症状 | 先看 | 常见原因 |
+|---|---|---|
+| `make health` 有红 | 对应那一项的输出 | 容器没起 / 端口占用 |
+| 采集「落 0 行」 | `make index-stats` 无关，看 ingest 输出 | **正常**，幂等生效 |
+| 检索总是空 | `make index-stats` | 没有 ready 批次 / 编码器换了 |
+| 答案总是「没有相关资料」 | `make corpus-check` | 语料被 serving 闸挡光 / 索引空 |
+| 改了 SQL 没生效 | `make plan` | EXTERNAL 表要显式 restate（第 4.2 节） |
+| 定时任务失败但手动能跑 | `make daemon-status` + 容器 env | 配置没传进容器（坑 87/89/92） |
+| `make release` 被拒 | 它自己说的理由 | 组件缺 / 评测证据不过 / 红线 |
+| `make checklist` 阻断 | 那一项的「结论」行 | 指针与实跑不一致（第 16 节） |
+| 容器里 Trino 连不上 | `docker exec ... env \| grep TRINO` | `TRINO_HOST` / `CONTEXTA_TRINO_HOST` 两套名字 |
+| 索引重建后结果不一致 | `EMBEDDING_SWITCH.md` | 编码器不确定（batch padding） |
+
+---
+
+## 15. 端口与环境变量
+
+### 端口
+
+| 端口 | 服务 | 界面 |
+|---|---|---|
+| 5432 | Postgres | — |
+| 9000 / 9001 | MinIO（API / Console） | http://localhost:9001 |
+| 19120 | Nessie | http://localhost:19120 |
+| 8080 | Trino | http://localhost:8080 |
+| 8000 | Contexta API | http://127.0.0.1:8000/docs |
+| 3000 | Dagster UI（`make dagster`） | http://localhost:3000 |
+
+### 关键环境变量（`infra/.env`）
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `PG_USER` / `PG_PASSWORD` / `PG_DATABASE` | `contexta` / `contexta_dev` / `contexta` | 主库 |
+| `MODEL_DB_USER` / `_PASSWORD` | `contexta_model` / `contexta_model_dev` | 接入作业用的受限角色（无 DDL、无 idx） |
+| `DAGSTER_PG_HOST` | `localhost` | 宿主机用它；**容器里必须是 `host.docker.internal`** |
+| `TRINO_HOST` / `CONTEXTA_TRINO_HOST` | — | 两个名字，两个仓各读一个；容器里都要配 |
+| `S3_ACCESS_KEY` / `S3_SECRET_KEY` | `minioadmin` / `minioadmin` | 本地开发凭据 |
+| `CONTEXTA_EMBEDDING_MODEL` | 空（= `mock-hash-v1`） | 换真模型前先读 `EMBEDDING_SWITCH.md` |
+| `CONTEXTA_LLM_PROVIDER` | 空（= mock） | 换真生成模型只改这一行 |
+| `CONTEXTA_ALERT_WEBHOOK` / `_FORMAT` | 空 | 告警通道；容器里要显式透传 |
+| `CONTEXTA_API_HOST` / `_PORT` | `127.0.0.1` / `8000` | 对外暴露时要改 host |
+| `CONTEXTA_RECORD_ORIGIN` | `api` | 台账来源；DoD 设成 `verify` 以免测试流量拉偏 P95 |
+
+**`.env` 不进版本库。** `.env.example` 里只能写空值。
+
+---
+
+## 16. 当前已知缺口（2026-12-08 实测）
+
+上线前必须知道的五件事：
+
+| 项 | 现状 | 卡在什么上 |
+|---|---|---|
+| **回滚可用（阻断）** | 指针说 `irx_556fd0…`，检索实际用 `irx_e33f1c…` | 两个都不报错，是 `make checklist` 抓出来的。跑一次 `make release` 对齐 |
+| 融合增益 | dev 67%/80%、holdout 75%/100%（vector 有门） | **这套 mock 编码器下融合增益为零**，前置是换真嵌入 |
+| 拒答 gate 下限 0.80 | 未恢复 | 等真嵌入 |
+| B13 rerank 对比 | 未做 | 41 条样本量不够 |
+| C6 CI 双流水线 | 未做 | 需要第二台机器 |
+
+`make release` 现在会拒（评测证据 blocked）—— 这是**设计如此**，不是坏了。
+
+---
+
+## 附：这份文档没写的
+
+- 每个坑的来龙去脉 → `README.md`
+- 换编码器的完整顺序 → `EMBEDDING_SWITCH.md`
+- 每个模块为什么这么设计 → 各文件头部的 docstring（`serve/*.py` 都写了）
+- 全量命令 → `make help`

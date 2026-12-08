@@ -5,6 +5,12 @@
 **工作区手册在 [`infra/README.md`](infra/README.md)** —— 它讲的是整个 Contexta 工作区
 （两个仓怎么配合跑起来），不只是这个仓，所以放在 `infra/` 而不是这里。
 
+**只想用起来：[`infra/USAGE.md`](infra/USAGE.md)** —— 入口、参数、预期输出、出错先看哪。
+README 讲「为什么这样做」，USAGE 讲「怎么用」。
+
+> 没有自研前端：对外只有 JSON 接口，界面用现成的五个（Swagger / Dagster / Trino /
+> MinIO Console / Nessie）。见 USAGE 第 0 节。
+
 ```bash
 make -C infra help     # 可用命令
 make -C infra verify   # 三项 DoD
