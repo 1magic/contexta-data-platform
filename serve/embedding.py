@@ -306,6 +306,16 @@ class SiliconFlowEmbedder:
                         f"请求体过大（HTTP 413）：单批 {len(texts)} 条，"
                         f"服务端上限 {self.MAX_BATCH}。{body}"
                     ) from e
+                if e.code == 400:
+                    # 400 的服务端原话是「The parameter is invalid. Please check again.」
+                    # —— 它不说哪个参数。所以这里把**这一批长什么样**打出来：
+                    # 条数、各条字符长度、第一条的开头。没有这些，只能靠猜。
+                    lens = [len(t) for t in texts]
+                    raise EmbeddingAPIError(
+                        f"参数无效（HTTP 400）：本批 {len(texts)} 条，"
+                        f"各条字符数 {lens[:8]}{'…' if len(lens) > 8 else ''}，"
+                        f"首条 {texts[0][:60]!r}。{body}"
+                    ) from e
                 if e.code in (429, 500, 502, 503, 504) and attempt < self._retries - 1:
                     wait = min(2**attempt, 30)
                     print(f"      [embedding] HTTP {e.code}，{wait}s 后重试"

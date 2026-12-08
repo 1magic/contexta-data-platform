@@ -157,8 +157,19 @@ def snapshot() -> dict:
             rows[q] = {
                 "ids": [h["chunk_id"] for h in hits],
                 "strategy": strategy,
+                # **只比融合分（rrf_score），邻居行记 None。**
+                #
+                # 2026-12-08 踩到：`rag.retrieve()` 在融合之后会做一次
+                # `lx.neighbors()` 邻居扩展，扩进来的行**没有 rrf_score**，
+                # 只有原始余弦 `score`。原来的写法 `h.get("rrf_score", h.get("score"))`
+                # 于是拿邻居的余弦去比 —— 而余弦在云编码器上必然抖（1-cos ≤ 6.8e-05），
+                # 这一条就红成「重建结果不一致」，实际上排名一个没变。
+                #
+                # 排名一致已经由 `ids` 那条覆盖了。这里比分数是为了抓更隐蔽的漂移：
+                # **排名一样但融合分变了**（RRF_K 被改、两路权重被改）。
+                # 邻居的分数不属于这个范畴，记 None 而不是拿它凑数。
                 "scores": [
-                    round(h.get("rrf_score", h.get("score", 0.0)), SCORE_TOL)
+                    round(h["rrf_score"], SCORE_TOL) if "rrf_score" in h else None
                     for h in hits
                 ],
             }
@@ -354,7 +365,9 @@ def main() -> int:
         if a["ids"] != b["ids"]:
             bad_ids.append(f"{q[:14]}: {b['ids'][:2]} → {a['ids'][:2]}")
         if a["scores"] != b["scores"]:
-            bad_scores.append(f"{q[:14]}: {b['scores'][:2]} → {a['scores'][:2]}")
+            bad_scores.append(
+                f"{q[:14]}: {b['scores']} → {a['scores']}"
+            )
         if a["strategy"] != b["strategy"]:
             bad_strategy.append(f"{q[:14]}: {b['strategy']} → {a['strategy']}")
     check(
