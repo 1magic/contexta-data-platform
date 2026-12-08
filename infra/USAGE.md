@@ -786,13 +786,23 @@ make gate                                      # 跟基线比，是退化还是�
 
 | 项 | 现状 | 卡在什么上 |
 |---|---|---|
-| **回滚可用（阻断）** | 指针说 `irx_556fd0…`，检索实际用 `irx_e33f1c…` | 两个都不报错，是 `make checklist` 抓出来的。跑一次 `make release` 对齐 |
+| ~~回滚可用（阻断）~~ | **已解（2026-12-08）**：发布 `rel_20261208_082514_c3f0dc`，指针与索引互指 `irx_e33f1c…` | — |
+| **p-101 锚点全丢** | 41 条里 1 条的 5 个锚点不在当前批次 | `make label-check` 退出 1。这条 case 永远命不中，`top_k_hit_rate` 被低估约 2.4pt |
 | 融合增益 | dev 67%/80%、holdout 75%/100%（vector 有门） | **这套 mock 编码器下融合增益为零**，前置是换真嵌入 |
 | 拒答 gate 下限 0.80 | 未恢复 | 等真嵌入 |
 | B13 rerank 对比 | 未做 | 41 条样本量不够 |
 | C6 CI 双流水线 | 未做 | 需要第二台机器 |
 
-`make release` 现在会拒（评测证据 blocked）—— 这是**设计如此**，不是坏了。
+`make release` 不带参数会拒（`no_eval_evidence`）。要显式给评测报告和三条红线：
+
+```bash
+make release ARGS="--eval-report eval_20261207_070145_hybrid \
+  --error-rate 0.02 --p95 1500 --refusal-rate 0.15"
+make release-switch REL=<新 id> BY=<你的名字>
+```
+
+**红线是阈值（SLO 上限），不是实测值** —— 声明的是「这一版的红线是 2% / 1500ms / 15%」。
+两条命令都成功之后，`make checklist` 的「回滚可用」才会从阻断变通过。
 
 ---
 
