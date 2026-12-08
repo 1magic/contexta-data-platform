@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -47,6 +48,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import psycopg
+import yaml
 
 PLATFORM = Path(__file__).resolve().parents[1]
 CTX = PLATFORM.parent
@@ -568,6 +570,52 @@ def main() -> int:
     check("旧 runs.db 的 mtime 一格没动（daemon 没往它里面写）",
           legacy_mtime is None or now_mtime == legacy_mtime,
           f"{now_mtime} vs 开始时 {legacy_mtime}")
+
+    # ---------- ⑧ 容器里的直连地址 ----------
+    print("\n⑧ 容器里的直连地址没有落回 localhost")
+    # 这条断言的形状是「从代码推出该有什么」，不是「检查我记得配了什么」。
+    #
+    # 2026-12-08 之前 compose 里只配了 SQLMesh 网关那两条
+    # （SQLMESH__GATEWAYS__TRINO__CONNECTION__HOST），于是 bronze / silver 能过，
+    # 而**直连 Trino 的 parse 步骤**在容器里连 localhost:8080 被拒：
+    # 宿主机 `make orchestrate` 全绿，容器整点 run 红在 `parse_doc_asset`，
+    # 报 `TrinoConnectionError: Connection refused` —— 报错长得像数据问题。
+    #
+    # 根因不是「忘了一个变量」，是**两个仓用了两个名字**：
+    #   data-model/parse/run.py   → CONTEXTA_TRINO_HOST
+    #   data-platform/serve/*.py  → TRINO_HOST
+    # 而网关只管 SQLMesh 自己那条通道，一条直连都不覆盖。清单式检查记不住这件事，
+    # 扫代码能：**将来谁再新增一个直连点，这里会自动把它算进来**。
+    localhost_default = re.compile(
+        r'os\.environ\.get\(\s*"([A-Z_]+)"\s*,\s*'
+        r'"(localhost[^"]*|http://localhost[^"]*)"\s*\)'
+    )
+    scan_roots = [
+        PLATFORM / "serve", PLATFORM / "orchestration",
+        DATA_MODEL / "parse", DATA_MODEL / "ingest", DATA_MODEL / "lakehouse",
+    ]
+    need: dict[str, list[str]] = {}
+    for root in scan_roots:
+        if not root.is_dir():
+            continue
+        for py in sorted(root.rglob("*.py")):
+            text = py.read_text(encoding="utf-8", errors="ignore")
+            for m in localhost_default.finditer(text):
+                need.setdefault(m.group(1), []).append(py.name)
+    # 扫描器自己空转的话，下面两条会「因为什么都没扫到」而全绿 —— 先证它在干活。
+    check("扫得出「默认 localhost」的变量（扫描器不是空转的）", len(need) >= 3,
+          f"扫到 {sorted(need)}")
+
+    compose_doc = yaml.safe_load(COMPOSE.read_text(encoding="utf-8")) or {}
+    daemon_env = ((compose_doc.get("services") or {}).get("dagster-daemon") or {}).get(
+        "environment") or {}
+    missing = sorted(v for v in need if v not in daemon_env)
+    check("每个「默认 localhost」的变量都在 daemon 容器里被覆盖", not missing,
+          f"缺 {missing} —— 容器里会连 localhost，而那是容器自己" if missing
+          else f"{len(need)} 个：{sorted(need)}")
+    # 「配了但配成 localhost」和「没配」在容器里是同一个后果，所以分开查一遍。
+    leaked = {v: daemon_env[v] for v in need if v in daemon_env and "localhost" in str(daemon_env[v])}
+    check("覆盖的值里没有 localhost（配错和没配同罪）", not leaked, str(leaked))
 
     failed = [r for r in results if not r[1]]
     print("\n" + "=" * 62)

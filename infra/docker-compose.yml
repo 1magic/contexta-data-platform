@@ -208,6 +208,24 @@ services:
       PG_HOST: host.docker.internal
       SQLMESH__GATEWAYS__TRINO__CONNECTION__HOST: host.docker.internal
       SQLMESH__GATEWAYS__TRINO__STATE_CONNECTION__HOST: host.docker.internal
+
+      # 上面那两条 `SQLMESH__GATEWAYS__...` 只覆盖**走 SQLMesh 网关**的连接
+      # （bronze / silver 的 plan+apply 就是）。而直连 Trino 的调用方读的是另外的名字，
+      # 且**两个仓不一样** —— 这就是它藏了这么久的原因：
+      #   data-model/parse/run.py    → CONTEXTA_TRINO_HOST
+      #   data-platform/serve/*.py   → TRINO_HOST   （citations / retire / lexical_index / datafiles）
+      #
+      # 漏了它们的症状：宿主机 `make orchestrate` 全绿，容器里的整点 run 在
+      # `parse_doc_asset` 上红，报 `TrinoConnectionError: HTTPConnection(host='localhost',
+      # port=8080): Connection refused` —— **报错长得像数据问题，其实是地址问题**。
+      # 这也是为什么「网关配了」不等于「Trino 配了」：网关是 SQLMesh 的私有通道，
+      # 解析、证据查询、数据文件校验都自己 connect()，一条都不经过它。
+      #
+      # 端口不在这里设：两个仓的默认值都是 8080，和容器外一致。
+      # 真改端口时**两个名字都要改**，只改一个的症状和上面完全一样。
+      TRINO_HOST: host.docker.internal
+      CONTEXTA_TRINO_HOST: host.docker.internal
+
       S3_ENDPOINT: http://host.docker.internal:9000
       CONTEXTA_CATALOG_URI: http://host.docker.internal:19120/iceberg/
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}

@@ -50,7 +50,7 @@
 | **state 换 PG** | ✅ 成立 | 计算的记忆从 duckdb 文件搬到 PG 独立库 `sqlmesh`（`contexta_sqlmesh` 角色独占）：把 `.state/` 整个挪走仍认得 prod 是最新的、业务角色连不上 state 库、state 角色碰不到业务表；数据行数 224/224/215/35 一字未变 |
 | **工单事实表** | ✅ 成立 | `silver.ticket_current` 一工单一行：5 条事件收成 1 行、**迟到事件不回写当前态**（却前移创建时间）、关闭后重开会把 `closed_at` 变回 NULL、同号工单在 apac / emea 两租户下是两行、restate 后整表指纹不变 |
 | **失败之后** | ✅ 成立 | 三类 asset 都挂了重试（3 次机会 / 30s 封顶）：注入失败的 run 里 `attempts=3`、`event_logs` 里 `STEP_UP_FOR_RETRY` 出现 2 次；失败 run 产出一条带 failing step + 原因的告警（落 `.dagster/alerts/failures.jsonl`，可推 webhook），成功 run 一条不发；通道挂了不抛异常也不丢记录。**地址要真生效得在 compose 里透传**（坑 87：daemon 容器读不到 `.env`，少了那一行「配了但发不出去」且不红）；`make alert-test` 真发一条自检，三种结果三个退出码 |
-| **常驻** | ✅ 成立 | daemon 跑在容器里，`restart: unless-stopped`：从容器内部打死 PID 1 → 18 秒后自己回来（`RestartCount` 0→1）、心跳继续、仍连 PG；`docker stop` 之后**不**擅自拉起。容器里 run storage 仍是 PG（没退回 SQLite），`instigators` 里有 `ingest_all_hourly` |
+| **常驻** | ✅ 成立 | daemon 跑在容器里，`restart: unless-stopped`：从容器内部打死 PID 1 → 18 秒后自己回来（`RestartCount` 0→1）、心跳继续、仍连 PG；`docker stop` 之后**不**擅自拉起。容器里 run storage 仍是 PG（没退回 SQLite），`instigators` 里有 `ingest_all_hourly`。**2026-12-08 补上「容器里的 run 真跑得动」**（坑 92）：原先 compose 只配了 SQLMesh 网关那两条地址，而**直连 Trino 的步骤**（parse / 证据查询）读的是另外两个名字，且两个仓还不一样 —— 症状是宿主机 `make orchestrate` 全绿、容器整点 run 红在 `parse_doc_asset`，报 `Connection refused` 长得像数据问题。修后 run 384（容器内 `job launch`）11 个 step 全过、16:00 的 schedule 自己又跑了一次（run 385）也 SUCCESS；`m10 ⑧` 改成**从代码反推**该覆盖哪些变量（扫 `os.environ.get("X", "localhost")`），不再靠清单记忆 |
 | **run storage 换 PG** | ✅ 成立 | 控制面的记忆从 `.dagster/history/runs.db` 搬到 PG 独立库 `dagster`（`contexta_dagster` 角色独占）：CLI 跑的 run 真的进库、`history/` 整个挪走仍列得出历史、四向权限互斥、本地 SQLite 不再被写。顺带修了两个真 bug，见「控制面：run storage 从 SQLite 搬到 PG」 |
 
 **入口和这份手册都在 `data-platform/infra/`。** 从工作区根用 `make -C data-platform/infra <目标>`，
@@ -4678,6 +4678,70 @@ EXPLAIN ANALYZE SELECT count(chunk_id) FROM iceberg.silver.doc_chunk
 而「可读」是没验证就写下的。现在退回原位之后**再探一次**：能读才是「退过头了」
 （换个近一点的 commit），读不了就是「桶本身坏了」（去查存储，别再回滚）。
 两种情况给下一个人指的处置方向完全相反。
+
+---
+
+### 坑 92：配了网关不等于配了直连 —— 而两个仓用了两个变量名
+
+2026-12-08 查「容器里的定时任务到底跑不跑得动」时，翻到一条被忽略的失败：
+
+```
+run 376 (07:00 整点 schedule)  FAILURE
+step: parse_doc_asset
+TrinoConnectionError: HTTPConnection(host='localhost', port=8080): Connection refused
+```
+
+而同一小时里，宿主机跑的 `make orchestrate` 全是绿的。
+
+**根因不是「忘了一个变量」，是两套通道用了两套名字：**
+
+| 调用方 | 读的变量 | 走哪条路 |
+|---|---|---|
+| bronze / silver 的 plan+apply | `SQLMESH__GATEWAYS__TRINO__CONNECTION__HOST` | SQLMesh 网关 |
+| `data-model/parse/run.py` | `CONTEXTA_TRINO_HOST` | 自己 `connect()` |
+| `data-platform/serve/*.py` | `TRINO_HOST` | 自己 `connect()` |
+
+compose 里**只配了第一行**。于是网关那条通道是通的（bronze / silver 能过），
+而所有**直连**的步骤在容器里连的都是 `localhost:8080` —— 容器自己的 localhost，
+什么都没有。
+
+**它为什么藏了这么久**，三条叠在一起：
+
+1. 宿主机跑一切正常（`.env` 里不设这两个变量，默认值 `localhost` 恰好是对的）；
+2. 失败的是**定时任务**，不是手动命令 —— 手动 `make orchestrate` 永远碰不到；
+3. 报错是 `Connection refused`，长得像「Trino 没起来」或「数据没到」，
+   而不像「compose 少一行」。
+
+**修法**：`docker-compose.yml` 的 `dagster-daemon.environment` 加两行，
+两个名字都要（`TRINO_HOST` / `CONTEXTA_TRINO_HOST`），值都是 `host.docker.internal`。
+
+**验证**（同一台机器，同一条 job）：
+
+```
+修前 run 376  FAILURE  parse_doc_asset  Connection refused
+修后 run 384  SUCCESS  11 个 step 全过
+     parse_doc_asset - 解析完成：写入 0 行，跳过 913 行
+```
+
+「跳过 913 行」这个数就是证据 —— `bronze.doc_text` 正好 913 行。
+它**真的读到了 Trino**，不是空转。（写入 0 是因为全都解析过了，幂等生效。）
+随后 16:00 的整点 schedule 自己又跑了一次（run 385），SUCCESS。
+
+**断言怎么写**（`m10 ⑧`）：清单式检查记不住这件事，因为下一个直连点还是会被漏掉。
+所以它**从代码反推**：扫 `serve/` `orchestration/` `parse/` `ingest/` `lakehouse/` 里所有
+`os.environ.get("X", "localhost")` 形状的写法，把变量名收集起来，逐个查 compose 覆盖了没有，
+再查一遍「配了但值里还带 localhost」。
+
+```
+⑧ 容器里的直连地址没有落回 localhost
+  ✓ 扫得出「默认 localhost」的变量（扫描器不是空转的）  ['CONTEXTA_CATALOG_URI', 'CONTEXTA_TRINO_HOST', 'PG_HOST', 'TRINO_HOST']
+  ✓ 每个「默认 localhost」的变量都在 daemon 容器里被覆盖  4 个
+  ✓ 覆盖的值里没有 localhost（配错和没配同罪）
+```
+
+第一条「扫描器不是空转的」是必须的：扫描器一旦正则写歪，后两条会**因为什么都没扫到而全绿**，
+而那正是它最该红的时候。这是坑 87 / 89 的同一个教训 ——
+**配置没生效和配置生效走同一条代码路径时，只有结构断言抓得住。**
 
 ---
 
