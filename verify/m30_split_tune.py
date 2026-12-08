@@ -191,14 +191,21 @@ def group_tune_dev_only() -> None:
 
 def group_cutoff_scope() -> None:
     print("\n⑥ 门槛作用域：查询级保留整路，候选级逐条砍")
-    # 构造：top1 = 0.30（过门槛 0.20），第 2~5 名 = 0.10（低于门槛）。
+    # 构造：top1 过门槛，第 2~5 名低于门槛。
     # 查询级 → 5 条全进融合；候选级 → 只剩 1 条。
+    #
+    # **分数必须相对门槛构造，不能写死。** 原来写的是 0.30 / 0.10 / 0.09…
+    # （当时门槛 0.20），换 bge-m3 后门槛抬到 0.58，这组数整批变成「全不过线」，
+    # 于是三条断言一起红 —— 而红的原因是**测试数据过期**，不是作用域逻辑坏了。
+    # 这种红最浪费时间：它长得和真回归一模一样。
+    # 改成 `cut ± 偏移` 之后，门槛怎么变这组测试都跟着走。
+    cut = fusion.DEFAULT_CUTOFFS["vector"]
     rows = [
-        {"chunk_id": "c1", "score": 0.30, "anchor_id": "a1"},
-        {"chunk_id": "c2", "score": 0.10, "anchor_id": "a2"},
-        {"chunk_id": "c3", "score": 0.09, "anchor_id": "a3"},
-        {"chunk_id": "c4", "score": 0.08, "anchor_id": "a4"},
-        {"chunk_id": "c5", "score": 0.07, "anchor_id": "a5"},
+        {"chunk_id": "c1", "score": cut + 0.10, "anchor_id": "a1"},
+        {"chunk_id": "c2", "score": cut - 0.10, "anchor_id": "a2"},
+        {"chunk_id": "c3", "score": cut - 0.11, "anchor_id": "a3"},
+        {"chunk_id": "c4", "score": cut - 0.12, "anchor_id": "a4"},
+        {"chunk_id": "c5", "score": cut - 0.13, "anchor_id": "a5"},
     ]
     q = fusion.fuse({"lexical": [], "vector": rows}, limit=10, cutoff_scope="query")
     c = fusion.fuse({"lexical": [], "vector": rows}, limit=10, cutoff_scope="candidate")

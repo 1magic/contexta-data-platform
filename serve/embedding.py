@@ -308,11 +308,32 @@ class SiliconFlowEmbedder:
                     ) from e
                 if e.code == 400:
                     # 400 的服务端原话是「The parameter is invalid. Please check again.」
-                    # —— 它不说哪个参数。所以这里把**这一批长什么样**打出来：
+                    # —— 它不说哪个参数。所以最终失败时把**这一批长什么样**打出来：
                     # 条数、各条字符长度、第一条的开头。没有这些，只能靠猜。
+                    #
+                    # **但它也不一定是参数问题。** 2026-12-08 实测：`make eval`
+                    # 偶发挂在这条上，报「参数无效」，而这一批只有 1 条、16 个字
+                    # （'证书过期导致全站不可用算几级事故'）。把同一句话单独调三次
+                    # 全部 200 —— 是服务端偶发，不是参数。
+                    #
+                    # 那次它让评测和全量回归各挂一次，而报错指向完全错误的方向
+                    # （人会去查「这句话有什么特殊字符」，而那是个空问题）。
+                    # 所以 400 也进重试。
+                    #
+                    # **重试不掩盖真错误**：真参数错误重试完还是 400，最终抛出的
+                    # 信息里带批次摘要，能定位。代价只是多等两次退避。
+                    if attempt < self._retries - 1:
+                        wait = min(2**attempt, 30)
+                        print(
+                            f"      [embedding] HTTP 400（实测多为服务端偶发），{wait}s 后重试"
+                            f"（第 {attempt + 1}/{self._retries} 次）"
+                        )
+                        time.sleep(wait)
+                        last_err = f"HTTP 400: {body}"
+                        continue
                     lens = [len(t) for t in texts]
                     raise EmbeddingAPIError(
-                        f"参数无效（HTTP 400）：本批 {len(texts)} 条，"
+                        f"参数无效（HTTP 400，已重试 {self._retries} 次）：本批 {len(texts)} 条，"
                         f"各条字符数 {lens[:8]}{'…' if len(lens) > 8 else ''}，"
                         f"首条 {texts[0][:60]!r}。{body}"
                     ) from e
