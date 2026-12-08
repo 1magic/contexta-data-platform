@@ -201,3 +201,74 @@ def deliver(
         result["webhook"] = _post(webhook, body)
 
     return result
+
+
+# ------------------------------------------------------------------ 自检
+
+
+def main(argv: list[str] | None = None) -> int:
+    """`python -m orchestration.alerts test` —— 用一条假告警把投递路径**真跑一遍**。
+
+    ## 为什么要有这一条
+
+    「通道是通的、格式也对了」这句话在待办 9 里躺了很久，而它只被 **DoD** 验过 ——
+    DoD 自己起一个本地接收端，验完拆掉。那证明的是「代码会发」，
+    不证明「**你这台机器上填的那串地址**能发」。
+
+    填地址的人和写代码的人往往不是同一个。前者原来没有任何一条命令可以验自己的活，
+    于是「配好了」只能靠一次真实事故来确认 —— 而那时候已经晚了。
+
+    ## 三种结果分得开
+
+      没配        → 退出码 2，明说「只落文件」，**不假装通过**
+      配了发成功  → 退出码 0，打印 `sent:200`
+      配了发失败  → 退出码 1，打印真实原因（`http-error:404` / `error:URLError`）
+
+    第 1 种单独一个退出码，是因为「没配」和「配了但发不出去」要做的事完全不同：
+    一个去找地址，一个去改地址。混成一个失败码，人会先去怀疑代码。
+
+    ## 写哪儿
+
+    写到临时文件，不写真实的 `failures.jsonl` —— 自检不该在值班记录里留下一行
+    「其实没出事」的告警。地面真相被测试污染，比没有被污染更难查。
+    """
+    import tempfile
+
+    alert = FailureAlert(
+        run_id="alert-test",
+        job_name="alert-test（这是一条自检，不是真事故）",
+        failed_steps=["self_test"],
+        error="自检：确认 webhook 收得到告警",
+        when=datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S%z"),
+    )
+    webhook = os.environ.get("CONTEXTA_ALERT_WEBHOOK", "")
+    fmt = (os.environ.get("CONTEXTA_ALERT_WEBHOOK_FORMAT") or "text").lower()
+
+    print(f"webhook  : {'（空）' if not webhook else webhook[:48] + ('…' if len(webhook) > 48 else '')}")
+    print(f"格式     : {fmt}（可选 {' / '.join(WEBHOOK_FORMATS)}）")
+    if fmt not in WEBHOOK_FORMATS:
+        print(f"  ⚠ 格式不在 {WEBHOOK_FORMATS} 里，会落到默认 text 外壳")
+    if not webhook:
+        print("\n[没配] CONTEXTA_ALERT_WEBHOOK 是空的 —— 告警只会落文件（.dagster/alerts/）。")
+        print("      要真收到，先把它填进 infra/.env（daemon 容器从 compose 的 environment 读）。")
+        return 2
+
+    with tempfile.TemporaryDirectory() as td:
+        res = deliver(alert, path=Path(td) / "selftest.jsonl", webhook=webhook, fmt=fmt)
+
+    state = res.get("webhook", "")
+    print(f"\n投递结果 : {state}")
+    if state.startswith("sent:"):
+        code = int(state.split(":", 1)[1])
+        if 200 <= code < 300:
+            print("  ✓ 接收端收到了。真出事时这条通道会响。")
+            return 0
+        print(f"  ⚠ 对方回了 {code} —— 地址对得上、但请求被拒了（多半是格式或签名）")
+        return 1
+    print("  ✗ 没发出去。`http-error:404` 多半是地址错；`error:URLError` 是网络/DNS；")
+    print("    `error:TimeoutError` 是端口通但没人应答。")
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

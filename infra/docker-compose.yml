@@ -213,6 +213,19 @@ services:
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
       S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin}
 
+      # 告警要真推出去，这两个必须**在这里**透传（待办 9）。
+      #
+      # 只在 `.env` 里填是不够的：容器里没有那个文件（它在 gitignore 里，也不该进镜像），
+      # 而 `docker exec` 进来的进程看到的也是这份 compose 环境。
+      # 少了这两行的症状极其安静 —— 宿主机 `make verify` 跑得通（WITH_ENV 会加载 .env），
+      # 容器里的告警却永远只落文件，而「只落文件」是设计好的降级路径，
+      # **不报错、不红、看起来像没出事**。
+      #
+      # 默认留空 = 保持现在的行为（只落文件）。填完之后用 `make alert-test` 验一次：
+      # 它会真发一条 `sent:200`，而不是让你等到下次事故才知道地址填错了。
+      CONTEXTA_ALERT_WEBHOOK: ${CONTEXTA_ALERT_WEBHOOK:-}
+      CONTEXTA_ALERT_WEBHOOK_FORMAT: ${CONTEXTA_ALERT_WEBHOOK_FORMAT:-text}
+
       # DAGSTER_HOME 必须**在这里设**，不能只靠 run-daemon.sh 里的默认值：
       # compose 设的是整个容器的环境，`docker exec` 进来的进程也看得到；
       # 而脚本里 export 的只属于 daemon 自己，于是 `docker exec python -c

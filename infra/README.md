@@ -49,7 +49,7 @@
 | **第二张表** | ✅ 成立 | `ticket_event` 契约 + `raw.ticket_event` + `bronze.ticket_event`：门禁拦得住 3 类坏事件、**幂等键是业务键不是文件指纹**（重导出落 0 行）、旧表一行没动 |
 | **state 换 PG** | ✅ 成立 | 计算的记忆从 duckdb 文件搬到 PG 独立库 `sqlmesh`（`contexta_sqlmesh` 角色独占）：把 `.state/` 整个挪走仍认得 prod 是最新的、业务角色连不上 state 库、state 角色碰不到业务表；数据行数 224/224/215/35 一字未变 |
 | **工单事实表** | ✅ 成立 | `silver.ticket_current` 一工单一行：5 条事件收成 1 行、**迟到事件不回写当前态**（却前移创建时间）、关闭后重开会把 `closed_at` 变回 NULL、同号工单在 apac / emea 两租户下是两行、restate 后整表指纹不变 |
-| **失败之后** | ✅ 成立 | 三类 asset 都挂了重试（3 次机会 / 30s 封顶）：注入失败的 run 里 `attempts=3`、`event_logs` 里 `STEP_UP_FOR_RETRY` 出现 2 次；失败 run 产出一条带 failing step + 原因的告警（落 `.dagster/alerts/failures.jsonl`，可推 webhook），成功 run 一条不发；通道挂了不抛异常也不丢记录 |
+| **失败之后** | ✅ 成立 | 三类 asset 都挂了重试（3 次机会 / 30s 封顶）：注入失败的 run 里 `attempts=3`、`event_logs` 里 `STEP_UP_FOR_RETRY` 出现 2 次；失败 run 产出一条带 failing step + 原因的告警（落 `.dagster/alerts/failures.jsonl`，可推 webhook），成功 run 一条不发；通道挂了不抛异常也不丢记录。**地址要真生效得在 compose 里透传**（坑 87：daemon 容器读不到 `.env`，少了那一行「配了但发不出去」且不红）；`make alert-test` 真发一条自检，三种结果三个退出码 |
 | **常驻** | ✅ 成立 | daemon 跑在容器里，`restart: unless-stopped`：从容器内部打死 PID 1 → 18 秒后自己回来（`RestartCount` 0→1）、心跳继续、仍连 PG；`docker stop` 之后**不**擅自拉起。容器里 run storage 仍是 PG（没退回 SQLite），`instigators` 里有 `ingest_all_hourly` |
 | **run storage 换 PG** | ✅ 成立 | 控制面的记忆从 `.dagster/history/runs.db` 搬到 PG 独立库 `dagster`（`contexta_dagster` 角色独占）：CLI 跑的 run 真的进库、`history/` 整个挪走仍列得出历史、四向权限互斥、本地 SQLite 不再被写。顺带修了两个真 bug，见「控制面：run storage 从 SQLite 搬到 PG」 |
 
@@ -97,7 +97,8 @@ make verify-ticket-silver  # DoD：工单事实表（生命周期 / 迟到事件
 make verify-state   # DoD：state 在 PG 独立库 / 跨进程记得住 / 双向权限边界 / 不混库
 make verify-run-storage  # DoD：run 在 PG / CLI 的 run 进库 / 本地 SQLite 已退休 / 四向权限
 make verify-schedule  # DoD：定时真会跑（定义 / 存储不退化 / 心跳进 PG / tick 产生 run / asset 集合对）
-make verify-retry-alert  # DoD：失败之后会怎样（重试真发生 / 失败产告警 / 成功不产 / webhook 真发出 / 通道挂了不炸）
+make verify-retry-alert  # DoD：失败之后会怎样（重试真发生 / 失败产告警 / 成功不产 / webhook 真发出 / 通道挂了不炸 / daemon 真能读到地址）
+make alert-test      # 告警通道自检：真发一条假告警（没配退 2 / 发失败退 1 / 成功退 0）
 make verify-daemon   # DoD：常驻真常驻（容器在跑 / 打死自动回来 / 人为停不擅自起来 / 心跳进 PG）
 make race-probe     # 取证（不是 DoD）：多个 plan 同时跑会怎样；跑在 state 克隆库上，不碰真库
 
@@ -1503,9 +1504,25 @@ start/stop 过，按代码里的默认状态跑」。
 - `CONTEXTA_ALERT_WEBHOOK` —— 配了才发。支持三种外壳：`text`（默认，自建接收端就能收）、
   `wecom`（企业微信群机器人）、`feishu`（飞书自定义机器人）。
 
+**配了之后要确认它真的到了消费方**（坑 87）。daemon 跑在容器里，容器没有 `.env`，
+所以这两个变量必须在 `docker-compose.yml` 的 `dagster-daemon.environment` 里透传 ——
+少了那一行，宿主机 `make verify` 照样全绿，容器里的告警照样只落文件。
+填完在 `infra/.env` 之后：
+
+```
+make alert-test      # 真发一条假告警；没配退 2 / 发失败退 1 / 发出去了退 0
+make down && make up # 让容器读到新变量（compose 的环境是建容器时定的）
+```
+
+`alert-test` 和 `verify-retry-alert` 是**互补**的：前者验「这台机器上填的那串地址」，
+后者验「代码拿到地址之后会不会发」。前者不进回归 —— 进了就等于让 CI 依赖别人的服务在线。
+
 **投递失败不抛异常**：webhook 502 / DNS 不通时抛出来，只会让 sensor 也红一次，
 然后你在「两个失败」里找原因 —— 真正该修的上游反而被埋了。所以只记录结果，
 返回值里带 `webhook: error:URLError` 这种话，`verify-retry-alert` ⑥ 就断这个。
+
+**自检不写真实告警文件**：`alert-test` 写临时目录。在值班记录里留一行「其实没出事」
+的告警，下次归因要多花十分钟 —— 地面真相被测试污染比没有被污染更难查。
 
 ### 为什么不把逻辑写在 sensor 里
 
@@ -4279,6 +4296,50 @@ warn 是「判断不了」，处置是「等人去判断」；「没跑起来」
 而在此之前没有任何代码同时看「证据」和「引用」两边 —— 所以它一直不可见。
 **一个数字看不见，不是因为它是 0，是因为没人把它算出来。**
 
+### 坑 87：降级路径是设计好的，所以「配置没传到」永远不会红
+
+待办 9 一直写着「通道是通的、格式也对了，只缺一个真实 webhook 地址」。
+2026-12-08 去看了一眼 `docker-compose.yml` —— `dagster-daemon.environment` 里
+**根本没有** `CONTEXTA_ALERT_WEBHOOK`。
+
+也就是说：哪怕有人在 `infra/.env` 里认真填了地址，**容器里的告警也永远不会发**。
+票「待办」本身把问题诊断错了 —— 缺的不是地址，是那条把地址送进去的路。
+
+为什么一直没被发现，值得单独记一条：
+
+1. **宿主机上是通的。** `make verify` 走 `WITH_ENV`，它会 `. infra/.env`，
+   于是 m11 里所有 webhook 断言都绿 —— 它们验的是「`deliver()` 拿到地址之后会不会发」，
+   而生产里那个 `deliver()` **拿不到地址**。两件事，只验了前一件。
+2. **降级是设计好的，而且是必须的。** 没有 webhook 时只落文件 ——
+   这是文件头写明的意图（文件是地面真相，IM 会被刷掉）。所以「没发出去」不是错误，
+   是**合法行为**：不抛异常、不记 ERROR、不红。
+   一条永远走降级分支的链路，从外面看和「一切正常」长得一模一样。
+
+这就是这类坑的通用长相：**凡是「失败也能优雅降级」的地方，都要有一条断言证明
+「主路径真的被走到了」** —— 否则降级会安静地吃掉配置错误。
+同族但不同层的有坑 4（改了名字没改值）和「参数被忽略」（`maxRecords` 不生效，
+结果看起来是对的，只是多了两千条）：一个在值、一个在传输，这一条在**注入**。
+
+三类长相，处置完全不同，必须先分：
+
+| 长相 | 症状 | 怎么发现 |
+|---|---|---|
+| 压根不知道要配 | `.env` 里连空的占位都没有 | 结构断言：变量名出现在 compose |
+| 配了但没传进去 | 宿主机通、容器不通 | 结构断言：`daemon.environment` 里有它 |
+| 传进去了但值错 | 发了，对端 404 / 401 | 自检命令真发一条 |
+
+前两类只能靠**读配置的结构**发现，跑多少遍运行时都看不出来 —— 所以 m11 ⑧ 是
+`yaml.safe_load(docker-compose.yml)` 之后查 `environment` 里有没有那两个键，
+而不是再跑一次 `deliver()`。
+第三类跑不出来，只能真发：`make alert-test` 用一条假告警走真 `deliver()`，
+三种结果分三个退出码（没配 2 / 发失败 1 / 成功 0）。
+**「没配」必须单独一个码** —— 它和「配了但发不出去」要做的事完全不同：
+一个去找地址，一个去改地址；混成一个失败码，人会先去怀疑代码。
+
+顺带一条设计上的取舍：自检**不写**真实的 `failures.jsonl`，写到临时目录。
+在值班记录里留一行「其实没出事」的告警，会让下一次归因多花十分钟 ——
+**地面真相被测试污染，比没有被污染更难查。**
+
 ### 坑 84：`idx.*` 是一份共享索引，`ops.release_pointer` 才是按 env 分的
 
 改完 m17（坑 83），指针从「指向 ready 批次」变成「指向一个 superseded 批次」，
@@ -4546,9 +4607,23 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
    ~~**daemon 只在想起来时活着**~~ —— **已做（2026-12-04）**：容器化 + `restart: unless-stopped`，
    从容器内部打死进程能自己回来。见「常驻：daemon 不能靠记性」；
    **还剩一条**：compute log 还写本地（容器里是命名卷），要不要进 S3 是个产品决定；
-9. **告警真的推出去**：现在通道是通的、格式也对了（`text` / `wecom` / `feishu`），
-   但**还没有配任何真实 webhook** —— `CONTEXTA_ALERT_WEBHOOK` 是空的，告警只落文件。
-   要真收到，得有一群人愿意被打扰：那是团队约定，不是代码问题；
+9. **告警真的推出去** —— **技术侧已就绪（2026-12-08），剩「填地址 + 选谁收」**。
+   今天修掉了一个比「没地址」更前置的问题：`docker-compose.yml` 的
+   `dagster-daemon.environment` 里**根本没有** `CONTEXTA_ALERT_WEBHOOK` ——
+   也就是说，哪怕有人已经在 `infra/.env` 里填好了地址，**容器里的告警也永远不会发**。
+   而症状极其安静：宿主机 `make verify` 跑得通（`WITH_ENV` 会加载 .env），
+   容器里只是继续「只落文件」，而那是设计好的降级路径 —— 不报错、不红、像没出事。
+   现在 compose 透传了这两个变量（默认空 = 保持原行为），`.env` 里填上即可生效
+   （容器要 `make down && make up` 一次）。
+   配套加了 `make alert-test`：用一条假告警走**真** `deliver()`，三种结果分得开 ——
+   没配退 **2**（明说只落文件，不假装通过）、发失败退 1（打印
+   `http-error:404` / `error:URLError`）、发出去了退 0（`sent:200`）。
+   它和 m11 是互补的，不是替代：m11 验「代码会发」（自己起接收端，验完拆掉），
+   `alert-test` 验「**你这台机器上填的那串地址**能发」。前者进回归，后者不能进 ——
+   进了就等于让 CI 依赖别人的服务在线。
+   **仍然缺的那一半是人的事**：得有一群人愿意被打扰，而且得说清楚
+   「失败 run 该找谁」。这是团队约定，不是代码问题 —— 现在至少「配了但没生效」
+   这一种失败被消掉了，剩下的只有「没人填」；
 10. ~~**tag 清理约定**~~ —— **已做（2026-12-08）**：`serve/refgc.py` + `make refgc`
     + `verify/m29_refgc.py`（32 条断言）。先说量到的数：**691 个 tag**，
     其中 689 个是接入锚点 —— 待办写下时那句「还来得及」早就过期了。

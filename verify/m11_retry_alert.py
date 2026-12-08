@@ -299,6 +299,49 @@ def main() -> int:
     finally:
         inst.dispose()
 
+    # ---------- ⑧ 生产链路真能读到那两个变量 ----------
+    #
+    # 前面 ③④⑤ 验的是「`deliver()` 拿到 webhook 之后会不会发」，
+    # 而这一组验的是**「生产里那个 deliver() 拿不拿得到 webhook」** ——
+    # 两件事，之前只验了前一件。
+    #
+    # 实测 2026-12-08：`docker-compose.yml` 的 `dagster-daemon.environment`
+    # 里根本没有 `CONTEXTA_ALERT_WEBHOOK`。也就是说，哪怕有人在 `infra/.env`
+    # 里填了地址，**容器里的告警也永远不会发** —— 而宿主机 `make verify` 跑得通
+    # （`WITH_ENV` 会加载 .env），于是这个洞在本地看是隐形的。
+    #
+    # 「只落文件」是设计好的降级路径：不报错、不红、看着像没出事。
+    # 这类「配置在了但没传进去」的坑，只有结构断言抓得住 —— 因为它不是运行时错误。
+    print("\n⑧ 生产链路真能读到那两个变量（不是只有宿主机能读）")
+    compose_path = PLATFORM / "infra" / "docker-compose.yml"
+    try:
+        import yaml
+        compose = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+        svc = (compose.get("services") or {}).get("dagster-daemon") or {}
+        env = svc.get("environment") or {}
+        if isinstance(env, list):        # compose 两种写法都合法，别只认一种
+            env = dict(x.split("=", 1) for x in env if "=" in x)
+        check("daemon 容器透传了 CONTEXTA_ALERT_WEBHOOK",
+              "CONTEXTA_ALERT_WEBHOOK" in env,
+              f"daemon 的 environment 里有 {sorted(env)[:8]}…")
+        check("daemon 容器透传了 CONTEXTA_ALERT_WEBHOOK_FORMAT",
+              "CONTEXTA_ALERT_WEBHOOK_FORMAT" in env)
+        check("默认是空（不填就保持「只落文件」，不会顺手发到某个地址）",
+              not str(env.get("CONTEXTA_ALERT_WEBHOOK", "")).strip()
+              or "${" in str(env.get("CONTEXTA_ALERT_WEBHOOK", "")),
+              str(env.get("CONTEXTA_ALERT_WEBHOOK")))
+    except Exception as e:  # noqa: BLE001
+        check("能读到 docker-compose.yml 并解析 daemon 的 environment", False,
+              f"{type(e).__name__}: {e}")
+
+    # 自检入口必须真存在：它和本项是互补的（一项验代码，一项验这台机器上那串地址）。
+    # 没有它，「配好了」只能靠一次真实事故来确认。
+    if str(ORCH) not in sys.path:
+        sys.path.insert(0, str(ORCH))
+    import alerts as alerts_mod  # noqa: E402  放在这里 import，是因为它要读 DAGSTER_HOME
+    check("alerts.py 有自检入口（python -m orchestration.alerts test）",
+          hasattr(alerts_mod, "main"))
+
     failed = [r for r in results if not r[1]]
     print("\n" + "=" * 62)
     print(f"{len(results) - len(failed)}/{len(results)} 通过")
