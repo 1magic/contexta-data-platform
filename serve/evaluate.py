@@ -81,6 +81,7 @@ for p in (str(PLATFORM), str(DATA_MODEL)):
 
 from serve import lexical_index as lx  # noqa: E402
 from serve import rag  # noqa: E402
+from serve.embedding import get_embedder  # noqa: E402
 
 # 默认指 v1：v0 是「6 条、4 条未标注」的格式样本，它指向的语料是合成探针文档。
 # 真实语料（seeds/corpus/ 的 15 篇手册）落地后，v0 里的 question/evidence_ids
@@ -440,6 +441,15 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
     """
     labeled = sum(v["labeled"] for v in report["by_kind"].values())
     eid = eval_report_id or f"eval_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}_{report['label']}"
+    # **分数必须记住它是谁算的。** 换编码器之后，同一份金标集上的
+    # refusal_accuracy 不是同一个量（mock 的 37.5% 和 bge-m3 的 12.5% 不可比），
+    # 而 `eval_gate.baseline()` 拿最近一份 passed 报告当基线 —— 不记编码器的话，
+    # 换模型这件事会被报成「退步」。理由和回填口径见 migrations/0017。
+    try:
+        emb_name: str | None = get_embedder().name
+    except Exception:  # noqa: BLE001
+        # 取不到就写 NULL 而不是猜一个。这一列存在的意义就是「不猜」。
+        emb_name = None
     # 默认通过标准：三个指标都算得出来且 top-k 命中率非空。
     # **不设「必须 ≥ 某个数」—— 那个阈值要等有真实语料和真模型之后再定，
     # 现在拍一个数只会变成一个随缘的红绿灯。**
@@ -450,14 +460,16 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
         conn.execute(
             """
             INSERT INTO ops.eval_report
-                (eval_report_id, golden_set_size, metrics, passed, note, split)
-            VALUES (%s, %s, %s::jsonb, %s, %s, %s)
+                (eval_report_id, golden_set_size, metrics, passed, note, split,
+                 embedding_model)
+            VALUES (%s, %s, %s::jsonb, %s, %s, %s, %s)
             ON CONFLICT (eval_report_id) DO UPDATE
                SET golden_set_size = EXCLUDED.golden_set_size,
                    metrics = EXCLUDED.metrics,
                    passed = EXCLUDED.passed,
                    note = EXCLUDED.note,
-                   split = EXCLUDED.split
+                   split = EXCLUDED.split,
+                   embedding_model = EXCLUDED.embedding_model
             """,
             (
                 eid,
@@ -466,6 +478,7 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
                 passed,
                 f"{report['label']} / {report['n_cases']} 条（已标注 {labeled}）",
                 report.get("split", "full"),
+                emb_name,
             ),
         )
         conn.commit()
@@ -474,6 +487,7 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
         "golden_set_size": labeled,
         "passed": passed,
         "split": report.get("split", "full"),
+        "embedding_model": emb_name,
     }
 
 

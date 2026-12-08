@@ -49,6 +49,7 @@ for p in (str(PLATFORM), str(DATA_MODEL)):
         sys.path.insert(0, p)
 
 from serve import lexical_index as lx  # noqa: E402
+from serve.embedding import get_embedder  # noqa: E402
 
 DEFAULT_GATE = DATA_MODEL / "evals" / "gate.yaml"
 
@@ -105,17 +106,29 @@ def baseline(
 
     为什么排除 `exclude`：拿自己做基线，永远是 pass。这种门禁在断掉的那天
     也不会发出任何声音（和坑 56「两边是同一个变量」同源）。
+
+    **为什么必须同一个编码器（2026-12-08 加）：** 换掉 embedding 之后，
+    同一份金标集上的分数**不是同一个量**。实测那一天：mock-hash-v1 →
+    bge-m3-siliconflow，命中率 72.7% → 81.8%（真涨），拒答 37.5% → 12.5%
+    （也真跌，但原因在融合机制不在编码器）。拿旧报告当基线，门禁报的是
+    「refusal 跌 25%」，而真实事件是「尺子换了」—— 这句话字面没错，
+    但它会让人去修一个没坏的东西，同时放过那个真坏了的。
+    和 `release_id_for(..., embedding_model)` 同一个道理：模型名进哈希，
+    换模型自动是新批次，不新旧混用。分数也该这样。
     """
+    emb = get_embedder().name
     with lx.pg_conn() as conn:
         rows = conn.execute(
             """
             SELECT eval_report_id, golden_set_size, metrics, created_at
               FROM ops.eval_report
-             WHERE passed AND (%s::text IS NULL OR eval_report_id <> %s)
+             WHERE passed
+               AND (%s::text IS NULL OR eval_report_id <> %s)
+               AND embedding_model IS NOT DISTINCT FROM %s
              ORDER BY created_at DESC
              LIMIT 20
             """,
-            (exclude, exclude),
+            (exclude, exclude, emb),
         ).fetchall()
     for rid, size, metrics, created in rows:
         if size and metrics and any(metrics.get(m) is not None for m in GATED_METRICS):
