@@ -98,6 +98,40 @@ def tag_now(prefix: str, at: str | None = None, ref: str = DEFAULT_REF) -> str:
     return name
 
 
+def refs() -> list[dict]:
+    """所有引用（`type` / `name` / `hash`），branch 和 tag 混在一起。
+
+    ── 这个返回值里**没有时间** ──
+    Nessie 的 `/v2/trees` 只给这三样。想按年龄清理引用，就只剩「读名字」一条路 ——
+    所以 `serve/refgc.py` 的 `classify()` 是个只看字符串的纯函数。
+    这不是偷懒，是被上游逼出来的唯一选择，顺手还换来一个好处：
+    分类规则可以被打桩验（m29 ①），不用真有那么多 tag 才能测。
+    """
+    return _cat.list_refs()
+
+
+def drop_tag(name: str, expect: str | None = None) -> None:
+    """删一个 tag。`main` 直接拒。
+
+    ── 为什么这里要自己拦一道 ──
+    `catalog.delete_ref(name, kind="branch")` 的 `kind` **默认是 branch**。
+    也就是说写错一行 `delete_ref(name)` 删掉的是分支 —— 而 main 是分支，
+    删了它整个目录就没了。这类默认值比没有默认值危险：没有默认值编译器会拦，
+    有默认值则一切静默通过，直到某次参数忘了传。
+
+    所以服务侧只暴露 `drop_tag`，`kind` 写死成 tag，`main` 再显式拒一次。
+
+    `expect` 是并发保护：调用方把 plan 里看到的 hash 传进来，
+    这期间有人移动过这个 tag（理论上 tag 不可变，但 `assign_ref` 允许改）就不删。
+    """
+    if name == DEFAULT_REF:
+        raise ValueError(f"{DEFAULT_REF} 是分支，不是 tag")
+    cur = _cat.current_commit(name)
+    if expect is not None and cur != expect:
+        raise NessieError(f"{name} 现在是 {cur[:10]}…，和计划里的 {expect[:10]}… 对不上；不删")
+    _cat.delete_ref(name, kind="tag")
+
+
 def is_ancestor(commit: str, of: str | None = None, ref: str = DEFAULT_REF) -> bool:
     """commit 是否在 ref 的历史里。
 

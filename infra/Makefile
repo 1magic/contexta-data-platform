@@ -237,6 +237,9 @@ verify-checklist: ## DoD：上线清单两层分离（判定层是纯函数 / �
 verify-recycle:  ## DoD：索引批次回收（plan 只读 / 删干净 / 账留痕 / 没有可回目标时整批不删）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m26_recycle.py
 
+verify-refgc:    ## DoD：引用回收（分类是纯函数 / keep 按源分组 / 证据挡住 / 真删只删计划里的）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m29_refgc.py
+
 ## 服务回滚三件套（指针 + 索引批次 + 数据版本）
 ## 名字里带 svc- 是有原因的：本文件下面还有一个 `rollback`，指向 data-model 的
 ## **分支级**回退（make rollback HASH=…）。两个都叫 rollback 时，Make 只警告一句
@@ -250,6 +253,14 @@ svc-rollback:    ## 服务回滚：ROLLBACK=check|list|history|to <id>|align-dat
 recycle:         ## 回收索引批次：make recycle RECYCLE=plan|apply [KEEP=1] [BEFORE=2026-12-07T07:00]
 	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.recycle $(or $(RECYCLE),plan) \
 		--keep $(or $(KEEP),1) $(if $(BEFORE),--before $(BEFORE),)
+
+## 引用回收（tag）：plan 只读，apply 才删，audit 只看欠账
+## 默认 safe 档只删「没人指着」的 —— 2026-12-08 实测是 0 个，因为 689 个锚点
+## 全被证据链指着。这不是坏事，是**欠账被看见了**：`TIER=aged` 才动它们。
+refgc:           ## 引用回收：make refgc REFGC=plan|apply|audit [KEEP=20] [BEFORE=...] [TIER=safe|aged]
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.refgc $(or $(REFGC),plan) \
+		--keep $(or $(KEEP),20) --tier $(or $(TIER),safe) \
+		$(if $(BEFORE),--before $(BEFORE),) $(if $(ALL),--all,)
 
 ## ── 回归门（手动，不进 make verify）─────────────────────────────────
 ## 退出码是这台门禁的输出：0 过 / 1 没过 / 3 没法比。
@@ -460,18 +471,18 @@ race-probe:      ## 取证（不是 DoD）：多个 plan 同时跑会怎样；�
 QUICK = purge-verify prune-verify verify-parse verify-anchor verify-index \
         verify-vector verify-hybrid verify-rag verify-eval verify-gate \
         verify-trace verify-labelkit verify-retire verify-state \
-        verify-release-state verify-checklist
+        verify-release-state verify-checklist verify-refgc
 
 VERIFY_ALL = purge-verify prune-verify verify-pg verify-raw verify-ingest verify-bronze \
              verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid \
              verify-rebuild verify-release verify-release-state verify-checklist \
              verify-eval verify-ledger \
              verify-gate verify-trace \
-             verify-labelkit verify-retire verify-rollback verify-recycle verify-rag \
+             verify-labelkit verify-retire verify-rollback verify-recycle verify-refgc verify-rag \
              verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state \
              verify-run-storage verify-schedule verify-retry-alert verify-daemon
 
-verify:          ## 三十二项 DoD 都跑（含 SLOW=1 / EVAL=1 两笔慢账）
+verify:          ## 三十三项 DoD 都跑（含 SLOW=1 / EVAL=1 两笔慢账）
 	@$(MAKE) --no-print-directory DOD_FULL=1 $(VERIFY_ALL)
 
 verify-quick:    ## 日常回归：服务层十几项（跳过 dagster 四兄弟 / 全量重建 / 1 万条基准）
