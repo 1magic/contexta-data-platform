@@ -56,6 +56,7 @@ for p in (str(PLATFORM), str(CTX / "data-model")):
 
 from serve import lexical_index as lx  # noqa: E402
 from serve import vector_index as vx  # noqa: E402
+import serve.embedding as emb_module  # noqa: E402
 from serve.embedding import EMBEDDING_DIM, HashEmbedder, get_embedder  # noqa: E402
 
 BENCH_ROWS = 10_000
@@ -441,6 +442,56 @@ def group_model_switch() -> None:
         # 一个 DoD 把环境改成 probe 批次就走人，下一次 make verify 会以为是数据坏了。
         back = lx.build(force=True, embedder=normal)
         print(f"        （已恢复：{back.summary()}）")
+
+    # ── ⑧-b 换模型这件事，**在生产链路里也生效吗** ────────────────────────
+    #
+    # 上面那几条证明的是「给了另一个 embedder，批次号会变」—— 那验的是算法，
+    # 不是接线。真正的问法是：**容器里的 `build_index` 拿得到这个模型名吗。**
+    #
+    # 实测 2026-12-08：`docker-compose.yml` 的 `dagster-daemon.environment` 里
+    # 没有 `CONTEXTA_EMBEDDING_MODEL`，`.env.example` 里也没有这个键。
+    # 于是换模型那天会发生：宿主机 `make index` 建真模型批次，容器里定时 run
+    # 建 mock 批次（批次号不同，因为模型名进了哈希），**mock 批次把 ready 指针顶回去**。
+    # 服务继续按字面相似答，`embedding_model` 列上写着 mock-hash-v1，全程不报错。
+    # 这和坑 87（告警地址配了但没透传）是同一个模子：配置在了，路没通。
+    print("\n⑧-b 换模型的接线（不是算法，是「容器里读不读得到这个变量」）")
+    try:
+        import yaml
+
+        compose = yaml.safe_load(
+            (PLATFORM / "infra" / "docker-compose.yml").read_text(encoding="utf-8")
+        )
+        env = ((compose.get("services") or {}).get("dagster-daemon") or {}).get("environment") or {}
+        if isinstance(env, list):  # compose 两种写法都合法，别只认一种
+            env = dict(x.split("=", 1) for x in env if "=" in x)
+        check(
+            "daemon 容器透传了 CONTEXTA_EMBEDDING_MODEL（build_index 在容器里跑）",
+            "CONTEXTA_EMBEDDING_MODEL" in env,
+            f"daemon 的 environment 里有 {sorted(env)[:8]}…",
+        )
+        check(
+            "默认留空（= 走 DEFAULT_MODEL，加了这一行不改变现有行为）",
+            not str(env.get("CONTEXTA_EMBEDDING_MODEL", "")).strip()
+            or "${" in str(env.get("CONTEXTA_EMBEDDING_MODEL", "")),
+            str(env.get("CONTEXTA_EMBEDDING_MODEL")),
+        )
+        example = (PLATFORM / "infra" / ".env.example").read_text(encoding="utf-8")
+        check(
+            ".env.example 里有这个键（「不知道要配」比「配错了」更难发现）",
+            "CONTEXTA_EMBEDDING_MODEL" in example,
+        )
+    except Exception as e:  # noqa: BLE001
+        check("能读到 docker-compose.yml 并解析 daemon 的 environment", False,
+              f"{type(e).__name__}: {e}")
+
+    # Protocol 是给「实现一个适配器」的人看的，漏一个方法就是让他在查询侧炸。
+    # `encode_one` 第一版不在 Protocol 里，但 `vector_index.encode_query()` 一直在调它。
+    proto = getattr(emb_module, "Embedder", None)
+    check(
+        "Embedder 契约声明了 encode_one（查询侧一直在调它，漏了就是 AttributeError）",
+        proto is not None and hasattr(proto, "encode_one"),
+        f"Embedder 的成员：{sorted(n for n in dir(proto) if not n.startswith('_'))[:8]}",
+    )
 
 
 # ---------------------------------------------------------------- ⑨ 容量基线

@@ -226,6 +226,17 @@ services:
       CONTEXTA_ALERT_WEBHOOK: ${CONTEXTA_ALERT_WEBHOOK:-}
       CONTEXTA_ALERT_WEBHOOK_FORMAT: ${CONTEXTA_ALERT_WEBHOOK_FORMAT:-text}
 
+      # 编码器也要透传，理由和上面两条一模一样（坑 89）。
+      #
+      # `build_index` 这个 asset 是在**这个容器里**跑的，它调 `lx.build()`，
+      # 里面 `get_embedder()` 读的就是这个变量。少了这一行，换真模型之后：
+      #   宿主机 `make index` 建出真模型批次 → 容器里定时 run 建出 mock 批次
+      #   → 两个批次号不同（模型名进了哈希）→ mock 批次把 ready 指针顶回去
+      #   → 服务继续按字面相似答，`embedding_model` 列上写着 mock-hash-v1，
+      #     而**没有任何一处报错**。
+      # 默认留空 = 走 `embedding.DEFAULT_MODEL`，和没加这一行时行为完全一致。
+      CONTEXTA_EMBEDDING_MODEL: ${CONTEXTA_EMBEDDING_MODEL:-}
+
       # DAGSTER_HOME 必须**在这里设**，不能只靠 run-daemon.sh 里的默认值：
       # compose 设的是整个容器的环境，`docker exec` 进来的进程也看得到；
       # 而脚本里 export 的只属于 daemon 自己，于是 `docker exec python -c

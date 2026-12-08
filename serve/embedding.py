@@ -80,12 +80,35 @@ _WORD = re.compile(r"[a-z0-9]+")
 
 
 class Embedder(Protocol):
-    """编码器的全部契约。就这三样，多一样都是在给换模型添麻烦。"""
+    """编码器的全部契约。**四样，一样都不能少** —— 少一样就在换模型那天炸。
+
+    前两样是元数据，后两样是方法。`encode_one` 是**被调用点逼出来的**，不是设计时想到的：
+    `vector_index.encode_query()` 直接调它（单条查询没必要走批量接口），
+    m15 ③④ 的确定性断言也调它。第一版 Protocol 只写了 `encode`，于是
+    「照着这份 Protocol 实现一个适配器」在**第一次检索**时会 AttributeError ——
+    不是启动时，是第一次有人问问题的时候。
+
+    ── 四条不成文但必须成立的性质（DoD 兜着，但先说清楚能省一次排查）──
+    ① **确定性**：同一段文本，任何时候、任何进程、任何批次大小，编码结果逐字节相同。
+       换成真模型之后这条最容易破，而且破得最隐蔽：批量推理按 batch 内最长序列 padding，
+       同一句话单独编和跟长句一起编，浮点结果可能差在第 7 位；远程 API 更不保证。
+       而 m17 ⑤ 比的是 `md5(vec::text)` —— 第 7 位也照比。
+       破了的后果不是「差一点点」，是「清空重建之后和原来对不上」，
+       而那条断言是索引可重建的**唯一**证据。
+    ② **维度 == `EMBEDDING_DIM`**：不是「差不多 1024」，是必须相等 —— 表上是 vector(1024)。
+       换一个不同维度的模型 = 改常量 + 加迁移 + 重建 HNSW，是一次完整发布。
+    ③ **L2 归一化**：模长 ≈ 1。pgvector 的 cosine_ops 自己会归一化，所以查询侧不受影响；
+       但 DoD 拿 Python 侧的 `dot(a, b)` 当余弦用，不归一化两边算出来的数对不上。
+    ④ **空文本给非零向量**：理由见模块 docstring ②，零向量让余弦分母为零。
+    """
 
     name: str
     dim: int
 
     def encode(self, texts: list[str]) -> list[list[float]]:
+        ...
+
+    def encode_one(self, text: str) -> list[float]:
         ...
 
 
@@ -169,8 +192,15 @@ class UnknownEmbedder(ValueError):
 def get_embedder(name: str | None = None) -> Embedder:
     """按名字取编码器。名字来自 `CONTEXTA_EMBEDDING_MODEL`（默认 mock）。
 
-    接真模型时这里加一个分支，并把维度登记进 `EMBEDDING_DIM` 的对照表 ——
-    换维度 = 重建表 = 一次完整发布，这个动作不该由某个环境变量偶然决定。
+    接真模型要做的是**三件事，不是一件事**：
+      ① 写一个满足 `Embedder` 四样契约的类，登记进 `_KNOWN`；
+      ② 确认 `EMBEDDING_DIM` 和它的输出维度相等 —— 不等就是改常量 + 迁移 + 重建 HNSW；
+      ③ 让 `CONTEXTA_EMBEDDING_MODEL` 在**容器里也读得到**（compose 的 dagster-daemon
+         要显式透传）。③ 最容易漏：宿主机 `make verify` 全绿，容器里的 `build_index`
+         却按默认值继续建 mock 批次 —— 而 mock 批次号不同，它会**把 ready 指针顶回去**，
+         不报错、不红，只是向量悄悄变回字面相似（坑 89，和坑 87 同一个模子）。
+
+    完整作业顺序见 `infra/EMBEDDING_SWITCH.md`。
     """
     import os
 
