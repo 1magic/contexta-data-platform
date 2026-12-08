@@ -24,36 +24,47 @@
 
 关于「清空」的边界：TRUNCATE 的是**全部批次**，不只是当前 ready 那一批。
 只清当前批次的测法证明不了「从零可重建」—— 旧批次里可能藏着只有它才有的东西。
-代价是历史批次（回滚用的退路）会被清掉；这个测试的语义就是「假设一台新机器」，
-而一台新机器上确实什么历史都没有。
+这个测试的语义就是「假设一台新机器」，而一台新机器上确实什么历史都没有。
 
-**但这个代价必须当场付清，不能留给下一个人。**（2026-12-07 补）
+── 但「假设一台新机器」不等于「把这一台砸了」（2026-12-08 重写）──
 
-清空的不只是「旧批次」—— 指针**当前指着的**那一批也一起没了，而它**不可重建**：
-批次号 = hash(数据版本 : 语料指纹 : 编码器)，其中「数据版本」是 Nessie main，
-raw 落过一批新数据它就是新的。数据往前走了，旧批次回不来。
+清空的不只是「旧批次」—— 指针当前指着的那一批、以及所有 superseded 批次
+（**回滚的退路**）也一起没了，而且**不可重建**：批次号 = hash(数据版本 : 语料指纹 :
+编码器)，其中「数据版本」是 Nessie main，数据往前走了，旧批次就回不来。
 
-于是这个 DoD 每跑一次，服务就进入「自称有一版、检索什么都返回不了」的状态 ——
-而其余 DoD 全绿，因为没有一个在看指针。这个状态活了整整一轮才被人撞上。
+第一版的处理是「清完再续接」（`restore_release()`）—— 它只修指针，修不了退路。
+于是每跑一次全量回归，上一次发布的**上一版**就永久消失，而那正是发布出问题时
+唯一能回去的地方。库里还会多出成排的「manifest 指向的批次不在库里」墓碑。
 
-所以 ⑤ 组是收尾义务：**清空 → 重建 → 续接**（`rollback.restore_release()`，
-写 `service_rollback(outcome='restored')`，评测证据标 `inherited`）。
-断言写在修之后，否则这一组会留一条「它确实坏了」的假红。
+现在的顺序是：**拷一份 → 清空 → 重建 → 比对 → 把拷贝原样放回**（`serve/index_keep.py`）。
 
-顺带一个不该被藏的后果：**续接只修指针，修不了回滚退路**。
-清空之后 superseded 批次一个不剩，所以 checklist 的「回滚可用」会从 ✓ 掉到 ⚠
-（「没有一个能回去的版本」）—— 那是事实，不是误报。要恢复退路只能真发一版。
+  语义一字不改：该清的还是清（① 那两条靠真 TRUNCATE 才证得出来），
+  该查不到的还是查不到，该比的一条不少。
+  变的只是代价 —— 从**永久销毁**变成**临时占用**，而拷贝比重建便宜一个数量级
+  （m17 本来就要重算全部 embedding，拷贝只是搬字节）。
+
+三个配套，缺一个这个方案就会自己变成新坑：
+
+  · **残留闸**（⓪）：起手先查 `idx.keep_*` 在不在。在 → 拒绝开始。
+    因为那意味着上次崩在「清空」和「放回」之间，`keep_*` 是三张表唯一的副本，
+    再清一次就把它覆盖了。
+  · **放回是一个事务**：TRUNCATE + INSERT 要么全成要么全不成。
+  · **恢复入口** `make index-restore`：残留闸不能只是个报错。
+
+⑤ 组因此从「续接指针」变成「清空前后的可回目标数必须**相等**」。
+注意判据是**相等**，不是 `> 0` —— `> 0` 挡不住「从 3 个退路烧到 1 个」，
+而这一次要防的恰恰就是那种「还剩一个所以看着没事」。
 
 退出码：
   0  全过
-  3  环境没起来（PG / Trino / 语料读不到）
+  3  环境没起来（PG / Trino / 语料读不到，或备份建不出来 —— 此时**没有清空**）
   4  有条目没通过
-  5  重建失败（此时索引是空的，必须立刻人工介入）
+  5  重建失败（真表已从备份放回，服务不受影响）
+  6  idx 下有残留备份表：上一次没走完，拒绝开始（先 `make index-restore`）
 """
 
 from __future__ import annotations
 
-import contextlib
 import io
 import os
 import sys
@@ -64,6 +75,7 @@ for p in (str(PLATFORM), str(CTX / "data-model")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+from serve import index_keep as kp  # noqa: E402
 from serve import lexical_index as lx  # noqa: E402
 from serve import rag  # noqa: E402
 from serve import rollback as rb  # noqa: E402
@@ -121,7 +133,8 @@ def snapshot() -> dict:
         ).fetchone()
         whole = conn.execute(
             "SELECT (SELECT count(*) FROM idx.chunk_lexical),"
-            "       (SELECT count(*) FROM idx.chunk_embedding)"
+            "       (SELECT count(*) FROM idx.chunk_embedding),"
+            "       (SELECT count(*) FROM idx.index_release)"
         ).fetchone()
         sample = conn.execute(
             "SELECT chunk_id, md5(vec::text) FROM idx.chunk_embedding "
@@ -135,19 +148,39 @@ def snapshot() -> dict:
         "vector_n": counts[1],
         "whole_lexical": whole[0],
         "whole_vector": whole[1],
+        "whole_release": whole[2],
         "vec_sample": {c: h for c, h in sample},
     }
 
 
+def usable_targets() -> list[str]:
+    """此刻**真的**能回去的发布版本。
+
+    判据和 `checklist.check_rollback()` 是同一套（那边数 `usable` 也是这两个条件）：
+      · `blocked_by is None` —— 批次还在库里、而且有行
+      · `not is_ready`        —— 排除「回去 = 待在原地」的当前批次
+    两边判据必须一致，否则会出现「DoD 说退路还在、清单说没有」这种自相矛盾。
+    """
+    return sorted(t["release_id"] for t in rb.targets()
+                  if t["blocked_by"] is None and not t["is_ready"])
+
+
 def main() -> int:
     print("=" * 78)
-    print("DoD · 索引可重建性（B14）—— 真清空，真重灌")
+    print("DoD · 索引可重建性（B14）—— 真清空，真重灌，真放回")
     print("=" * 78)
 
-    # ── 前置：先确认数据侧读得到，再动破坏性操作 ────────────────────────
-    # 顺序很重要：**先确认能重建，再清空**。反过来如果 Trino 正好挂了，
-    # 这个 DoD 会把索引清空然后重建失败 —— 服务直接不可用，而它是个「测试」。
-    print("\n⓪ 前置（能重建才允许清空）")
+    # ── ⓪ 前置 ─────────────────────────────────────────────────────────
+    # 顺序不能换：先查残留，再查数据侧读不读得到，最后才备份。
+    print("\n⓪ 前置（能重建、能备份，才允许清空）")
+    res = kp.residue()
+    if res:
+        print(f"  [拒绝] idx 下还有上次留下的备份表：{', '.join(res)}")
+        print("        说明上一次 m17 清空了真表、却没放回去 —— 那三张表唯一的副本就在备份里。")
+        print("        现在再清一次会把它覆盖掉。先执行：make index-restore")
+        return 6
+    check("idx 下没有残留备份表（上一次走完了）", not res, "idx.keep_* 一个都不在")
+
     try:
         rows_now = lx.read_chunks()
     except Exception as e:  # noqa: BLE001
@@ -163,7 +196,7 @@ def main() -> int:
         print(f"  [环境] Nessie 读不到：{type(e).__name__}: {e}")
         return 3
 
-    # ── 快照 ────────────────────────────────────────────────────────────
+    # ── ① 快照 ─────────────────────────────────────────────────────────
     print("\n① 清空前：拍一张快照")
     before_state = rb.state()
     print(f"        发布态（清空前）：{before_state['verdict']} —— {before_state['detail'][:80]}")
@@ -173,7 +206,7 @@ def main() -> int:
     print(
         f"        当前批次 {before['lexical_n']} 词法 + {before['vector_n']} 向量；"
         f"全表 {before['whole_lexical']} + {before['whole_vector']}"
-        f"（差值是 {len(PROBES) and ''}历史批次，清空后会消失 —— 那是发布记录的事，不是索引的）"
+        f" / {before['whole_release']} 个批次"
     )
     check(
         f"快照：词法 {before['lexical_n']} 行 / 向量 {before['vector_n']} 行 / "
@@ -183,10 +216,34 @@ def main() -> int:
     answered = sum(1 for v in before["rows"].values() if v["ids"])
     check(f"快照里 {answered}/{len(PROBES)} 条查询有结果", answered > 0)
 
-    # ── 清空 ────────────────────────────────────────────────────────────
-    print("\n② 清空 idx.*（**全部批次**，不只是当前 ready 那批）")
-    rebuilt = None
+    # 退路单独记一笔：⑥ 要拿它和收尾后比，判据是**相等**（不是 > 0）。
+    before_targets = usable_targets()
+    print(f"        可回目标 {len(before_targets)} 个："
+          f"{', '.join(before_targets) if before_targets else '（一个都没有）'}")
+
+    # ── ② 备份 ─────────────────────────────────────────────────────────
+    # **备份不在 try 里。** 没备份成功就根本不该进到清空那一步；
+    # 反过来写（先 try 再备份）会出现「备份失败 → finally 去放回一份不存在的备份」。
+    print("\n② 先拷一份（清空之前）")
     try:
+        keep_n = kp.backup()
+    except Exception as e:  # noqa: BLE001
+        print(f"  [环境] 备份失败，**不清空**：{type(e).__name__}: {e}")
+        print("  → 索引保持原样。多半是磁盘或权限。")
+        return 3
+    check(
+        f"备份行数 == 清空前全表行数（{keep_n['chunk_lexical']} 词法 / "
+        f"{keep_n['chunk_embedding']} 向量 / {keep_n['index_release']} 批次）",
+        (keep_n["chunk_lexical"], keep_n["chunk_embedding"], keep_n["index_release"])
+        == (before["whole_lexical"], before["whole_vector"], before["whole_release"]),
+        f"备份 {keep_n} vs 快照 "
+        f"{before['whole_lexical']}/{before['whole_vector']}/{before['whole_release']}",
+    )
+
+    # ── ③ 清空 → ④ 重灌（这两步是本体，整段包在 try/finally 里）──────────
+    after = None
+    try:
+        print("\n③ 清空 idx.*（**全部批次**，不只是当前 ready 那批）")
         with lx.pg_conn() as conn:
             conn.execute("TRUNCATE idx.chunk_lexical, idx.chunk_embedding, idx.index_release")
             conn.commit()
@@ -209,29 +266,36 @@ def main() -> int:
             f"{len(hits)} 条 —— 若不为 0，说明有人绕过 build 往 idx 里塞过东西",
         )
 
-        # ── 重灌 ────────────────────────────────────────────────────────
-        print("\n③ 从 silver 重灌")
+        print("\n④ 从 silver 重灌")
         try:
             rebuilt = lx.build(force=True)
         except Exception as e:  # noqa: BLE001
             check("重灌成功", False, f"{type(e).__name__}: {e}")
-            print("\n[致命] 索引现在是空的。必须人工重建：make index")
+            print("\n[致命] 重建失败 —— 说明索引不是可再生的。真表会从备份放回。")
             return 5
         if not check("重灌成功", rebuilt.state == "built", rebuilt.summary()):
-            print("\n[致命] 索引现在是空的。必须人工重建：make index")
+            print("\n[致命] 重建失败 —— 说明索引不是可再生的。真表会从备份放回。")
             return 5
+
+        # 快照必须在**放回之前**拍。放到 finally 之后拍，⑤ 比的会是
+        # 「备份和它自己」—— 永远相等，等于没比。
+        after = snapshot()
     finally:
-        # 无论上面怎么炸，只要索引还是空的就必须补回来 ——
-        # 一个测试把环境搞坏然后退出，下一个人会以为数据坏了。
-        if rebuilt is None or rebuilt.state != "built":
-            print("\n        （兜底：重新建一次索引）")
-            with contextlib.suppress(Exception):
-                print(f"        {lx.build(force=True).summary()}")
+        # 无论上面怎么炸，真表都要回到清空前。
+        # 这里刻意**不是**「再 build 一次」：当初 build 失败的那个原因（Trino 读不到）
+        # 在 finally 里同样成立 —— 那是拿同一个动作重试一件已经失败的事。
+        print("\n        （把备份原样放回三张真表）")
+        try:
+            back = kp.restore()
+            kp.drop()
+            print(f"        放回 {back['chunk_lexical']} 词法 / "
+                  f"{back['chunk_embedding']} 向量 / {back['index_release']} 批次")
+        except Exception as e:  # noqa: BLE001
+            print(f"        [致命] 备份没放回去：{type(e).__name__}: {e}")
+            print("        idx.keep_* 还在（真表可能是空的）—— 执行 make index-restore 恢复。")
 
-    # ── 比对 ────────────────────────────────────────────────────────────
-    print("\n④ 比对：清空前 vs 重灌后")
-    after = snapshot()
-
+    # ── ⑤ 比对 ─────────────────────────────────────────────────────────
+    print("\n⑤ 比对：清空前 vs 重灌后")
     check(
         "批次号完全相同（标识只由数据决定，没有时间戳/uuid 混进去）",
         after["release_id"] == before["release_id"],
@@ -274,38 +338,50 @@ def main() -> int:
         "变了说明编码过程有不确定性 —— 换机器/换进程就会不一样",
     )
 
-    # ── 复原：这个 DoD 销毁了发布态，就当场续接回去 ─────────────────────
-    # 破坏不是副作用，是这个测试的**本体**：不清空全部批次，就证明不了
-    # 「旧批次里没有独占信息」。但「本体」不等于「可以不管收拾」——
-    # 清空前指针声明的那一批，绑的是当时那个 Nessie commit；数据往前走之后
-    # **物理上重建不回来**。于是每跑一次全量回归，服务就变成
-    # 「自称有一版、检索却答不出」，而其余 29 项全绿（没有一个在看指针）。
-    print("\n⑤ 复原：发布指针不能悬空")
-    st_after = rb.state()
-    if st_after["verdict"] == rb.DANGLING:
-        print(f"        本 DoD 销毁了 {st_after.get('pointer_release')} 的索引批次 "
-              f"{st_after.get('pinned')}（数据已前进，重建不回来）→ 续接回现实")
-        try:
-            fixed = rb.restore_release(by="m17")
-        except Exception as e:  # noqa: BLE001
-            fixed = {"action": "error", "detail": f"{type(e).__name__}: {e}"}
-        if fixed.get("action") == "restored":
-            print(f"        续接成 {fixed['release_id']}"
-                  f"（账 {fixed['rollback_id']}，评测证据继承 {fixed['eval_report_id']}）")
-        elif fixed.get("action") == "not_needed":
-            print("        （调用时已经不悬空了 —— 期间有人修过）")
-        else:
-            print(f"        [警告] 续接没成功：{fixed.get('detail') or fixed.get('reason')}")
-
-    # 断言放在修之后：先修再断言，否则这一组会留一条「它确实坏了」的假红。
+    # ── ⑥ 放回之后：发布态与退路都要回到清空前 ─────────────────────────
+    # 这一组是 2026-12-08 新增的。它替代了原来的「续接指针」——
+    # 因为退路不是靠「再发一版」补回来的，是靠「从来没被销毁」保住的。
+    print("\n⑥ 复原：退路不能少一条")
     st_final = rb.state()
-    destroyed = st_after["verdict"] == rb.DANGLING
     check(
-        "收尾时发布指针不悬空（清空销毁的那一版已经续接）" if destroyed
-        else "收尾时发布指针不悬空",
+        "收尾时发布指针不悬空",
         st_final["verdict"] != rb.DANGLING,
         f"{st_final['verdict']}：{st_final['detail'][:100]}",
     )
+    check(
+        "ready 批次和清空前是同一批（放回的是原件，不是重建件）",
+        st_final.get("ready") == before["release_id"],
+        f"清空前 {before['release_id']} → 收尾后 {st_final.get('ready')}",
+    )
+
+    with lx.pg_conn() as conn:
+        now = conn.execute(
+            "SELECT (SELECT count(*) FROM idx.chunk_lexical),"
+            "       (SELECT count(*) FROM idx.chunk_embedding),"
+            "       (SELECT count(*) FROM idx.index_release)"
+        ).fetchone()
+    check(
+        "三张表行数与清空前逐项相同（词法 / 向量 / 批次）",
+        tuple(now) == (before["whole_lexical"], before["whole_vector"], before["whole_release"]),
+        f"清空前 {before['whole_lexical']}/{before['whole_vector']}/{before['whole_release']}"
+        f" → 收尾后 {now[0]}/{now[1]}/{now[2]}",
+    )
+
+    # **这一条是这次重写的全部理由。** 判据是**相等**，不是 `> 0`：
+    # `> 0` 挡不住「从 3 个退路烧到 1 个」，而那种「还剩一个所以看着没事」
+    # 正是原来的 m17 每天在做的事。
+    after_targets = usable_targets()
+    check(
+        f"可回目标数与清空前相等（{len(before_targets)} 个）—— 这一条才是「没烧退路」",
+        after_targets == before_targets,
+        f"清空前 {before_targets} → 收尾后 {after_targets}",
+    )
+    check(
+        "idx 下没有残留备份表（放回成功并已清理）",
+        kp.residue() == [],
+        str(kp.residue()),
+    )
+
     pinned_rows = 0
     if st_final.get("pinned"):
         with lx.pg_conn() as conn:
@@ -315,29 +391,6 @@ def main() -> int:
         pinned_rows > 0,
         f"批次 {st_final.get('pinned')}：{pinned_rows} 行",
     )
-    if before_state["verdict"] in (rb.OK, rb.DRIFTED):
-        # 反过来验一次「这个 DoD 确实在销毁发布态」。这一条红了不是坏事也不是好事，
-        # 是**事实变了**：说明 m17 不再销毁指针批次（比如将来改成保护式清空），
-        # 那时该做的是重写这一条，而不是把它删掉当作没发生。
-        check(
-            "清空前发布态自洽 → 清空后悬空：销毁是「真清空」的代价，已续接并记账",
-            destroyed,
-            f"清空前 {before_state['verdict']} → 清空后 {st_after['verdict']}",
-        )
-    if destroyed:
-        # 这一条防的是「把续接当成发布用」：续接那一版的评测证据是**继承**来的，
-        # 不是对这批内容重评过的。写进 components 就是为了让这一条可断言，
-        # 而不是靠后来的人记得「m17 之后那一版不算数」。
-        with lx.pg_conn() as conn:
-            ev = conn.execute(
-                "SELECT components->>'eval_evidence' FROM ops.release_manifest "
-                "WHERE release_id = %s", (st_final.get("pointer_release"),)
-            ).fetchone()
-        check(
-            "续接出来的那一版自带标记（eval_evidence=inherited，不会被当成发布）",
-            bool(ev) and ev[0] == "inherited",
-            f"eval_evidence = {ev[0] if ev else '（读不到）'}",
-        )
 
     total = len(results)
     passed = sum(1 for _, ok, _ in results if ok)
@@ -351,11 +404,13 @@ def main() -> int:
                 if detail:
                     print(f"    {detail}")
         print(
-            "\n注意：这一组的红不是在说脚本写得不好。按计划的判断，"
+            "\n注意：⑤ 那几条的红不是在说脚本写得不好。按计划的判断，"
             "「清空重灌后结果不一致」只有三种成因，三种都是架构泄漏：\n"
             "  ① 有 embedding 直接写进 PG、没进 silver；\n"
             "  ② 有人手工改过 idx.*；\n"
-            "  ③ 重灌时用了不同的 embedder 版本。"
+            "  ③ 重灌时用了不同的 embedder 版本。\n"
+            "⑥ 那几条的红是另一件事：退路被烧掉了 —— 那不是「结果不一致」，"
+            "是「回不去了」。"
         )
         return 4
     return 0

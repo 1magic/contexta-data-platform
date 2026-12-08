@@ -230,6 +230,35 @@ def main() -> int:
         check("keep=1 → 至少留 1 个 superseded 在保护集里",
               any("最近 1" in w for w in prot.values()),
               str([w for w in prot.values() if "最近" in w]))
+
+        # ── 保护集必须覆盖**所有环境**的指针，不只是当前这个 env 的 ──
+        #
+        # `idx.*` 是共享的一份索引，`ops.release_pointer` 才是按 env 分的。
+        # 第一版只保护「当前 env 的指针」，于是 `apply(env='verify')` 会把 prod
+        # 指针声明的那一批当成候选删掉 —— 而 prod 的指针还在，指向一个没行了的批次。
+        # 症状不是报错，是「服务自称有一版、检索什么都返回不了」。
+        #
+        # 这个洞藏了很久：旧 m17 之后指针指的就是 ready 批次，两条保护路径指向
+        # 同一个 id，看不出差别。m17 改成「原样放回」之后指针指回 superseded 批次，
+        # 差别立刻显形（坑 84）。所以这一条要显式钉住，不能靠「刚好重合」。
+        with lx.pg_conn() as conn:
+            ptrs = dict(conn.execute(
+                "SELECT env, release_id FROM ops.release_pointer").fetchall())
+            refs = dict(conn.execute(
+                "SELECT release_id, components->>'index_release' "
+                "  FROM ops.release_manifest").fetchall())
+            existing = {r[0] for r in conn.execute(
+                "SELECT index_release_id FROM idx.index_release").fetchall()}
+        # 只算「manifest 指向的批次还活着」的指针 —— 指向死批次的由 m27 负责报，
+        # 那不是回收该管的事。但**活着的一个都不能漏**。
+        live_ptrs = {e: refs[r] for e, r in ptrs.items() if refs.get(r) in existing}
+        missing = {e: rid for e, rid in live_ptrs.items() if rid not in prot}
+        check(
+            f"{len(live_ptrs)} 个环境的指针批次都在保护集里（不只当前 env）",
+            not missing and (bool(live_ptrs) or not ptrs),
+            f"没被保护：{missing}" if missing
+            else str({e: rid[:12] for e, rid in sorted(live_ptrs.items())}),
+        )
         # 环境里本来就有历史 superseded 批次（真实语料建过的），它们也会进候选 ——
         # 这是**对的**，回收本来就该动它们。所以断言写「fixture 该删的在里面」，
         # 不写「候选恰好等于 fixture」—— 后者只有在干净库上才成立，
@@ -297,21 +326,80 @@ def main() -> int:
               str({h["index_release_id"] for h in hits}))
 
         # ---------- ⑧ 硬约束：删了就没可回目标 → 整批不删 ----------
-        print("\n⑧ 硬约束：删完就没有可回目标时，整批不删")
-        cleanup()
-        ensure_eval()
-        make_batch(f"{BATCH_PREFIX}only", rows=2)
-        with lx.pg_conn() as conn:
-            seed_manifest(conn, REL_PREFIX + "only", f"{BATCH_PREFIX}only")
-            conn.commit()
+        #
+        # **这条不能靠库里的现状。**（2026-12-08 改）
+        #
+        # 原来它造一个 fixture + 一份 manifest，然后指望「删掉它就一个目标不剩」。
+        # 那个前提只在库里**没有别的可回目标**时成立 —— 而全量里 `m10` 真跑了
+        # `ingest_all`，数据往前走了一版，于是多出一个真实的 superseded 批次，
+        # 它同时是 prod 指针的回滚目标。这时删掉 fixture 还剩 1 个目标，
+        # `apply` **不该拒绝** —— 于是这条断言红了，而代码是对的。
+        #
+        # 这又是「到期即红」（坑 79）：断言写成了「等库里的状态变了就红」。
+        # 判据：**能用构造输入证的，不要拿真实数据的状态证。**
+        # 这里构造的是一份 `_survey()` 的返回值 —— `plan()` 的判据全在它里面算，
+        # 所以换掉它等于把「库里恰好有什么」从等式里拿掉，只留下要验的那条规则。
+        print("\n⑧ 硬约束：删完就没有可回目标时，整批不删（构造输入，不依赖库里现状）")
+        from unittest import mock  # noqa: PLC0415
+
+        def synth(batches, ready, manifests):
+            # 键要和 `_survey()` 的返回值对齐 —— 少一个 `plan()` 会 KeyError，
+            # 多一个没人读的会让人以为它是必需的。
+            return {"batches": batches, "ready": ready,
+                    "pointers": {}, "manifest_refs": manifests}
+
+        def b(rid, state, rows, built_at="2026-01-01T00:00:00"):
+            return {"index_release_id": rid, "state": state,
+                    "data_release_id": "c" * 64, "embedding_model": "mock-hash-v1",
+                    "chunk_count": rows, "built_at": built_at,
+                    "rows": rows}
+
+        solo = synth(
+            [b("irx_syn_ready", "ready", 100), b("irx_syn_solo", "superseded", 2)],
+            "irx_syn_ready",
+            {"irx_syn_solo": ["rel_syn_solo"]},
+        )
         before = snapshot()
-        try:
-            rc.apply(keep=0, env=ENV)
-            check("应当拒绝，却删了", False, "<没拒绝>")
-        except rc.RecycleRefused as e:
-            check("拒绝理由是可区分的那一个", e.reason == "no_target_left", e.reason)
+        with mock.patch.object(rc, "_survey", return_value=solo):
+            p_solo = rc.plan(keep=0, env=ENV)
+            check("plan 判定 blocked（删完只剩 ready，等于没有退路）",
+                  bool(p_solo["blocked"]), str(p_solo["blocked"]))
+            check("blocked 的理由点名了「没有可回目标」",
+                  "可回目标" in (p_solo["blocked"] or ""), str(p_solo["blocked"]))
+            check("targets_before 有 1 个、targets_after 是 0 个（判据算的是删完之后）",
+                  len(p_solo["targets_before"]) == 1 and p_solo["targets_after"] == [],
+                  f"{p_solo['targets_before']} → {p_solo['targets_after']}")
+            try:
+                rc.apply(keep=0, env=ENV)
+                check("apply 应当拒绝，却删了", False, "<没拒绝>")
+            except rc.RecycleRefused as e:
+                check("apply 拒绝，理由是可区分的那一个", e.reason == "no_target_left", e.reason)
         after = snapshot()
         check("拒绝之后一行没删（不是删到一半停下）", before == after, f"{before} → {after}")
+
+        # 反事实：同样两个批次，但用 `keep=1` 把**较新的那个**留在保护集里 ——
+        # 删掉 solo 之后还剩它，blocked 必须变 None。否则「拒绝」可能来自别的原因。
+        #
+        # 注意两件事：
+        # ① 必须让多出来的那个**留在保护集里**。`keep=0` 时所有 superseded 都是候选，
+        #    单纯多造一个 superseded 只会让「删完还是 0」—— 那是构造错了，不是判据错了。
+        # ② 用 `keep` 而不是「再造一个别的环境的指针」来保护它：`plan()` 里那段指针
+        #    保护会去**真实库**查 manifest，构造出来的 pointers 查不到东西，
+        #    会静默地不保护。构造输入只能覆盖「全在 `_survey` 返回值里算」的那部分判据。
+        two = synth(
+            [b("irx_syn_solo", "superseded", 2, "2026-01-02T00:00:00"),
+             b("irx_syn_keep", "superseded", 2, "2026-01-01T00:00:00"),
+             b("irx_syn_ready", "ready", 100, "2025-12-31T00:00:00")],
+            "irx_syn_ready",
+            {"irx_syn_solo": ["rel_syn_solo"], "irx_syn_keep": ["rel_syn_keep"]},
+        )
+        with mock.patch.object(rc, "_survey", return_value=two):
+            p_two = rc.plan(keep=1, env=ENV)
+            check("多一个被保护的可回目标之后 blocked 变 None —— 挡住它的是「目标数」，不是别的规则",
+                  p_two["blocked"] is None, str(p_two["blocked"]))
+            check("这时 targets_after 恰好剩被 keep 护住的那一个（较新的 solo）",
+                  p_two["targets_after"] == ["irx_syn_solo"],
+                  str(p_two["targets_after"]))
 
         # ---------- ⑨ 时间窗：窗口外的一个都不许动 ----------
         print("\n⑨ 时间窗：只收回 before 之前的批次，之后的新批次免疫")
@@ -366,6 +454,50 @@ def main() -> int:
             check("空库上应当拒绝，却动了", False, "<没拒绝>")
         except rc.RecycleRefused as e:
             check("没有可删的时给的是 nothing_to_recycle", e.reason == "nothing_to_recycle", e.reason)
+        # ---------- ⑪ 反事实：别的环境的指针在用同一份索引（坑 84） ----------
+        #
+        # `idx.*` 是**一份**索引，`ops.release_pointer` 才按 env 分。
+        # 保护集第一版只查「当前 env 的指针」，于是 `apply(env='verify')`
+        # 会把 prod 指针指着的批次当垃圾删掉 —— prod 的指针还在，指向一个没行了的批次。
+        # 症状不是报错，是「服务自称有一版、检索什么都返回不了」。
+        #
+        # 这条断言必须**反事实**：先造一个别的环境的指针、断言它被保护，
+        # 再把那条指针拿掉、断言同一个批次立刻变候选。
+        # 只做前半段的话，它可能被别的规则顺手挡住 —— 那这条断言就是永远绿的摆设。
+        print("\n⑪ 反事实：别的环境的指针在用同一份索引，它指着的批次不许回收")
+        cleanup()
+        ensure_eval()
+        OTHER_ENV = "verify_other"
+        probe = f"{BATCH_PREFIX}ptronly"
+        make_batch(probe, rows=2)
+        with lx.pg_conn() as conn:
+            seed_manifest(conn, REL_PREFIX + "ptronly", probe)
+            conn.execute("DELETE FROM ops.release_pointer WHERE env = %s", (OTHER_ENV,))
+            conn.execute(
+                "INSERT INTO ops.release_pointer (env, release_id, updated_by)"
+                " VALUES (%s, %s, 'verify/m26')", (OTHER_ENV, REL_PREFIX + "ptronly"),
+            )
+            conn.commit()
+        try:
+            p_ptr = rc.plan(keep=0, env=ENV)
+            prot_ptr = {b["index_release_id"]: b["why"] for b in p_ptr["protected"]}
+            cand_ptr = {b["index_release_id"] for b in p_ptr["candidates"]}
+            check(f"{OTHER_ENV} 的指针批次进了保护集（当前 env 是 {ENV}）",
+                  probe in prot_ptr, str(prot_ptr.get(probe, "（不在保护集里）")))
+            check("它不在候选里", probe not in cand_ptr, "")
+            check("保护理由点名了是哪个环境的指针（不是一句笼统的「被保护」）",
+                  OTHER_ENV in (prot_ptr.get(probe) or ""), str(prot_ptr.get(probe)))
+
+            with lx.pg_conn() as conn:
+                conn.execute("DELETE FROM ops.release_pointer WHERE env = %s", (OTHER_ENV,))
+                conn.commit()
+            p_no = rc.plan(keep=0, env=ENV)
+            check("拿掉那条指针之后它立刻变候选 —— 挡住它的确实是指针保护，不是别的规则",
+                  probe in {b["index_release_id"] for b in p_no["candidates"]}, "")
+        finally:
+            with lx.pg_conn() as conn:
+                conn.execute("DELETE FROM ops.release_pointer WHERE env = %s", (OTHER_ENV,))
+                conn.commit()
     finally:
         cleanup()
 

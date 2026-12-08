@@ -180,6 +180,12 @@ index-force:     ## 强制重建索引（改了抽取/规范化逻辑 / 换了�
 index-stats:     ## 看索引批次账：哪批 ready、从哪版数据建的、多少块、用的哪个编码器
 	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.lexical_index --stats
 
+index-keep:      ## 看有没有残留的索引备份表（m17 崩在清空和放回之间时会有）
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.index_keep status
+
+index-restore:   ## 把 idx.keep_* 备份放回真表并清理（只有 m17 没走完时才需要）
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.index_keep restore
+
 verify-index:    ## DoD：词法索引（opclass 对 / 中文查得到 / 代码查得准 / 可重建 / 与数据配对）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m13_lexical_index.py
 

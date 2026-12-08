@@ -74,17 +74,21 @@ def _survey(env: str) -> dict:
             "SELECT index_release_id FROM idx.index_release WHERE state = 'ready'"
         ).fetchone()
         ready = ready[0] if ready else None
-        ptr = conn.execute(
-            "SELECT release_id FROM ops.release_pointer WHERE env = %s", (env,)
-        ).fetchone()
-        ptr = ptr[0] if ptr else None
+        # **所有**环境的指针：`idx.*` 是共享的一份索引，任何一处指针在用的批次
+        # 都不能回收 —— 见 plan() 里那段注释。
+        #
+        # 刻意不再单独查「当前 env 的指针」：`pointers.get(env)` 就是它。
+        # 两个字段并存时，下一个人会以为它们回答两个问题 —— 而它们回答同一个，
+        # 只是其中一个后来没人读了。
+        pointers = dict(conn.execute(
+            "SELECT env, release_id FROM ops.release_pointer").fetchall())
         manifest_refs: dict[str, list[str]] = {}
         for rel_id, idx_rid in conn.execute(
             "SELECT release_id, components->>'index_release' FROM ops.release_manifest"
         ).fetchall():
             if idx_rid:
                 manifest_refs.setdefault(idx_rid, []).append(rel_id)
-    return {"batches": batches, "ready": ready, "pointer": ptr,
+    return {"batches": batches, "ready": ready, "pointers": pointers,
             "manifest_refs": manifest_refs}
 
 
@@ -104,15 +108,38 @@ def plan(keep: int = 1, env: str | None = None, before: str | None = None) -> di
     if s["ready"]:
         protected[s["ready"]] = "当前 ready（删了服务当场没索引）"
 
-    # 指针指向的批次来自 manifest
-    if s["pointer"]:
+    # ── 指针指向的批次：**所有环境的**，不只是当前这个 env 的 ──
+    #
+    # `idx.*` 是**一份**索引，`ops.release_pointer` 才是按 env 分的。也就是说
+    # prod 和 verify 共用同一批索引行，只是各记各的指针。
+    #
+    # 第一版只保护「当前 env 的指针」，于是 `recycle.apply(env='verify')` 会把
+    # prod 指针声明的那一批当成可回收对象删掉 —— 而 prod 的指针还在，指向一个
+    # 没行了的批次。症状不是报错，是「服务自称有一版、检索什么都返回不了」。
+    #
+    # 这个洞一直存在，只是以前被挡住：旧 `m17` 之后指针指的就是 ready 批次，
+    # 而 ready 本来就在保护集里，两条路保护的是同一个 id，看不出差别。
+    # 2026-12-08 m17 改成「原样放回」之后，指针重新指回一个 superseded 批次，
+    # 差别立刻显形（坑 83 / 84）。
+    #
+    # 判据：**回收的单位是「共享的索引」，不是「某个环境的索引」** ——
+    # 任何一处指针在用的批次，谁都不能删。
+    if s["pointers"]:
         with lx.pg_conn() as conn:
-            row = conn.execute(
-                "SELECT components->>'index_release' FROM ops.release_manifest "
-                "WHERE release_id = %s", (s["pointer"],)
-            ).fetchone()
-        if row and row[0]:
-            protected[row[0]] = f"当前指针 {s['pointer']} 声明的那一批"
+            rows = conn.execute(
+                "SELECT release_id, components->>'index_release' "
+                "  FROM ops.release_manifest WHERE release_id = ANY(%s)",
+                (list(s["pointers"].values()),),
+            ).fetchall()
+        by_rel = {rel_id: idx_rid for rel_id, idx_rid in rows if idx_rid}
+        for penv, rel_id in sorted(s["pointers"].items()):
+            rid = by_rel.get(rel_id)
+            if rid:
+                # **不覆盖已有的理由。** 同一个批次常常既是 ready 又被某个指针指着，
+                # 而「当前 ready（删了服务当场没索引）」比「某处的指针指着它」
+                # 更接近「为什么绝对不能删」。报告里 `why` 只留一条，
+                # 留的就该是最强的那条 —— 弱的写上去，等于把严重性往下调了一档。
+                protected.setdefault(rid, f"{penv} 的指针 {rel_id} 声明的那一批")
 
     # 最近 keep 个**有 manifest 签字**的 superseded 批次（按 built_at 倒序；batches 已排好）
     #
