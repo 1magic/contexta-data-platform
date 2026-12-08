@@ -319,9 +319,24 @@ purge-verify:    ## 清掉 verify 来源的台账（api 拒清）
 ## （m14 问 E-1042、m16 问「重启网关」，它们依赖上一轮造的探针）。
 ## 放在结尾的话，下一次 `make verify-rag` 会因为「上一轮刚被清干净」而红，
 ## 而那种红和「检索坏了」长得一模一样。
+##
+## ── 为什么这里只剩「重建索引」，不再 prune ──────────────────────────────
+## 原来它调 `retire prune --keep-batches 3`，而 prune 的作用域是
+## `registry.test_sources()`，也就是 `serving: false` 的源 —— 而这批源早已被
+## `serving` 白名单**整源**挡在索引外（待办 30）。于是它写的每一条退役记录
+## 都是空转的：一块也没挡住，却每轮往表里加几行，2026-12-08 实测堆到 119 条、
+## 全部无效（坑 90）。
+##
+## 退役这个能力没废 —— 它对 `serving: true` 的源里「这一份资产不该在服务里」
+## 仍然有效（m24 ③ 用的正是这条路）。废的是「拿它治探针」这个用法：
+## 粗的那道闸（serving）已经覆盖了细的那道（retired_asset）的整个作用域。
+refresh-index:   ## 回归开头重建索引（不写退役记录：探针隔离已由 serving 闸负责）
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.lexical_index
+
+## 保留：手动按批次退探针（默认只扫 serving: false 的源）。进了回归等于空转，见上。
 prune-verify:    ## 探针批次只留最新 3 批（不会碰 serving: true 的源）
 	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.retire prune --keep-batches 3 --apply \
-		--reason "本轮回归开始前收上一轮的探针批次：更早的探针没有断言在用，只会稀释服务视图"
+		--reason "手动收探针批次：更早的探针没有断言在用"
 	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.lexical_index
 
 ## ── 评测（手动跑，不进 make verify）──────────────────────────────────
@@ -370,6 +385,9 @@ retire-list:     ## 看退役清单
 retire-undo:     ## 撤销退役：make retire-undo ASSET=doc_xxx（下次 make index 生效）
 	@test -n "$(ASSET)" || { echo "用法：make retire-undo ASSET=doc_xxx"; exit 2; }
 	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.retire undo $(ASSET)
+
+retire-gc:       ## 清空转的退役记录（作用在 serving:false 源上的）；加 APPLY=1 才删
+	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.retire gc $(if $(APPLY),--apply,)
 
 ## ── 发布控制面（手动操作，不进 make verify）────────────────────────────
 ## 这三个目标故意做得很薄：它们是**人做发布决定**的入口，不是自动化流水线。
@@ -488,12 +506,12 @@ race-probe:      ## 取证（不是 DoD）：多个 plan 同时跑会怎样；�
 ##   · make verify-quick —— 服务层十几项，分钟级，改完就敲
 ##   · make verify       —— 全量三十项，含上面三笔慢账，收工/夜间跑
 ## 两条都不是「宽松版 / 严格版」：quick 少的项在最后一行**报出名字**，不假装全绿。
-QUICK = purge-verify prune-verify verify-parse verify-anchor verify-index \
+QUICK = purge-verify refresh-index verify-parse verify-anchor verify-index \
         verify-vector verify-hybrid verify-rag verify-eval verify-gate \
         verify-trace verify-labelkit verify-retire verify-state \
         verify-release-state verify-checklist verify-refgc verify-split
 
-VERIFY_ALL = purge-verify prune-verify verify-pg verify-raw verify-ingest verify-bronze \
+VERIFY_ALL = purge-verify refresh-index verify-pg verify-raw verify-ingest verify-bronze \
              verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid \
              verify-rebuild verify-release verify-release-state verify-checklist \
              verify-eval verify-ledger \

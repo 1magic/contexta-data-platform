@@ -25,6 +25,7 @@ import argparse
 import json
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 PLATFORM = Path(__file__).resolve().parents[1]
@@ -267,6 +268,110 @@ def stale_batches(source_ids: list[str] | None = None, *, keep_batches: int = 3)
     }
 
 
+def inert() -> dict:
+    """找出**空转**的退役记录：它们挡的资产，`serving` 闸早就整源挡掉了。
+
+    ── 判据 ──────────────────────────────────────────────────────────────
+    一条退役记录**有效**，当且仅当它指向的资产属于 `serving: true` 的源。
+    落在 `serving: false` 的源上时，它一个块也没挡住 —— 那道闸比它粗、比它早、
+    也不随资产变化。两道闸覆盖同一批资产时，细的那条是空转。
+
+    ── 为什么这件事需要一条命令，而不是靠人记住 ──────────────────────────
+    `retire suggest` 和 `retire prune` 的默认作用域都是 `registry.test_sources()`，
+    也就是 `serving: false` 的源。而 `serving` 硬过滤（待办 30）做了之后，
+    这个作用域上的每一条退役记录都不再改变索引 —— 但 `prune-verify` 每轮回归
+    照旧在写，于是表只涨不落：2026-12-08 实测 119 条，**119 条全空转**，
+    而 `corpus-check` 还在报「退役挡掉了 432 块」（那句话把 serving 的功劳
+    算给了退役，见坑 90）。
+
+    空转不是错，是**被取代**：它曾经真的在挡（serving 闸之前）。留着它的问题是
+    账本开始撒谎 —— 一个 119 行的表，作用为零，却让体检报告看起来「有治理」。
+
+    返回 {"inert": [...], "effective": [...], "unknown": [...]}：
+      inert      该清的（资产属于 serving:false 的源）
+      effective  该留的（资产属于 serving:true 的源 —— 这才是退役的正当用法）
+      unknown    在 silver 里查不到源的（历史脏数据），不动
+    """
+    from trino.dbapi import connect
+
+    from ingest import registry
+
+    rows = list_retired()
+    if not rows:
+        return {"inert": [], "effective": [], "unknown": []}
+
+    ids = [r["asset_id"] for r in rows]
+    conn = connect(
+        host=os.environ.get("TRINO_HOST", "localhost"),
+        port=int(os.environ.get("TRINO_PORT", "8080")),
+        user="contexta",
+        catalog="iceberg",
+        schema="silver",
+    )
+    cur = conn.cursor()
+    quoted = ", ".join("'" + a.replace("'", "''") + "'" for a in ids)
+    cur.execute(
+        f"SELECT asset_id, source_id, count(*) FROM {lx.CHUNK_TABLE} "
+        f"WHERE asset_id IN ({quoted}) GROUP BY 1, 2"
+    )
+    src_of: dict[str, str] = {}
+    chunks_of: dict[str, int] = {}
+    for aid, sid, n in cur.fetchall():
+        src_of[aid] = sid
+        chunks_of[aid] = chunks_of.get(aid, 0) + int(n)
+
+    inert_ids: list[str] = []
+    effective_ids: list[str] = []
+    unknown_ids: list[str] = []
+    for aid in ids:
+        sid = src_of.get(aid)
+        if not sid:
+            unknown_ids.append(aid)
+            continue
+        try:
+            spec = registry.load(sid)
+        except Exception:  # noqa: BLE001 —— 源已从注册表移除，按「查不到」处理
+            unknown_ids.append(aid)
+            continue
+        (effective_ids if spec.serving else inert_ids).append(aid)
+
+    return {
+        "inert": sorted(inert_ids),
+        "effective": sorted(effective_ids),
+        "unknown": sorted(unknown_ids),
+        # 每条记录「曾经挡住多少块」—— 用来把体检报告里的差额拆成两笔。
+        "chunks": chunks_of,
+    }
+
+
+def gc(*, apply: bool = False, out: Path | None = None) -> dict:
+    """清掉空转的退役记录。默认只预览，`apply=True` 才删。
+
+    删之前把整行导出到文件：退役记录里 `reason` 是「当初为什么这么判」，
+    那是有价值的判断痕迹，删掉就再也想不起来。**导出比备份便宜，也比后悔便宜。**
+
+    为什么删是安全的：这些资产本来就进不了索引（`serving: false` 整源挡着），
+    删掉记录不改变任何一个块。可验证的判据是「删完重建，块数一模一样」。
+    """
+    res = inert()
+    targets = res["inert"]
+    if not apply or not targets:
+        return {**res, "deleted": 0, "backup": None}
+
+    path = out or (
+        PLATFORM / ".backups" / f"retired_gc_{datetime.now(timezone.utc):%Y%m%dT%H%M%S}.json"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    keep = [r for r in list_retired() if r["asset_id"] in set(targets)]
+    path.write_text(json.dumps(keep, ensure_ascii=False, indent=2), encoding="utf-8")
+    with lx.pg_conn() as conn:
+        n = conn.execute(
+            "DELETE FROM idx.retired_asset WHERE asset_id = ANY(%s)", (targets,)
+        ).rowcount
+        conn.commit()
+    return {**res, "deleted": n, "backup": str(path)}
+
+
 def stats() -> dict:
     with lx.pg_conn() as conn:
         n = conn.execute("SELECT count(*) FROM idx.retired_asset").fetchone()[0]
@@ -296,6 +401,10 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--apply", action="store_true")
     pr.add_argument("--reason", default="")
 
+    g = sub.add_parser("gc", help="清掉空转的退役记录（作用在 serving:false 源上的那些）")
+    g.add_argument("--apply", action="store_true", help="真的删；不加只预览")
+    g.add_argument("--out", default="", help="导出路径（默认 platform/.backups/…json）")
+
     args = ap.parse_args(argv)
 
     if args.cmd == "list":
@@ -310,6 +419,20 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "stats":
         print(json.dumps(stats(), ensure_ascii=False))
+        return 0
+
+    if args.cmd == "gc":
+        res = gc(apply=args.apply, out=Path(args.out) if args.out else None)
+        print(
+            f"空转 {len(res['inert'])} 条（资产属于 serving:false 的源，serving 闸已整源挡住）"
+            f" ｜ 有效 {len(res['effective'])} 条 ｜ 查不到源 {len(res['unknown'])} 条"
+        )
+        if not args.apply:
+            if res["inert"]:
+                print("（预览，没删。真要删：加 --apply —— 删前会自动导出一份 json）")
+            return 0
+        print(f"已删 {res['deleted']} 行，导出 {res['backup']}")
+        print("索引不受影响（这些资产本来就进不了服务视图）。想验证：make corpus-check")
         return 0
 
     if args.cmd == "prune":

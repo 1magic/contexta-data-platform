@@ -77,6 +77,42 @@ def retired_summary() -> dict:
     }
 
 
+def gate_breakdown() -> dict:
+    """把「银层全量 − 服务视图」这个差额拆成两笔：serving 闸挡的、退役闸挡的。
+
+    ── 为什么必须拆（坑 90）─────────────────────────────────────────────
+    原来这里只打一行「退役 119 个资产，服务视图少收 432 块」，而 432 里
+    **一块都不是退役挡的** —— 全部来自 `serving: false` 的探针源（`seed_verify`），
+    整源被 `serving` 白名单挡在外面。退役的 119 条记录作用在同一批资产上，
+    所以它们一个块也没额外挡住。那句归因把 serving 的功劳记在了退役头上。
+
+    拆开的理由是**处置相反**：
+      serving 挡的是「本来就不该被搜到」的源 → 差额大是健康的，别管它；
+      退役挡的是「该在服务里、但这一份不该」的资产 → 差额大说明治理跑偏，
+      要么 `--keep` 调错了，要么有人的重复副本没治。
+    一个数混着两种含义时，看到它的人只能猜；而猜的方向恰好相反。
+    """
+    try:
+        from serve import retire as rt
+
+        info = rt.inert()
+    except Exception as e:  # noqa: BLE001 —— 体检不该因为连不上 Trino 整场挂掉
+        return {"ok": False, "error": str(e)[:80], "inert": 0, "effective": 0, "by_gate": {}}
+
+    chunks = info.get("chunks") or {}
+    by_gate = {
+        "retired_serving_off": sum(chunks.get(a, 0) for a in info["inert"]),
+        "retired_serving_on": sum(chunks.get(a, 0) for a in info["effective"]),
+    }
+    return {
+        "ok": True,
+        "inert": len(info["inert"]),
+        "effective": len(info["effective"]),
+        "unknown": len(info["unknown"]),
+        "by_gate": by_gate,
+    }
+
+
 def report() -> tuple[list[str], int]:
     lines: list[str] = []
     warns: list[str] = []
@@ -97,15 +133,28 @@ def report() -> tuple[list[str], int]:
     for r in ready:
         lines.append(f"  {r['source_id']:<16}{r['chunks']:>6}{r['chunks'] / total_ready:>7.0%}")
 
-    # 全量（含退役）对照 —— 差距就是退役挡掉的
+    # 全量（含退役）对照 —— 差距要拆成两笔账，不能一句「退役挡掉的」
     full = {r["source_id"]: r for r in lx.chunk_counts_by_source()}
     full_total = sum(r["chunks"] for r in full.values())
     ret = retired_summary()
     blocked = full_total - total_ready
+    br = gate_breakdown()
 
     lines.append("")
     lines.append(f"全量语料  {full_total} 块（银层，含已退役）")
-    lines.append(f"退役      {ret['assets']} 个资产，服务视图少收 {blocked} 块")
+    if br["ok"]:
+        retired_blocked = br["by_gate"]["retired_serving_on"]
+        lines.append(
+            f"差额      {blocked} 块 ＝ serving 闸挡掉 {blocked - retired_blocked}"
+            f" ＋ 退役闸挡掉 {retired_blocked}"
+        )
+        lines.append(
+            f"退役清单  {ret['assets']} 条：有效 {br['effective']}"
+            f" ｜ 空转 {br['inert']}（资产属于 serving:false 的源，serving 闸已整源挡住）"
+        )
+    else:
+        lines.append(f"差额      {blocked} 块（拆解失败：{br['error']}）")
+        lines.append(f"退役      {ret['assets']} 个资产")
     if ret["assets"]:
         lines.append(f"          {ret['at'][:10]} by {ret['by']}：{ret['reason'][:48]}")
     lines.append(f"同文副本  最多 {dup} 份（1 是健康值；这就是标一条要填几个锚点）")
@@ -129,9 +178,17 @@ def report() -> tuple[list[str], int]:
             f"如果它们是测试探针造成的，make retire suggest 看建议"
         )
     if blocked >= full_total * 0.5 and ret["assets"]:
+        # 差额过半本身不一定是问题：如果它全由 serving 闸造成，说明探针被正确隔离了。
+        # 只有当「退役闸真的挡了过半」时，才是治理跑偏（拿退役当数据治理用）。
+        if br["ok"] and br["by_gate"]["retired_serving_on"] >= full_total * 0.5:
+            warns.append(
+                f"退役闸挡掉了过半的块（{br['by_gate']['retired_serving_on']}/{full_total}）"
+                f"—— 退役是给少量资产用的，不是数据治理的替代品"
+            )
+    if br["ok"] and br["inert"]:
         warns.append(
-            f"退役挡掉了过半的块（{blocked}/{full_total}）—— 这通常说明退役清单在替"
-            f"「清理测试数据」干活。退役是给少量资产用的，不是数据治理的替代品"
+            f"退役清单里有 {br['inert']} 条空转记录（资产属于 serving:false 的源，"
+            f"serving 闸已整源挡住，它们一块也没挡）—— 清掉：make retire-gc"
         )
 
     if not warns:

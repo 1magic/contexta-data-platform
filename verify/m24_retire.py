@@ -1,15 +1,20 @@
 """DoD：退役清单真的能让资产退出服务视图，而且退得回来。
 
-要验的不是「有个函数能写表」，是四件会被证伪的事：
+要验的不是「有个函数能写表」，是六件会被证伪的事：
 
   ① 注册表      —— serving 必填、必须是布尔值（"false" 字符串会被当真值）
   ② 过滤         —— read_chunks 默认不收已退役资产；include_retired 时能看到
   ③ 服务视图    —— 退役一个资产 + 重建索引 → 它真的不在 ready 批次里，块数真的少了
   ④ 可逆         —— 撤销 + 重建 → 回到原样（回滚不是「理论上可以」，是跑得出来的）
-  ⑤ 作用域      —— suggest 只扫 serving: false 的源，真语料一个字节都不碰
+  ⑤ 作用域      —— suggest / prune 只扫 serving: false 的源，真语料一个字节都不碰
+  ⑥ gc          —— 只清空转记录（作用在 serving:false 源上的），有效的一条不许碰
+  ⑦ 体检口径    —— 差额拆成 serving / 退役两笔，而不是把 serving 的功劳记给退役
 
 第 ③ 条是重点。只验「表里多了一行」的话，这个 DoD 会在过滤逻辑被改坏时保持全绿 ——
 而那正是它唯一该红的时刻。
+
+第 ⑥ 条验的是「清理的判据」而不是「清理本身」：清错一条有效记录，后果不是少删一行，
+而是真语料悄悄回到索引里，而那时没有任何断言会红（坑 90）。
 """
 
 from __future__ import annotations
@@ -83,7 +88,22 @@ def main() -> int:
             "SELECT index_release_id FROM idx.index_release WHERE state = 'ready' LIMIT 1"
         ).fetchone()[0]
         n_retired = conn.execute("SELECT count(*) FROM idx.retired_asset").fetchone()[0]
-    check("退役清单里有行（这一轮已经把探针副本退掉了）", n_retired > 0, f"{n_retired} 行")
+    # 这里原来断言 `n_retired > 0`（「这一轮已经把探针副本退掉了」）。
+    # 改成「分类必须自洽」，因为空清单是**合法状态**：`make retire-gc` 之后它就该是空的，
+    # 而 prune-verify 每轮还会再写一批。用「有行」当断言，等于把「有人刚跑过回归」
+    # 当成健康指标 —— 它会在最该绿的时候红（坑 90）。
+    info = rt.inert()
+    check(
+        "退役清单分类自洽（inert + effective + unknown == 总行数）",
+        len(info["inert"]) + len(info["effective"]) + len(info["unknown"]) == n_retired,
+        f"{n_retired} 行 → 空转 {len(info['inert'])} / 有效 {len(info['effective'])}"
+        f" / 查不到源 {len(info['unknown'])}",
+    )
+    check(
+        "清单为空也算通过（gc 之后本来就该空）",
+        n_retired == 0 or len(info["inert"]) + len(info["effective"]) + len(info["unknown"]) > 0,
+        f"{n_retired} 行",
+    )
 
     rows = lx.read_chunks()
     retired_set = {r["asset_id"] for r in rt.list_retired()}
@@ -105,6 +125,14 @@ def main() -> int:
     victim_chunks = sum(1 for r in rows if r["asset_id"] == victim)
     added = rt.retire([victim], "m24 DoD 临时退役用于验证服务视图变更，跑完立刻撤销")
     check("退役写入 1 行", added == 1, f"{added} 行")
+    # 关键反事实：victim 来自 serving: true 的源，所以这是一条**有效**退役。
+    # gc 的判据必须把它留下 —— 判错的后果不是「少删一条」，是「把真语料悄悄放回索引」。
+    _info = rt.inert()
+    check(
+        "gc 不把有效退役当空转（victim 来自 serving:true 的源）",
+        victim in set(_info["effective"]) and victim not in set(_info["inert"]),
+        f"空转 {len(_info['inert'])} / 有效 {len(_info['effective'])}",
+    )
     again = rt.retire([victim], "重复写一次应该被主键挡住而不是报错")
     check("重复退役是幂等的（0 行）", again == 0, f"{again} 行")
 
@@ -198,8 +226,51 @@ def main() -> int:
     except ValueError as e:
         check("短理由被拒绝（写不出理由 = 还没想清楚）", "太短" in str(e), str(e)[:50])
 
-    # ---------- ⑥ 体检口径 ----------
-    print("\n⑥ 体检报的数与库里对得上")
+    # ---------- ⑥ gc：只清空转记录 ----------
+    print("\n⑥ gc 只清空转记录（serving:false 源上的那些）")
+    # 造两条记录：一条注定空转（探针源），一条有效（真语料源）。
+    # 判据必须能**分开**它们 —— 分不开的后果不是「少删一条」，是把真语料悄悄放回索引。
+    testing = set(registry.test_sources())
+    src_list = ", ".join(f"'{s}'" for s in testing) or "''"
+    _cur.execute(
+        f"SELECT asset_id FROM iceberg.silver.doc_chunk "
+        f"WHERE source_id IN ({src_list}) LIMIT 1"
+    )
+    _r = _cur.fetchone()
+    if not _r:
+        check("探针源里有一个资产可以造空转记录", False, "查不到，本组没跑")
+    else:
+        import tempfile
+
+        probe_asset = _r[0]
+        live_asset = lx.read_chunks()[0]["asset_id"]
+        rt.retire([probe_asset], "m24 DoD 临时造一条空转记录，本组由 gc 清掉")
+        rt.retire([live_asset], "m24 DoD 临时造一条有效记录，本组跑完撤销")
+        try:
+            before_rows = len(rt.list_retired())
+            preview = rt.gc()
+            check("预览不删（行数不变）", len(rt.list_retired()) == before_rows,
+                  f"{before_rows} 行")
+            check("预览把空转的挑出来了", probe_asset in set(preview["inert"]),
+                  f"空转 {len(preview['inert'])} 条")
+            check("预览没把有效的挑进去", live_asset not in set(preview["inert"]),
+                  f"有效 {len(preview['effective'])} 条")
+
+            n_before = len(lx.read_chunks())
+            with tempfile.TemporaryDirectory() as td:
+                out = rt.gc(apply=True, out=Path(td) / "gc.json")
+            left = {x["asset_id"] for x in rt.list_retired()}
+            check("apply 删掉了空转那条", probe_asset not in left, f"删了 {out['deleted']} 行")
+            check("apply 没动有效那条（它真的在挡块）", live_asset in left,
+                  f"还在 {len(left)} 行里")
+            check("删完服务视图块数不变（这些记录本来一块也没挡）",
+                  len(lx.read_chunks()) == n_before, f"{n_before} 块")
+        finally:
+            rt.unretire(live_asset)
+            rt.unretire(probe_asset)
+
+    # ---------- ⑦ 体检口径 ----------
+    print("\n⑦ 体检报的数与库里对得上")
     lines, code = corpus.report()
     with lx.pg_conn() as conn:
         rid2 = conn.execute(
@@ -213,6 +284,17 @@ def main() -> int:
           f"库里 {db_n}，报告：{head.splitlines()[1] if len(lines) > 1 else '—'}")
     check("体检有明确结论（不是只打表不说话）",
           any(k in head for k in ("✓ 没有需要处理的事", "⚠ 需要人看一眼")), head.splitlines()[-1][:40])
+    # 差额必须拆成两笔。混成一句「退役挡了 N 块」时，serving 的功劳会记在退役头上，
+    # 而这两笔的处置恰好相反（见坑 90）。
+    check(
+        "差额拆成 serving / 退役两笔（不混成一句「退役挡了 N 块」）",
+        "＝ serving 闸挡掉" in head and "退役闸挡掉" in head,
+        next((ln for ln in lines if ln.startswith("差额")), "—"),
+    )
+    check(
+        "体检报出了空转记录数（否则那 119 行只能靠人去数）",
+        "空转" in head, next((ln for ln in lines if ln.startswith("退役清单")), "—"),
+    )
 
     total = len(results)
     bad = [r for r in results if not r[1]]
