@@ -35,6 +35,7 @@ from pathlib import Path
 
 from serve import citations as ct
 from serve import fusion
+from serve import judge as jg
 from serve import lexical_index as lx
 from serve import tracing
 from serve import vector_index as vx
@@ -69,6 +70,13 @@ class AnswerResult:
     provider: str = ""
     unknown_citation_numbers: list[int] = field(default_factory=list)
     elapsed_ms: int = 0
+    # ── 生成侧判定（serve/judge.py）────────────────────────────────────
+    # `judge` 为空 = 没判（关着 / 灰区之外 / 服务不可用 / 预算用完）。
+    # **不要用 `judge_answerable` 判断「判定有没有工作」**：没判的时候它也是 True，
+    # 因为「没判」的默认动作是放行。要看 `judge` 是否为空。
+    judge: str = ""
+    judge_answerable: bool | None = None
+    judge_reason: str = ""
 
     def as_dict(self) -> dict:
         d = asdict(self)
@@ -417,6 +425,11 @@ def retrieve(
         hits = lx.neighbors(conn, hits)[:limit]
 
     release = {}
+    # 向量 top1 单独带出去：生成侧判定用它划灰区（见 serve/judge.py）。
+    # **不放进 hits，也不放进 AnswerResult** —— 检索快照里的分数是融合分，
+    # 两套分数混在一处会诱使人当概率用，而它们都不是概率。
+    # 词法单路时没有向量分 → None，判定按「没有置信信号」处理（照判）。
+    vec_top1 = max((float(h.get("score", 0.0)) for h in vec_hits), default=None)
     if hits:
         # 命中行自带批次号，直接用（理由见模块 docstring）。
         rid = hits[0]["index_release_id"]
@@ -433,6 +446,7 @@ def retrieve(
         # 没命中时仍然要报「查的是哪一批」：拒答的日志里如果没有批次号，
         # 「是不是索引还没建」这件事就得去翻 PG 才能回答。
         release = current_release()
+    release["vector_top1"] = vec_top1
     return hits, release, strategy
 
 
@@ -493,6 +507,9 @@ def _refuse(trace_id: str, reason: str, release: dict, strategy: str = "none", *
         "no_hits": "没有检索到与该问题相关的资料。",
         "unanchorable": "检索到了候选资料，但无法定位到原文，因此不作答。",
         "anchor_check_unavailable": "暂时无法校验引用来源，为避免给出无法核实的答案，本次不作答。",
+        # 和上面三条的理由不同：证据齐了、引用也能定位，**是材料里没有答案**。
+        # 这一条只有生成侧判定能给，检索层的分数给不了（区间重叠，见 serve/judge.py）。
+        "judge_unanswerable": "检索到的资料没有涵盖该问题的答案，因此不作答。",
     }
     return AnswerResult(
         answer=messages.get(reason, "本次不作答。"),
@@ -591,6 +608,35 @@ def answer(
             for c in validated.citations
         ]
 
+        # ④ 生成侧判定：这批材料到底有没有回答问题（见 serve/judge.py）。
+        #    放在引用校验之后，是因为**判的是能拿给人看的那些材料**，
+        #    不是原始命中 —— 让模型对着一段指不回原文的文本判「够不够」，
+        #    判出来的结论没有对应的证据可复核。
+        #
+        #    它失败时**放行**（answerable=True + skipped 记原因），不拒答：
+        #    判定是额外的保险，保险柜坏了不该把门焊死。
+        with tracing.span("judge") as sp_j:
+            verdict = jg.judge_answerable(question, evidence, release.get("vector_top1"))
+            tracing.annotate(sp_j, **{
+                "judge.name": verdict.judge or "none",
+                "judge.ran": verdict.ran,
+                "judge.skipped": verdict.skipped or "",
+                "judge.answerable": verdict.answerable,
+            })
+        if not verdict.answerable:
+            result = _refuse(tid, "judge_unanswerable", release, strategy,
+                             retrieved=snap, judge=verdict.judge,
+                             judge_answerable=False, judge_reason=verdict.reason)
+            result.elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            tracing.annotate(root, **{"answer.refused": True,
+                                      "answer.refusal_reason": "judge_unanswerable",
+                                      "answer.elapsed_ms": result.elapsed_ms})
+            _log({"trace_id": tid, "event": "answer", "refused": True,
+                  "reason": "judge_unanswerable", "judge": verdict.judge,
+                  "judge_reason": verdict.reason, "citations": len(validated.citations),
+                  "q": question[:80], "elapsed_ms": result.elapsed_ms})
+            return result
+
         provider = llm.get_provider(provider_name)
         degraded = False
         degraded_reason = None
@@ -628,6 +674,11 @@ def answer(
             unknown_citation_numbers=unknown,
             query_strategy=strategy,
             retrieved=snap,
+            # 没真判的时候**名字也不留**：这样「judge 非空」就是「判定工作过」
+            # 的充分必要条件。留个名字加 answerable=None，读的人还得两处对着看。
+            judge=verdict.judge if verdict.ran else "",
+            judge_answerable=verdict.answerable if verdict.ran else None,
+            judge_reason=verdict.reason if verdict.ran else "",
         )
         result.elapsed_ms = int((time.perf_counter() - t0) * 1000)
         tracing.annotate(root, **{
@@ -642,6 +693,8 @@ def answer(
             "degraded_reason": degraded_reason, "citations": len(validated.citations),
             "dropped": len(validated.dropped), "unknown_citation_numbers": unknown,
             "release_id": result.release_id, "strategy": strategy, "q": question[:80],
+            # 判定的两种「没工作」要能分开：`skipped` 为空 = 真判了。
+            "judge": verdict.judge, "judge_skipped": verdict.skipped,
             "elapsed_ms": result.elapsed_ms,
             "at": datetime.now(timezone.utc).isoformat(),
         })

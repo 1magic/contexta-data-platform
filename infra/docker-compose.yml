@@ -266,6 +266,23 @@ services:
       # 默认留空 = 不用云模型时不影响任何东西。
       SILICONFLOW_API_KEY: ${SILICONFLOW_API_KEY:-}
 
+      # ── 生成侧（DeepSeek）──────────────────────────────────────────────
+      # 现在 `serve/api.py` 跑在宿主机上，理论上容器用不到这几个。
+      # 但仍然显式透传，理由是**这套项目的判据一直是「容器里能不能跑」**：
+      # `m19`/`m30`/`eval` 都可以在容器里执行（`docker compose exec dagster-daemon`），
+      # 一旦那样跑，缺 key 的表现是「判定全部 skipped:unavailable」——
+      # 而 skipped 的默认动作是**放行**，于是评测结果看着正常、其实一次都没判。
+      # 坑 87/89/92 是同一个模子：配置没生效和配置生效走同一条代码路径。
+      #
+      # 默认留空 = 不配就不判（judge.provider_name() 空 → skipped:"off"），行为不变。
+      CONTEXTA_LLM_PROVIDER: ${CONTEXTA_LLM_PROVIDER:-}
+      CONTEXTA_JUDGE_PROVIDER: ${CONTEXTA_JUDGE_PROVIDER:-}
+      CONTEXTA_JUDGE_CEILING: ${CONTEXTA_JUDGE_CEILING:-}
+      CONTEXTA_JUDGE_MAX_CALLS: ${CONTEXTA_JUDGE_MAX_CALLS:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-}
+
       # DAGSTER_HOME 必须**在这里设**，不能只靠 run-daemon.sh 里的默认值：
       # compose 设的是整个容器的环境，`docker exec` 进来的进程也看得到；
       # 而脚本里 export 的只属于 daemon 自己，于是 `docker exec python -c

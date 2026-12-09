@@ -243,6 +243,11 @@ verify-refgc:    ## DoD：引用回收（分类是纯函数 / keep 按源分组 
 verify-split:    ## DoD：dev/holdout 切分与融合调优（切分声明式 / holdout 不许调参 / 门槛作用域 / 单路能拒答）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m30_split_tune.py
 
+## 生成侧判定的**机制**，不验「判得准不准」（那个只能实测，数在 serve/judge.py 和 gate 里）。
+## 一次 API 都不调：用假 provider 验「判定 false → 拒答」「判定挂了 → 放行」「没判定能力 ≠ 判过了」。
+verify-judge:    ## DoD：生成侧判定机制（默认关不变 / 灰区判据 / 无能力不冒充 / 预算 / fail-open / 不带引用拒答）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m31_judge.py
+
 ## 融合参数调优：**只在 dev 上搜**，holdout 在代码层拒绝带参数运行。
 ## 不进 make verify —— 它跑 90 组、几分钟，且结论要看人读，不是红绿灯。
 tune:            ## 调融合参数：make tune [GRID=quick|full]
@@ -516,7 +521,8 @@ race-probe:      ## 取证（不是 DoD）：多个 plan 同时跑会怎样；�
 QUICK = purge-verify refresh-index verify-parse verify-anchor verify-index \
         verify-vector verify-hybrid verify-rag verify-eval verify-gate \
         verify-trace verify-labelkit verify-retire verify-state \
-        verify-release-state verify-checklist verify-refgc verify-split
+        verify-release-state verify-checklist verify-refgc verify-split \
+        verify-judge
 
 VERIFY_ALL = purge-verify refresh-index verify-pg verify-raw verify-ingest verify-bronze \
              verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid \
@@ -524,7 +530,7 @@ VERIFY_ALL = purge-verify refresh-index verify-pg verify-raw verify-ingest verif
              verify-eval verify-ledger \
              verify-gate verify-trace \
              verify-labelkit verify-retire verify-rollback verify-recycle verify-refgc \
-             verify-split verify-rag \
+             verify-split verify-judge verify-rag \
              verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state \
              verify-run-storage verify-schedule verify-retry-alert verify-daemon
 

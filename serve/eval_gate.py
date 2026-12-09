@@ -48,6 +48,7 @@ for p in (str(PLATFORM), str(DATA_MODEL)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+from serve import judge as jg  # noqa: E402
 from serve import lexical_index as lx  # noqa: E402
 from serve.embedding import get_embedder  # noqa: E402
 
@@ -115,8 +116,15 @@ def baseline(
     但它会让人去修一个没坏的东西，同时放过那个真坏了的。
     和 `release_id_for(..., embedding_model)` 同一个道理：模型名进哈希，
     换模型自动是新批次，不新旧混用。分数也该这样。
+
+    **判定开关同理（2026-12-09 加）：** `judge_name` 不同就不可比。
+    判定关着时 refusal_accuracy 的上限是检索层的 37.5%（区间重叠，无解），
+    开着是 100%。拿关着的当基线去比开着的，报「涨 62 点」；
+    反过来（判定服务挂了、退回关着）报「跌 62 点」——
+    而真实事件只是「额外的保险没上班」，主链路一点没坏。
     """
     emb = get_embedder().name
+    judge_name = jg.provider_name()
     with lx.pg_conn() as conn:
         rows = conn.execute(
             """
@@ -125,16 +133,38 @@ def baseline(
              WHERE passed
                AND (%s::text IS NULL OR eval_report_id <> %s)
                AND embedding_model IS NOT DISTINCT FROM %s
+               AND judge_name IS NOT DISTINCT FROM %s
              ORDER BY created_at DESC
              LIMIT 20
             """,
-            (exclude, exclude, emb),
+            (exclude, exclude, emb, judge_name),
         ).fetchall()
     for rid, size, metrics, created in rows:
         if size and metrics and any(metrics.get(m) is not None for m in GATED_METRICS):
             return {"eval_report_id": rid, "golden_set_size": size,
                     "metrics": metrics, "created_at": str(created)}
     return None
+
+
+def _min_value(spec: dict) -> float:
+    """这条指标的下限。**判定开着和关着是两个数**，因为它们不是同一个量。
+
+    `refusal_accuracy` 在判定关着时的天花板就是检索层的 0.375（8 条无答案题的
+    向量分与有答案题区间重叠，不存在能同时满足两边的门槛 —— 见 serve/judge.py）。
+    给它一个 0.80 的下限等于造一盏永远修不亮的红灯，而永远红的指标和没有指标
+    是一回事，且前者更坏（它消耗注意力）。
+
+    判定开着时天花板是 1.0，这时 0.80 才是「够格」的意思。
+
+    配置写法（gate.yaml）：
+        refusal_accuracy:
+          min_value: 0.0            # 判定关
+          min_value_judged: 0.80    # 判定开
+    没配 `min_value_judged` 就退回 `min_value`，老配置照旧能用。
+    """
+    if jg.provider_name():
+        return float(spec.get("min_value_judged", spec.get("min_value", 0.0)))
+    return float(spec.get("min_value", 0.0))
 
 
 def compare(report: dict, base: dict | None, config: dict, *, explicit_base: bool = False) -> dict:
@@ -184,7 +214,7 @@ def compare(report: dict, base: dict | None, config: dict, *, explicit_base: boo
                 first_rows[name] = {"status": "insufficient_evidence", "now": None, "was": None}
                 continue
             first_compared += 1
-            min_value = float(spec.get("min_value", 0.0))
+            min_value = _min_value(spec)
             status = "fail" if now < min_value - 1e-9 else "ok"
             if status == "fail":
                 first_failures.append(
@@ -224,7 +254,7 @@ def compare(report: dict, base: dict | None, config: dict, *, explicit_base: boo
         compared += 1
         drop = was - now
         max_drop = float(spec.get("max_drop", 0.0))
-        min_value = float(spec.get("min_value", 0.0))
+        min_value = _min_value(spec)
         status = "ok"
         if drop > max_drop + 1e-9:
             status = "fail"

@@ -79,6 +79,7 @@ for p in (str(PLATFORM), str(DATA_MODEL)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+from serve import judge as jg  # noqa: E402
 from serve import lexical_index as lx  # noqa: E402
 from serve import rag  # noqa: E402
 from serve.embedding import get_embedder  # noqa: E402
@@ -294,12 +295,16 @@ def judge(case: Case, top_ids: list[str], refused: bool) -> str:
 def run(
     path: str | Path | None = None,
     mode: str = "hybrid",
-    top_k: int = 5,
+    top_k: int | None = None,
     label: str = "",
     split: str = "full",
     fusion_kwargs: dict | None = None,
 ) -> dict:
-    """跑完整评测，返回报告 dict。不落库（落库由 `publish()` 或 CLI 决定）。"""
+    """跑完整评测，返回报告 dict。不落库（落库由 `publish()` 或 CLI 决定）。
+
+    `top_k=None` = 用金标集里声明的 `scoring.top_k`（缺省 5）。
+    显式传一个和声明不同的值 → **抛**，不静默采用其中一个。
+    """
     if split == "holdout" and fusion_kwargs:
         # **这条是硬约束，不是提醒。** 「不拿 holdout 调参」写在任何地方都只是劝告，
         # 因为想调的人总能跑一遍、看一眼、再改回去 —— 而那一刻 holdout 已经
@@ -315,7 +320,30 @@ def run(
         )
     raw, cases = load(path)
     scoring = raw.get("scoring") or {}
-    top_k = int(scoring.get("top_k", top_k))
+    declared = scoring.get("top_k")
+    if declared is not None:
+        declared = int(declared)
+        if top_k is not None and int(top_k) != declared:
+            # ── 这一条是踩出来的（2026-12-09）──────────────────────────
+            # 原写法是 `top_k = int(scoring.get("top_k", top_k))`：**声明值无条件覆盖参数**。
+            # 于是 `make eval K=10` 安静地跑成了 K=5 —— 命令接受、日志不报、
+            # 报告的 label 还写着 `hybrid@10`。我拿它去验证「加大窗口能不能救回
+            # 被判掉的多跳题」，看到两次数字一模一样，差点得出「加大窗口没用」的
+            # 结论（实际是 top-10 能救回 2 条）。
+            #
+            # 「参数被接受但没生效」比「参数不支持」坏得多：后者当场报错，
+            # 前者产出一个看起来正常的结论，而这个结论是错的。
+            # 和坑 87/89/92 同一个模子 —— 所以这里的选择是**抛**，不是打日志。
+            raise DatasetRejected(
+                "top_k_conflict",
+                f"金标集声明了 scoring.top_k={declared}，而调用方要求 top_k={top_k}。"
+                "评测口径的 k 属于数据集的一部分（换 k 等于换了一把尺子），"
+                "要改请改 golden 里的 scoring.top_k，不要用参数覆盖。",
+            )
+        top_k = declared
+    elif top_k is None:
+        top_k = 5
+    top_k = int(top_k)
     cases = cases_for(raw, cases, split)
     if not cases:
         # 不抛异常是因为调用方可能是 `tune` 那种批量循环，抛了就要每处 try。
@@ -450,6 +478,10 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
     except Exception:  # noqa: BLE001
         # 取不到就写 NULL 而不是猜一个。这一列存在的意义就是「不猜」。
         emb_name = None
+    # 判定开关同理（见 migrations/0018）：关着的时候 refusal 的上限就是检索层的
+    # 37.5%，开着是 100%。两种配置下的同一个指标名**不是同一个量**，
+    # 不记下来，门禁会把「额外保险没上班」报成「退步 62 个点」。
+    judge_name = jg.provider_name()
     # 默认通过标准：三个指标都算得出来且 top-k 命中率非空。
     # **不设「必须 ≥ 某个数」—— 那个阈值要等有真实语料和真模型之后再定，
     # 现在拍一个数只会变成一个随缘的红绿灯。**
@@ -461,15 +493,16 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
             """
             INSERT INTO ops.eval_report
                 (eval_report_id, golden_set_size, metrics, passed, note, split,
-                 embedding_model)
-            VALUES (%s, %s, %s::jsonb, %s, %s, %s, %s)
+                 embedding_model, judge_name)
+            VALUES (%s, %s, %s::jsonb, %s, %s, %s, %s, %s)
             ON CONFLICT (eval_report_id) DO UPDATE
                SET golden_set_size = EXCLUDED.golden_set_size,
                    metrics = EXCLUDED.metrics,
                    passed = EXCLUDED.passed,
                    note = EXCLUDED.note,
                    split = EXCLUDED.split,
-                   embedding_model = EXCLUDED.embedding_model
+                   embedding_model = EXCLUDED.embedding_model,
+                   judge_name = EXCLUDED.judge_name
             """,
             (
                 eid,
@@ -479,6 +512,7 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
                 f"{report['label']} / {report['n_cases']} 条（已标注 {labeled}）",
                 report.get("split", "full"),
                 emb_name,
+                judge_name,
             ),
         )
         conn.commit()
@@ -488,6 +522,7 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
         "passed": passed,
         "split": report.get("split", "full"),
         "embedding_model": emb_name,
+        "judge_name": judge_name,
     }
 
 

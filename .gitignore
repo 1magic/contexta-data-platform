@@ -1,4 +1,9 @@
 .env
+# vim 的交换文件：里面是**未保存缓冲区的明文**，`.env.swp` 就等于一份没被忽略的 .env。
+# 坑：`git status` 会把它列为未追踪，而 `git add -A` 会连带提交 —— key 就这么进仓库了。
+.env.swp
+*.swp
+*.swo
 __pycache__/
 *.pyc
 .venv/
