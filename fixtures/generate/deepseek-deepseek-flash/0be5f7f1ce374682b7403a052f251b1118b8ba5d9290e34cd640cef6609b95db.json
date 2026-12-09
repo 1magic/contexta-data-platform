@@ -1,0 +1,9 @@
+{
+  "input_head": "只依据下面标注编号的材料回答问题。\n每句结论后面必须跟 [编号]；材料里没有的内容，回答「材料中没有」。\n\n[1] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n## 灰度节奏\n[2] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n按 1%、10%、50%、100% 四档放量，每档观察至少 15 分钟。1% 档观察错误率和延迟两个指标，10% 档加观察业务量指标，50% 档加观察上下游依赖的负载。任何一档出现 P1/P2 级别指标恶化，立刻停止放量。\n[3] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n# 发布与回滚流程\n[4] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n发布和回滚必须是一对：只会发布不会回滚的团队，发布频率一定上不去，因为每次发布都是一次赌博。\n[5] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n## 发布前检查\n[6] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n首页三项必须齐：评测报告通过、变更清单里有回滚方案、发布窗口不在业务高峰（避开 09:00-11:00 和 19:00-22:00）。缺任一项不发，不接受「这次改动很小」作为例外。\n[7] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n看到以下任一情况立即回滚，不讨论：核心接口错误率翻倍、P95 延迟超过基线 50%、出现数据写入错误。不要先尝试热修复再回滚，热修复需要新的发布，中途多一次变更就多一次风险。\n[8] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n## 回滚要退几件\n[9] s3://contexta-landing/seed_s3_apac/handbook/02-gateway-restart.md\n第一，确认当前不是发布窗口（发布窗口内重启会与滚动更新抢同一个实例组）。第二，确认目标实例组不在 `draining` 状态，`draining` 状态下重启会丢失尚未完成的连接。第三，确认告警静默已打开，否则重启期间会刷出几十条无意义的 P1。\n[10] s3://contexta-landing/seed_s3_apac/handbook/02-gateway-restart.md\n## 步骤一：从负载均衡摘除流量\n\n问题：发布的灰度节奏是什么\n回答：",
+  "key": "0be5f7f1ce374682b7403a052f251b1118b8ba5d9290e34cd640cef6609b95db",
+  "kind": "generate",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "text": "发布的灰度节奏是按 1%、10%、50%、100% 四档放量，每档观察至少 15 分钟 [2]。1% 档观察错误率和延迟两个指标，10% 档加观察业务量指标，50% 档加观察上下游依赖的负载 [2]。任何一档出现 P1/P2 级别指标恶化，立刻停止放量 [2]。"
+  }
+}

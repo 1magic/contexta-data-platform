@@ -1,0 +1,9 @@
+{
+  "input_head": "只依据下面标注编号的材料回答问题。\n每句结论后面必须跟 [编号]；材料里没有的内容，回答「材料中没有」。\n\n[1] s3://contexta-landing/seed_s3_apac/handbook/10-message-backlog.md\n# 消息积压与回放\n[2] s3://contexta-landing/seed_s3_apac/handbook/10-message-backlog.md\n消息积压的处理有个反直觉的地方：先扩容往往让情况更糟，因为消费者扩容会增加对下游的压力，而积压的原因经常就在下游。\n[3] s3://contexta-landing/seed_s3_apac/handbook/10-message-backlog.md\n## 先判断积压类型\n[4] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n## 联系不上怎么办\n[5] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n一线联系人 5 分钟无响应，转备用联系人。备用也无响应，5 分钟后直接联系值班经理。值班经理无响应，走 `#ops-escalation` 频道并 @ 全员。这条链路不能跳步，跳过会导致有人被重复通知而不知道前面已经有人处理。\n[6] s3://contexta-landing/seed_s3_apac/handbook/10-message-backlog.md\n看积压的消费速率曲线。速率稳定但入大于出，是容量问题，可以扩容消费者。速率在下降甚至归零，是下游故障，扩容只会让更多消费者卡住，正确做法是修下游。\n[7] s3://contexta-landing/seed_s3_apac/handbook/02-gateway-restart.md\n## 步骤五：回放积压消息\n[8] s3://contexta-landing/seed_s3_apac/handbook/02-gateway-restart.md\n网关重启期间，上游的异步消息会堆在 `gw-inbound` 队列。确认队列积压已停止增长后，用 `make replay QUEUE=gw-inbound BATCH=500` 回放。回放速率不要超过 500 条每秒，超过会把下游的限流打爆。\n[9] s3://contexta-landing/seed_s3_apac/handbook/15-monitoring-thresholds.md\n积压深度超过 10000 条或积压增长速度超过 500 条每分钟，两个条件任一满足即告警。只看深度会漏掉「还在爬升但还没到阈值」的情况，而那个时候处理成本最低。\n[10] s3://contexta-landing/seed_s3_apac/handbook/15-monitoring-thresholds.md\n## 数据库\n\n问题：消息积压怎么判断类型\n回答：",
+  "key": "64d46f3e40da55039825dda031f9a2aa38cc73cf9a5efef8288331c4ae3d4e14",
+  "kind": "generate",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "text": "看积压的消费速率曲线：速率稳定但入大于出，是容量问题，可以扩容消费者；速率在下降甚至归零，是下游故障，扩容只会让更多消费者卡住，正确做法是修下游 [6]。"
+  }
+}

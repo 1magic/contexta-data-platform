@@ -1,0 +1,10 @@
+{
+  "input_head": "判断下面的材料能否回答用户的问题。\n\n材料：\n[1] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n错误码 E-5507 表示 T-1 日对账文件在约定时间（每日 09:30）之前没有生成。触发条件通常是上游清算延迟。此时不要手工补录对账结果，等文件到达后重跑对账任务，手工补录会让差异被永久抹掉。\n[2] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n## 错误码前缀约定\n[3] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n错误码 E10420 表示通道超时，与重复扣款无关。这类错误里 `biz_no` 和 `channel_txn_id` 都是唯一的，说明实际只扣了一次，只是等待应答时超时了。\n[4] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n排查顺序：先看网络抖动（`ping` 对端并查 ARP 表），再看对端是否限流（返回头里 `X-RateLimit-Remaining` 为 0 即限流），最后核对对端是否异步返回了成功。不要按 E-1042 的方式退回，会退成双份。\n[5] s3://contexta-landing/seed_s3_apac/handbook/06-backup-restore.md\n## 常见错误\n[6] s3://contexta-landing/seed_s3_apac/handbook/06-backup-restore.md\n只验证备份文件存在而不验证内容，是最常见的自欺。备份文件大小正常但内容损坏的情况在磁盘故障后很常见。另一个错误是在生产库上直接恢复，恢复过程会锁表，而且一旦失败生产数据也没了。\n[7] s3://contexta-landing/seed_s3_apac/handbook/15-monitoring-thresholds.md\n## 错误率\n[8] s3://contexta-landing/seed_s3_apac/handbook/15-monitoring-thresholds.md\n核心链路错误率超过 1%（5 分钟窗口）告警。1% 是业务能承受的上限，超过就是 P2 起步。不要去调成 2% 来减少告警，那等于把故障的定义往后退了一步。\n[9] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n错误码 E-2201 表示扣款时账户余额不足。需要区分两种子情形：`balance` 为可用余额不足，`frozen` 为资金被风控冻结。冻结类 E-2201 只能由风控解除，客服无权处理，工单要转 `risk-review` 队列。\n[10] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n## E-3310 商户配置缺失\n\n问题：E-9999 是什么错误\n\n只输出 JSON，不要任何解释：{\"answerable\": true 或 false, \"reason\": \"一句话理由\"}\n\n判 true 当且仅当满足下面**任一**条：\n（一）材料中**明确包含**回答该问题所需的信息；\n（二）材料中的几项事实**组合起来**足以推出答案（例如问题问「这种情况该不该升级」，而材料分别写明了「哪些情形要升级」和「当前属于哪种情形」）。\n\n如果材料只是话题相关、但缺少问题问的那个具体信息（比如问「多久」但材料没给任何时间），判 false。",
+  "key": "b0e5255f28977ad5291f20e088ad91b76270e4383853495a2e938dc470289372",
+  "kind": "judge",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "answerable": false,
+    "reason": "材料中没有关于 E-9999 错误码的任何信息，仅有 E-3310 标题但无内容。"
+  }
+}

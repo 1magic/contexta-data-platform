@@ -63,6 +63,8 @@ import urllib.error
 import urllib.request
 from typing import Protocol
 
+from serve import fixture
+
 # 维度钉死在这里，和 0009 迁移里的 vector(1024) 是同一个数。
 # 两处都要改的代价是「改了这里忘了那里」→ 插入时报维度不匹配，
 # 而这个错误发生在灌数阶段，报错信息里只有数字对不上，没有「你改错了哪边」。
@@ -217,6 +219,10 @@ class SiliconFlowEmbedder:
     name = "bge-m3-siliconflow"
     dim = EMBEDDING_DIM
 
+    # 会产生外部调用 —— 只有这类才值得过夹具层。`HashEmbedder` 是本地确定性计算，
+    # 包装它只会让每次读盘比直接算还慢，而且没有可省的东西。
+    EXTERNAL = True
+
     # 服务端硬上限。写死而不是可配：它不是调优参数，是对方接口的契约，
     # 配错了只会得到 413，而 413 的报错信息不会告诉你「该改成 64」。
     MAX_BATCH = 64
@@ -242,6 +248,9 @@ class SiliconFlowEmbedder:
         self._model = model
         self._timeout = timeout
         self._retries = retries
+        # 夹具的身份要带上游模型名：同是 `bge-m3-siliconflow`，把 `model` 换成
+        # 另一个权重算出来的向量不是一回事。用 `name` 当键会让两套向量共用一个文件。
+        self.fixture_id = f"{self.name}:{model}"
 
     # ── 对外两个方法 ────────────────────────────────────────────────────
     def encode(self, texts: list[str]) -> list[list[float]]:
@@ -358,6 +367,85 @@ class SiliconFlowEmbedder:
         raise EmbeddingAPIError(f"重试 {self._retries} 次仍失败：{last_err}")
 
 
+class FixtureEmbedder:
+    """把编码调用录进夹具 / 从夹具回放。契约与 `Embedder` 相同。
+
+    **`name` 不带模式后缀**，这一点是有意的，也是一个容易踩的坑：
+    `name` 参与索引批次号计算（`hash(数据版本 : 语料指纹 : 模型名)`），
+    带后缀会建出一个**重复批次** —— 同一份语料两套向量，ready 指针被顶来顶去，
+    不报错、只是检索悄悄换了数据源。后缀只加在**报告口径**上
+    （`evaluate.publish()` 与 `eval_gate.baseline()` 各自 decorate），
+    因为需要隔离的只是「按哪个名字找基线」，不是「向量属于哪个批次」。
+
+    ── 顺带解决了一个老问题 ──────────────────────────────────────────
+    回放模式下同一批题被编码多次，读到的是**同一个文件**，于是向量逐位相同。
+    以前 `m19` 跑 5 轮 = 205 次真实编码，每轮浮点都有微小差异；现在两轮之间
+    指标是**逐位可复现**的。代价是它复现的是「录制那天」，不是「今天」——
+    所以回放报告的名字带 `:replay`，永远不会被当成真实基线。
+    """
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+        self.name = inner.name
+        self.dim = inner.dim
+        self._fid = getattr(inner, "fixture_id", inner.name)
+        self._mode = fixture.mode()
+        self._memo: dict[str, list[float]] = {}
+        # 默认「补齐缺失的」，不是「全部刷新」。
+        # record 每次都覆盖的话，二次录制的结果和第一次不同 —— 指标又抖了，
+        # 而「录一次、回放多次」的全部价值就是让指标不抖。
+        # 改了 prompt / 换了证据时键会变，那本来就是新夹具，不需要靠刷新。
+        self._refresh = (os.environ.get("CONTEXTA_FIXTURE_REFRESH") or "").strip() == "1"
+
+    def __getattr__(self, item: str):
+        """转发 `MAX_BATCH` 之类的类级元数据。理由同 `llm.FixtureProvider`。"""
+        if item == "_inner":
+            raise AttributeError(item)
+        return getattr(self._inner, item)
+
+    def encode(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        keys = [fixture.key_of("embed", self._fid, t) for t in texts]
+        out: list[list[float] | None] = [None] * len(texts)
+        todo: list[tuple[int, str, str]] = []
+
+        for i, (t, k) in enumerate(zip(texts, keys)):
+            hit = self._memo.get(k)
+            if hit is not None:
+                out[i] = hit
+                continue
+            # replay：只读，缺了就抛（不退回真调用）
+            if self._mode == "replay":
+                v = fixture.unpack_vector(
+                    fixture.load("embed", self._fid, k, t)["response"]["vector"]
+                )
+            # record：已有就复用，除非显式要求刷新
+            elif not self._refresh and fixture.exists("embed", self._fid, k):
+                v = fixture.unpack_vector(
+                    fixture.load("embed", self._fid, k, t)["response"]["vector"]
+                )
+            else:
+                todo.append((i, t, k))
+                continue
+            self._memo[k] = v
+            out[i] = v
+
+        if todo:
+            vecs = self._inner.encode([t for _, t, _ in todo])
+            for (i, t, k), v in zip(todo, vecs):
+                self._memo[k] = v
+                out[i] = v
+                fixture.save(
+                    "embed", self._fid, k, t, {"vector": fixture.pack_vector(v)}
+                )
+
+        return out  # type: ignore[return-value]
+
+    def encode_one(self, text: str) -> list[float]:
+        return self.encode([text])[0]
+
+
 # 已知模型名 → 维度。现在只有 mock，但结构先摆出来：
 # 「M3 第一天就要把 embedding 模型钉死在配置里」（计划 §4.5），
 # 钉死的意思是**代码里能查到它是谁**，而不是散落在环境变量里靠记忆。
@@ -395,7 +483,12 @@ def get_embedder(name: str | None = None) -> Embedder:
         raise UnknownEmbedder(
             f"不认识的 embedding 模型：{key!r}（已知：{', '.join(sorted(_KNOWN))}）"
         )
-    return cls()
+    inst = cls()
+    # 只有会打外网的才过夹具层。`live` 模式这里直接返回原实例，
+    # 生产路径的调用栈和没有这一层完全一样。
+    if getattr(cls, "EXTERNAL", False) and fixture.enabled():
+        return FixtureEmbedder(inst)  # type: ignore[return-value]
+    return inst  # type: ignore[return-value]
 
 
 if __name__ == "__main__":  # 手工验一下向量长什么样

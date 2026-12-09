@@ -1,0 +1,10 @@
+{
+  "input_head": "判断下面的材料能否回答用户的问题。\n\n材料：\n[1] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n## 联系不上怎么办\n[2] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n一线联系人 5 分钟无响应，转备用联系人。备用也无响应，5 分钟后直接联系值班经理。值班经理无响应，走 `#ops-escalation` 频道并 @ 全员。这条链路不能跳步，跳过会导致有人被重复通知而不知道前面已经有人处理。\n[3] s3://contexta-landing/seed_s3_apac/handbook/04-rate-limit-policy.md\n## 突发流量处理\n[4] s3://contexta-landing/seed_s3_apac/handbook/04-rate-limit-policy.md\n遇到突发流量，先判断是真实业务增长还是异常调用。判据是看单租户的请求分布：正常业务增长的请求分散在多个接口，异常调用会集中在单个接口且参数高度重复。异常调用先用 `tenantctl block --tenant <id> --rule burst` 阻断，再联系租户，不要直接调高配额。\n[5] s3://contexta-landing/seed_s3_apac/handbook/14-ticket-sla.md\n处理过程中发现影响面比初始判断大，可以上调。发现影响面小，不能自行下调，要由工单管理员确认后调整。原因是一线常常低估影响面，允许自行下调会让真正的问题被降级。\n[6] s3://contexta-landing/seed_s3_apac/handbook/14-ticket-sla.md\n## 升级后要重算 SLA\n[7] s3://contexta-landing/seed_s3_apac/handbook/15-monitoring-thresholds.md\n积压深度超过 10000 条或积压增长速度超过 500 条每分钟，两个条件任一满足即告警。只看深度会漏掉「还在爬升但还没到阈值」的情况，而那个时候处理成本最低。\n[8] s3://contexta-landing/seed_s3_apac/handbook/15-monitoring-thresholds.md\n## 数据库\n[9] s3://contexta-landing/seed_s3_apac/handbook/08-incident-severity.md\n响应变慢但功能可用，或只有个别用户遇到问题。P3 在工作时间内处理，不做夜间响应。P3 累积到 10 个以上同类问题要升级为 P2，因为那已经不是一个用户的问题了。\n[10] s3://contexta-landing/seed_s3_apac/handbook/08-incident-severity.md\n## P4：咨询与建议\n\n问题：账号被盗了怎么处理\n\n只输出 JSON，不要任何解释：{\"answerable\": true 或 false, \"reason\": \"一句话理由\"}\n\n判 true 当且仅当满足下面**任一**条：\n（一）材料中**明确包含**回答该问题所需的信息；\n（二）材料中的几项事实**组合起来**足以推出答案（例如问题问「这种情况该不该升级」，而材料分别写明了「哪些情形要升级」和「当前属于哪种情形」）。\n\n如果材料只是话题相关、但缺少问题问的那个具体信息（比如问「多久」但材料没给任何时间），判 false。",
+  "key": "a2ba8bfc4f1a0293d61ee8a4524f764dd47eed28c7b5cdd510784e532d50e901",
+  "kind": "judge",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "answerable": false,
+    "reason": "材料涉及值班升级、限流、工单SLA、监控阈值和事件分级，但没有关于账号被盗处理流程的任何信息。"
+  }
+}

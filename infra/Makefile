@@ -93,6 +93,17 @@ WITH_ENV = set -a; [ -f $(ENV_FILE) ] && . $(ENV_FILE); set +a; \
 # 注意结尾必须是 `... || true;` 而不是 `:` —— WITH_ENV 后面直接跟命令，
 # 以 `:` 结尾会变成 `: /path/to/python ...`，`:` 吞掉参数，命令压根不会跑。
 
+## ── 夹具模式（2026-12-09）─────────────────────────────────────────────
+## 评测和门禁默认 **replay**：只读夹具，零 API 调用、零网络。
+##   make eval              回放（缺夹具直接报错，不静默真调）
+##   make eval RECORD=1     真调用并把缺的补齐（已有夹具复用，REFRESH=1 才覆盖）
+##   make eval REAL=1       真调用，不读不写（临时查「模型今天怎么答」用）
+##
+## 为什么默认 replay 而不是 live：`make eval` 一次是 41 次编码 + 49 次 LLM 调用，
+## 而改一行门禁逻辑也要付一遍这个成本 —— 其中绝大部分调用**不可能有不同结果**。
+## 默认花钱等于「每次测试都付费」，而缺夹具的报错会明确告诉你怎么补。
+FIXTURE_MODE := $(if $(RECORD),record,$(if $(REAL),live,replay))
+
 migrate: $(ENV_FILE)  ## PG 侧迁移（只有 data-platform 能跑 DDL）
 	@$(WITH_ENV) $(PY) $(INFRA)/migrate.py
 
@@ -225,6 +236,9 @@ verify-labelkit: ## DoD：标注辅助（fill 是文本手术不吞注释 / 拒�
 verify-retire:   ## DoD：退役清单（退役真的不进索引 / 可撤销 / 只扫测试源 / 理由必填）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m24_retire.py
 
+verify-fixture:  ## DoD：夹具层（回放缺了要响 / record 复用不覆盖 / 键跟着输入变 / 后缀只在报告口径）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m32_fixture.py
+
 verify-rollback: ## DoD：还原（两个读者一起动 / 三件套 / 单门改会被抓到 / 拒绝不留半成品）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m25_rollback.py
 
@@ -297,8 +311,8 @@ alert-test:      ## 告警通道自检：真发一条假告警。没配=退 2，
 ## ── 回归门（手动，不进 make verify）─────────────────────────────────
 ## 退出码是这台门禁的输出：0 过 / 1 没过 / 3 没法比。
 ## **3 和 0 必须分开** —— 并进去就等于「没比过也算绿」，而那是这一层最容易犯的错。
-gate:            ## 跑回归门：make gate [MODE=hybrid] [K=n 覆盖] [BASELINE=eval_xxx] [JSON=1]
-	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.eval_gate \
+gate:            ## 跑回归门：make gate [MODE=hybrid] [K=n 覆盖] [BASELINE=eval_xxx] [JSON=1] [RECORD=1]
+	@$(WITH_ENV) cd $(PLATFORM) && CONTEXTA_LLM_MODE=$(FIXTURE_MODE) $(PY) -m serve.eval_gate \
 		--mode $(or $(MODE),hybrid) $(if $(K),--top-k $(K),) \
 		$(if $(BASELINE),--baseline-id $(BASELINE),) $(if $(JSON),--json,)
 
@@ -356,8 +370,8 @@ prune-verify:    ## 探针批次只留最新 3 批（不会碰 serving: true 的
 ## 两者会一起变绿：把 runner 写错和把系统改坏，都可能让 verify 过而分数掉 ——
 ## 所以分数要看这张表，门槛要看 C11（回归门，还没做）。
 
-eval:            ## 跑一遍评测：make eval [GOLDEN=path] [MODE=hybrid] [K=n 覆盖] [PUB=1]；CMP=1 三路对比
-	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.evaluate \
+eval:            ## 跑一遍评测：make eval [GOLDEN=path] [MODE=hybrid] [K=n 覆盖] [PUB=1] [RECORD=1] [REAL=1]
+	@$(WITH_ENV) cd $(PLATFORM) && CONTEXTA_LLM_MODE=$(FIXTURE_MODE) $(PY) -m serve.evaluate \
 		$(if $(GOLDEN),--golden $(GOLDEN),) \
 		--mode $(or $(MODE),hybrid) $(if $(K),--top-k $(K),) \
 		$(if $(CMP),--compare,) $(if $(PUB),--publish,)
@@ -522,7 +536,7 @@ QUICK = purge-verify refresh-index verify-parse verify-anchor verify-index \
         verify-vector verify-hybrid verify-rag verify-eval verify-gate \
         verify-trace verify-labelkit verify-retire verify-state \
         verify-release-state verify-checklist verify-refgc verify-split \
-        verify-judge
+        verify-judge verify-fixture
 
 VERIFY_ALL = purge-verify refresh-index verify-pg verify-raw verify-ingest verify-bronze \
              verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid \

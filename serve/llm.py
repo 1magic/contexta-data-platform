@@ -34,6 +34,8 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 
+from serve import fixture
+
 
 class ProviderUnavailable(RuntimeError):
     """provider 不可用（未配置 / 网络不通 / 上游 5xx）。**调用方必须降级，不许上抛成 500。**"""
@@ -222,6 +224,9 @@ class DeepSeekProvider:
         # 调用计数：judge 的预算门（见 serve/judge.py）靠它做最后一层兜底，
         # 免得一次误配把额度烧在一个 for 循环里。
         self.calls = 0
+        # 夹具身份带上游模型名：`deepseek-flash` 和 `deepseek-reasoner` 的回答
+        # 不是一回事，用类名当键会让两套响应共用一个文件。
+        self.fixture_id = f"deepseek:{self._model}"
 
     # ── 两个对外方法 ────────────────────────────────────────────────────
     def generate(self, question: str, evidence: list[Evidence]) -> str:
@@ -302,6 +307,112 @@ class DeepSeekProvider:
         raise ProviderUnavailable(f"deepseek_unavailable: {last}")
 
 
+class FixtureProvider:
+    """把生成 / 判定调用录进夹具，或者从夹具回放。契约与 `DeepSeekProvider` 相同。
+
+    键是 **prompt 全文的哈希**，所以「什么时候必须重新录制」是机制决定的，
+    不是靠人记：改了提示词模板、语料重建导致证据变、换了模型，键都会变，
+    回放时直接 miss 报错。反过来，只改指标算法 / 门禁阈值 / 报告结构时键不变，
+    一次调用都不用花。
+
+    ── 两个不能改的行为 ──────────────────────────────────────────────
+    ① **空证据不进夹具层**。`DeepSeekProvider.generate` 在 `evidence` 为空时
+       直接抛 `ProviderUnavailable("no_evidence")`，调用方据此走降级。
+       如果包装器先算 prompt 再查夹具，空证据会变成一个固定的键 ——
+       录过就返回一个假的「答案」，没录过就抛 `FixtureMiss`（崩溃）。
+       两种情况都比原来坏，所以这里原样转发给内层。
+    ② **失败的调用不写盘**。判定解析失败抛 `ProviderUnavailable` 时，
+       调用方 fail-open 放行。把失败冻进夹具会让这个失败变成永久的。
+    """
+
+    EXTERNAL = True
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+        self._fid = getattr(inner, "fixture_id", type(inner).__name__)
+        self._mode = fixture.mode()
+        self._memo: dict[str, object] = {}
+        self._refresh = (os.environ.get("CONTEXTA_FIXTURE_REFRESH") or "").strip() == "1"
+
+    def __getattr__(self, item: str):
+        """把 `name` / `calls` 这类元数据原样转发给内层。
+
+        不转发的话，包装器就是个「看起来像 provider 但不是」的对象：
+        `rag.answer()` 里读 `provider.name` 直接 AttributeError，
+        而那行代码在埋点里，离夹具层很远 —— 排查会从「为什么 trace 报错」
+        开始，而不是从「我加了个包装器」开始。
+        """
+        if item == "_inner":  # 构造未完成时避免无限递归
+            raise AttributeError(item)
+        return getattr(self._inner, item)
+
+    # ── 两个对外方法 ────────────────────────────────────────────────────
+    def generate(self, question: str, evidence: list[Evidence]) -> str:
+        if not evidence:
+            return self._inner.generate(question, evidence)  # 让内层抛 no_evidence
+        prompt = build_prompt(question, evidence)
+        k = fixture.key_of("generate", self._fid, prompt)
+        hit = self._memo.get(k)
+        if hit is not None:
+            return str(hit)
+
+        text = self._read_or_call(
+            "generate", k, prompt,
+            lambda: self._inner.generate(question, evidence),
+            lambda v: v["text"],
+            lambda v: {"text": v},
+        )
+        self._memo[k] = text
+        return text
+
+    def judge(self, question: str, evidence: list[Evidence]) -> tuple[bool, str]:
+        if not evidence:
+            return self._inner.judge(question, evidence)
+        prompt = build_judge_prompt(question, evidence)
+        k = fixture.key_of("judge", self._fid, prompt)
+        hit = self._memo.get(k)
+        if hit is not None:
+            return hit  # type: ignore[return-value]
+
+        def call() -> tuple[bool, str]:
+            fn = getattr(self._inner, "judge", None)
+            if fn is None:
+                raise ProviderUnavailable("judge_unsupported")
+            return fn(question, evidence)
+
+        out = self._read_or_call(
+            "judge", k, prompt, call,
+            lambda v: (bool(v["answerable"]), str(v.get("reason", ""))),
+            lambda v: {"answerable": bool(v[0]), "reason": str(v[1])},
+        )
+        self._memo[k] = out
+        return out  # type: ignore[return-value]
+
+    # ── 三模式的公共骨架 ────────────────────────────────────────────────
+    def _read_or_call(self, kind, key, head, call, unpack, pack):
+        if self._mode == "replay":
+            # 缺了就抛 `FixtureMiss`，**绝不退回真调用**。
+            return unpack(fixture.load(kind, self._fid, key, head)["response"])
+        if not self._refresh and fixture.exists(kind, self._fid, key):
+            return unpack(fixture.load(kind, self._fid, key, head)["response"])
+        value = call()
+        # 只有成功才写盘：抛出去的那些（no_evidence / judge_bad_json）不该被冻住，
+        # 否则一次偶发失败会变成永久的失败。
+        fixture.save(kind, self._fid, key, head, pack(value))
+        return value
+
+
+def report_name(base: str) -> str:
+    """报告口径的 provider 名字：会打外网的带模式后缀，本地的原样返回。
+
+    **落库和基线过滤必须走同一个函数。** 落库记 `mock`、过滤查 `mock:replay`
+    的后果是门禁永远找不到同口径基线 —— 而它的表现是「首次发布，放行」，
+    不是报错。一次静默通关。
+    """
+    b = (base or "").strip().lower()
+    return fixture.decorate(b) if b in _EXTERNAL_PROVIDERS else b
+
+
 def provider_name() -> str:
     """生成侧配的是哪个 provider（缺省 mock）。**只读环境变量，不构造实例。**
 
@@ -309,8 +420,22 @@ def provider_name() -> str:
     `ProviderUnavailable`（那是故意的）。而门禁只是想知道「该按哪个名字找基线」，
     它不该因为「key 没传进容器」这件事被拦住 —— 那会把一个配置问题
     变成一次「门禁自己崩了」。同 `judge.provider_name()` 的形态。
+
+    ── 回放时名字带 `:replay` ────────────────────────────────────────
+    这个函数只服务于**报告口径**（`evaluate.publish` 落库、`eval_gate.baseline`
+    找基线），所以在这里加后缀是安全的：落库和过滤会自动一致。
+    构造 provider 的地方走 `get_provider()`，它直读环境变量，不受影响。
+
+    带后缀的意义：回放报告和真实报告**永远不会互相成为基线**。
+    这是前面几轮反复踩的同一个坑 —— 换了尺子却按旧口径比，把「换尺子」
+    报成「涨了/跌了」。
     """
-    return (os.environ.get("CONTEXTA_LLM_PROVIDER") or "mock").strip().lower()
+    return report_name(os.environ.get("CONTEXTA_LLM_PROVIDER") or "mock")
+
+
+# 会打外网的 provider。只有它们经过夹具层，也只有它们的报告名字要带模式后缀。
+# `mock` / `failing` 是本地确定性实现，包一层只会让读盘比直接算还慢。
+_EXTERNAL_PROVIDERS = {"deepseek"}
 
 
 def get_provider(name: str | None = None):
@@ -327,7 +452,9 @@ def get_provider(name: str | None = None):
     if key == "failing":
         return FailingProvider()
     if key == "deepseek":
-        return DeepSeekProvider()
+        inst = DeepSeekProvider()
+        # `live` 模式原样返回：生产路径的调用栈和没有夹具层时完全一样。
+        return FixtureProvider(inst) if fixture.enabled() else inst
     if key != "mock":
         # 未知 provider **直接抛**，不静默退回 mock：
         # 静默退回会让「我明明配了真模型」变成「怎么一直是模板回答」，查起来毫无线索。

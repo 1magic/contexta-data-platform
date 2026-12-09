@@ -1,0 +1,10 @@
+{
+  "input_head": "判断下面的材料能否回答用户的问题。\n\n材料：\n[1] s3://contexta-landing/seed_s3_apac/handbook/13-data-retention.md\n## 各类数据的保留期\n[2] s3://contexta-landing/seed_s3_apac/handbook/13-data-retention.md\n交易记录保留 7 年，这是财务合规的硬要求。审批记录保留 5 年。访问日志保留 180 天。应用调试日志保留 30 天。临时文件保留 7 天。用户行为埋点保留 13 个月，超过就没有分析价值了。\n[3] s3://contexta-landing/seed_s3_apac/handbook/13-data-retention.md\n# 数据保留与删除期限\n[4] s3://contexta-landing/seed_s3_apac/handbook/13-data-retention.md\n保留期限由数据类型决定，不由存储成本决定。缩短保留期要过合规评审，延长则可以由业务方直接决定。\n[5] s3://contexta-landing/seed_s3_apac/handbook/13-data-retention.md\n## 删除不等于不可恢复\n[6] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n## 审批记录保留\n[7] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n所有审批记录保留 5 年，比交易记录多 2 年。审计时看的是「谁在什么时间批了什么」，审批人签字的那个时间点是关键，不是发起时间。\n[8] s3://contexta-landing/seed_s3_apac/handbook/06-backup-restore.md\n全量备份每周日 01:00 执行，保留 90 天。增量备份每 6 小时一次，保留 14 天。事务日志连续归档，保留 7 天。这三者构成的可恢复窗口是 7 天，超出 7 天的恢复只能恢复到某个周日的全量点。\n[9] s3://contexta-landing/seed_s3_apac/handbook/06-backup-restore.md\n## 恢复点目标\n[10] s3://contexta-landing/seed_s3_apac/handbook/06-backup-restore.md\n## 保留期与合规\n\n问题：访问日志保留多久\n\n只输出 JSON，不要任何解释：{\"answerable\": true 或 false, \"reason\": \"一句话理由\"}\n\n判 true 当且仅当满足下面**任一**条：\n（一）材料中**明确包含**回答该问题所需的信息；\n（二）材料中的几项事实**组合起来**足以推出答案（例如问题问「这种情况该不该升级」，而材料分别写明了「哪些情形要升级」和「当前属于哪种情形」）。\n\n如果材料只是话题相关、但缺少问题问的那个具体信息（比如问「多久」但材料没给任何时间），判 false。",
+  "key": "baa98dc87e644f7ca30af4cb0a83e2bf342023196d9fc3377d077979c8bf0320",
+  "kind": "judge",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "answerable": true,
+    "reason": "材料[2]明确写明访问日志保留180天。"
+  }
+}

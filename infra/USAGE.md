@@ -831,6 +831,47 @@ make verify          # 34 项 DoD，约 12 分钟
 
 单项排查用 `make verify-<名字>`，比如 `make verify-rag`。
 
+### 剧本 D：日常改代码，不想每次都花钱
+
+**默认就是这条路，什么都不用加。** `make eval` / `make gate` 默认走 `replay`，
+所有编码和 LLM 调用都从 `fixtures/` 读，**一次网络请求都不发**：
+
+```bash
+make eval          # 3.9 秒（真跑是 1 分 40 秒）
+make gate          # 2.8 秒
+make verify-eval   # 13 秒（真跑是 4 分 47 秒）
+```
+
+什么时候会需要真跑，机制会告诉你 —— 回放缺夹具会直接报错，不会静默扣钱：
+
+```
+回放缺夹具：kind=judge model=deepseek:deepseek-flash key=3381ca591ba2…
+  要么这是新输入（改了 prompt / 换了证据 / 换了模型），要么夹具没跟着提交。
+  重新录制：make eval RECORD=1（会真调用并写盘）
+```
+
+三种模式：
+
+| 命令 | 干什么 | 什么时候用 |
+|---|---|---|
+| `make eval` | 只读夹具，缺了就报错 | 日常。改了检索 / 指标 / 门禁 |
+| `make eval RECORD=1` | 真调用，把**缺的**补齐（已有的复用） | 改了 prompt、换了模型、语料重建后 |
+| `make eval REAL=1` | 真调用，不读不写 | 临时想看「模型今天怎么答」 |
+
+`RECORD=1` 是增量的：键没变的夹具直接复用，所以它只会补新输入，
+不会把整套重录一遍。要强制覆盖用 `CONTEXTA_FIXTURE_REFRESH=1`。
+
+**为什么键是 prompt 全文的哈希**：所以「改了什么」决定了「要不要重录」，
+不需要人记。改 prompt 模板 → 键变 → miss；语料重建导致证据变 → prompt 里含证据
+→ 键变 → miss；只改指标算法 → 键不变 → 命中 → 零调用重算。
+
+**回放的报告不会被当成真实基线**：它的三列带 `:replay` 后缀
+（`bge-m3-siliconflow:replay` / `deepseek:combo:replay` / `deepseek:replay`），
+`eval_gate.baseline()` 的过滤条件天然把它们分开。
+
+**有两个脚本必须真跑**：`verify-vector` / `verify-rebuild` 测的是
+「同一段文本编两次是否一致」，走夹具等于把恒真式写成绿灯。它们显式走 `live`。
+
 ### 剧本 C：线上答错了，要定位
 
 ```bash

@@ -50,6 +50,13 @@ for p in (str(PLATFORM), str(DATA_MODEL)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+# 默认不碰外网：生成 mock、判定关掉、embedding 走夹具。
+# 这里验的是 RAG 骨架（拒答、降级、引用），跟答案由谁生成无关。
+# 想验真模型路径：`CONTEXTA_VERIFY_REAL_LLM=1 make verify-xxx`。
+from _env import harden  # noqa: E402
+
+harden()
+
 from serve import idempotency as idem  # noqa: E402
 from serve import rag  # noqa: E402
 

@@ -1,0 +1,9 @@
+{
+  "input_head": "只依据下面标注编号的材料回答问题。\n每句结论后面必须跟 [编号]；材料里没有的内容，回答「材料中没有」。\n\n[1] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n## E-2201 余额不足与冻结\n[2] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n错误码 E-2201 表示扣款时账户余额不足。需要区分两种子情形：`balance` 为可用余额不足，`frozen` 为资金被风控冻结。冻结类 E-2201 只能由风控解除，客服无权处理，工单要转 `risk-review` 队列。\n[3] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n## E-3310 商户配置缺失\n[4] s3://contexta-landing/seed_s3_apac/handbook/04-rate-limit-policy.md\n## 调整配额的正确方式\n[5] s3://contexta-landing/seed_s3_apac/handbook/04-rate-limit-policy.md\n调整租户配额走 `tenantctl quota set --tenant <id> --qps <n>`，立刻生效且不需要重启。但不要用它临时救火：配额是合同的一部分，临时放开要在 24 小时内回滚，否则下个月的账单会和客户预期不一致。\n[6] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n## E-5507 对账文件缺失\n[7] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n错误码 E-5507 表示 T-1 日对账文件在约定时间（每日 09:30）之前没有生成。触发条件通常是上游清算延迟。此时不要手工补录对账结果，等文件到达后重跑对账任务，手工补录会让差异被永久抹掉。\n[8] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n错误码 E-3310 表示商户号在支付通道侧没有完成签约或未配置回调地址。这类错误 100% 是配置问题，不涉及资金变动，直接让商户在自助门户补配置即可，无需退单。\n[9] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n## E-1042 重复扣款\n[10] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n错误码 E-1042 表示重复扣款：同一笔业务单号在 24 小时内被扣了两次以上。处置方式是核对渠道流水后按原路退回，不要走人工补单，补单会变成第三次扣款。\n\n问题：E-2201 余额不足怎么处理\n回答：",
+  "key": "6d06843d0f4e39b5657d463564afadd900474a3e690f98313f001d36b2005e19",
+  "kind": "generate",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "text": "E-2201 表示扣款时账户余额不足，需要区分两种子情形：`balance` 为可用余额不足，`frozen` 为资金被风控冻结 [2]。冻结类 E-2201 只能由风控解除，客服无权处理，工单要转 `risk-review` 队列 [2]。可用余额不足（`balance`）的具体处理方式材料中没有。"
+  }
+}

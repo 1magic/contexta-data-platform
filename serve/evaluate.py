@@ -79,8 +79,10 @@ for p in (str(PLATFORM), str(DATA_MODEL)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+from serve import fixture  # noqa: E402
 from serve import judge as jg  # noqa: E402
 from serve import lexical_index as lx  # noqa: E402
+from serve import llm  # noqa: E402
 from serve import rag  # noqa: E402
 from serve.embedding import get_embedder  # noqa: E402
 
@@ -445,6 +447,12 @@ def summarize(
     for o in outcomes:
         slot = by_kind.setdefault(o.case.kind, {"n": 0, "labeled": 0, "answered": 0, "ok": 0})
         slot["n"] += 1
+        # `answered` 从加进这个结构起就**没有任何地方自增**，所以它恒为 0 ——
+        # 一份「每类题都答了 0 条」的报告摆在人眼前，没人会去看它，
+        # 于是它也就永远错了。恒为 0 的字段和恒红的断言是同一类问题：
+        # 它看起来像有信息，实际一个比特都没有。
+        if not o.refused:
+            slot["answered"] += 1
         if o.case.labeled:
             slot["labeled"] += 1
             # 「命中」不等于「答对」：命中后被判定器拒掉，用户看到的是「答不出来」。
@@ -462,7 +470,7 @@ def summarize(
     #
     # 被拒答的条目不会构造 provider（拒答在生成之前），所以它们的 provider 是空串；
     # 只从非空的里面取，否则「全部拒答」会被记成一个叫 "" 的 provider。
-    providers = {o.provider for o in outcomes if o.provider}
+    providers = {llm.report_name(o.provider) for o in outcomes if o.provider}
     if len(providers) > 1:
         # 混跑**不能**记成其中一个：记成 "deepseek" 会让一份半 mock 的报告
         # 冒充真模型基线，下次拿它比就会凭空「退步」或「进步」。
@@ -519,7 +527,10 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
     # 而 `eval_gate.baseline()` 拿最近一份 passed 报告当基线 —— 不记编码器的话，
     # 换模型这件事会被报成「退步」。理由和回填口径见 migrations/0017。
     try:
-        emb_name: str | None = get_embedder().name
+        # 编码器名字在这里**要**带模式后缀（`bge-m3-siliconflow:replay`），
+        # 但 `embedder.name` 本身不能带 —— 它参与索引批次号计算，
+        # 带了会建出重复批次。两个用途，两个名字，见 serve/embedding.py 的 FixtureEmbedder。
+        emb_name: str | None = fixture.decorate(get_embedder().name)
     except Exception:  # noqa: BLE001
         # 取不到就写 NULL 而不是猜一个。这一列存在的意义就是「不猜」。
         emb_name = None

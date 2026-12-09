@@ -1,0 +1,9 @@
+{
+  "input_head": "只依据下面标注编号的材料回答问题。\n每句结论后面必须跟 [编号]；材料里没有的内容，回答「材料中没有」。\n\n[1] s3://contexta-landing/seed_s3_apac/handbook/15-monitoring-thresholds.md\n主从延迟超过 10 秒告警，连接池使用率超过 80% 告警，慢查询（超过 1 秒）每分钟超过 10 条告警。三条要一起看：只有延迟高可能是正常的大事务，只有连接池高可能是慢查询占着连接。\n[2] s3://contexta-landing/seed_s3_apac/handbook/15-monitoring-thresholds.md\n## 告警疲劳\n[3] s3://contexta-landing/seed_s3_apac/handbook/06-backup-restore.md\n涉及财务的库要求 180 天可恢复，比通用的 90 天长。这类库的全量备份周期是 7 天而不是 30 天，保留 180 天。合规审计时看的是「任意一个历史时点能否恢复」，不是「有多少个备份文件」。\n[4] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n单次批量退款超过 20 笔，无论总金额多少，都要二级审批。批量操作的风险不在金额而在笔数：20 笔里错 1 笔很难被发现，而金额小的时候人不会逐笔检查。\n[5] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n## 谁不能审批\n[6] s3://contexta-landing/seed_s3_apac/handbook/15-monitoring-thresholds.md\n阈值不是拍脑袋定的，是从过去 30 天的实际分布里取的。改动阈值要在告警历史里验证：改完之后回放一遍最近 7 天的数据，看会不会漏掉真实故障。\n[7] s3://contexta-landing/seed_s3_apac/handbook/15-monitoring-thresholds.md\n## 可用性\n[8] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n## 步骤一：确认从库延迟\n[9] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n执行 `SELECT now() - pg_last_xact_replay_timestamp() AS lag` 在从库上查。延迟小于 5 秒才可以切换。延迟过大时切换会丢失更多数据，此时宁可多等两分钟等它追上。\n[10] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n一是一线在 15 分钟内无法定位根因。二是判断涉及数据变更（任何 `DELETE`、`UPDATE` 批量操作）。三是同一告警在 1 小时内重复触发 3 次以上。这三条任意一条成立就要升级，不需要请示。\n\n问题：主从延迟多少要告警，切换时要求多少\n回答：",
+  "key": "48039cf2d455316d7552eb9e5cacfb8891c1d6d3ccbaa875a43e7ef990ac748f",
+  "kind": "generate",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "text": "主从延迟超过 10 秒告警 [1]；切换时要求延迟小于 5 秒才可以切换 [9]。"
+  }
+}

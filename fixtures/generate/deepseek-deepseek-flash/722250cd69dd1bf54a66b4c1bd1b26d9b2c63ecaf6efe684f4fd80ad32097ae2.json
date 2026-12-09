@@ -1,0 +1,9 @@
+{
+  "input_head": "只依据下面标注编号的材料回答问题。\n每句结论后面必须跟 [编号]；材料里没有的内容，回答「材料中没有」。\n\n[1] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n# 退款与资金操作审批权限\n[2] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n资金操作的权限按金额分档，不分角色。同一个人在不同金额下有不同的权限，这是刻意的设计：角色制会让「某个人什么都能做」成为常态。\n[3] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n## 退款失败的处置\n[4] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n原路退回失败（渠道返回账户已注销、超过退回期限）时，转人工打款。人工打款必须走对公账户，不能用个人账户代付，也不要用红包或代金券替代，那会造成财务对不平。\n[5] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n发起人不能审批自己发起的退款，即使他的级别够。系统会拦住，不要试图用别人的账号绕过——绕过会留下审计痕迹，而那条痕迹比这次退款本身更麻烦。\n[6] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n500 元以下由一線客服直接操作，事后抽查。500 元至 5000 元需要二级审批（组长）。5000 元至 50000 元需要三级审批（运营负责人 + 财务）。50000 元以上必须走线下审批并留纸质签字，系统里只记录审批单号。\n[7] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n## 批量退款的额外限制\n[8] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n单次批量退款超过 20 笔，无论总金额多少，都要二级审批。批量操作的风险不在金额而在笔数：20 笔里错 1 笔很难被发现，而金额小的时候人不会逐笔检查。\n[9] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n## 谁不能审批\n[10] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n## 回滚要退几件\n\n问题：退款超过 500 元要谁审批\n回答：",
+  "key": "722250cd69dd1bf54a66b4c1bd1b26d9b2c63ecaf6efe684f4fd80ad32097ae2",
+  "kind": "generate",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "text": "退款超过 500 元至 5000 元需要二级审批（组长）[6]；5000 元至 50000 元需要三级审批（运营负责人 + 财务）[6]；50000 元以上必须走线下审批并留纸质签字，系统里只记录审批单号[6]。"
+  }
+}

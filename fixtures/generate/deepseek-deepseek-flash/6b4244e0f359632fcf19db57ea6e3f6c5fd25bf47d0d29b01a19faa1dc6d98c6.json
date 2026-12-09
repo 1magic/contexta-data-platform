@@ -1,0 +1,9 @@
+{
+  "input_head": "只依据下面标注编号的材料回答问题。\n每句结论后面必须跟 [编号]；材料里没有的内容，回答「材料中没有」。\n\n[1] s3://contexta-landing/seed_s3_apac/handbook/03-certificate-rotation.md\n## 应急：证书已过期\n[2] s3://contexta-landing/seed_s3_apac/handbook/03-certificate-rotation.md\n若发生证书已过期，不要执行完整轮换流程。直接用 `certctl issue --service <name> --days 30 --emergency` 签发短期证书，替换后立即恢复服务，然后在 24 小时内补做完整流程。过期状态下每多停一分钟都是全站不可用。\n[3] s3://contexta-landing/seed_s3_apac/handbook/03-certificate-rotation.md\n## 验证方式\n[4] s3://contexta-landing/seed_s3_apac/handbook/08-incident-severity.md\n事故分级决定了谁参与、多久响应、要不要对外通告。分级的常见错误是「按影响人数分」，正确做法是按「是否可自助恢复 + 是否有数据影响」两个维度分。\n[5] s3://contexta-landing/seed_s3_apac/handbook/08-incident-severity.md\n## P1：核心交易不可用\n[6] s3://contexta-landing/seed_s3_apac/handbook/08-incident-severity.md\n# 事故分级与响应\n[7] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n## 不该升级的情况\n[8] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n用户侧的操作咨询、已经定位且正在按手册执行的处置、计划内的变更窗口内的已知告警，这三类不需要升级。升级的定义是「需要另一个人的判断」，不是「这事比较麻烦」。\n[9] s3://contexta-landing/seed_s3_apac/handbook/15-monitoring-thresholds.md\n阈值不是拍脑袋定的，是从过去 30 天的实际分布里取的。改动阈值要在告警历史里验证：改完之后回放一遍最近 7 天的数据，看会不会漏掉真实故障。\n[10] s3://contexta-landing/seed_s3_apac/handbook/15-monitoring-thresholds.md\n## 可用性\n\n问题：证书过期导致全站不可用算几级事故\n回答：",
+  "key": "6b4244e0f359632fcf19db57ea6e3f6c5fd25bf47d0d29b01a19faa1dc6d98c6",
+  "kind": "generate",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "text": "材料中没有。[1][2][3][4][5][6][7][8][9][10]"
+  }
+}

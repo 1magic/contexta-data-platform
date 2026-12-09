@@ -59,6 +59,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+from serve import fixture
 from serve import llm
 
 # 灰区上界。**量出来的，不是拍的**：41 条金标里 ≥0.75 的 22 条全部有答案，
@@ -131,9 +132,16 @@ def identity() -> str:
     `judge_name` 这一列存的应该是**这个**，不是 `provider_name()`：
     「deepseek」说的是用哪个模型，「deepseek:combo」说的是用哪个模型加哪套判据。
     两种判据下的 refusal_accuracy 不是同一个量，就像 k=5 和 k=10 下的命中率。
+
+    回放模式下再拼一层 `:replay`（`deepseek:combo:replay`）。判定是**最会漂**的
+    一环 —— 同一批题两轮能给不同答案 —— 所以回放报告尤其不能和真实报告混着比。
     """
     name = provider_name()
-    return f"{name}:{JUDGE_PROMPT_VERSION}" if name else ""
+    if not name:
+        return ""
+    # 顺序是 `<provider>:<判据>:<模式>`，模式在**最外层** —— 它修饰的是
+    # 「这次运行怎么拿到的响应」，不是模型或判据的一部分。
+    return fixture.decorate(f"{name}:{JUDGE_PROMPT_VERSION}")
 
 
 def ceiling() -> float:

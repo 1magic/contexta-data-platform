@@ -1,0 +1,9 @@
+{
+  "input_head": "只依据下面标注编号的材料回答问题。\n每句结论后面必须跟 [编号]；材料里没有的内容，回答「材料中没有」。\n\n[1] s3://contexta-landing/seed_s3_apac/handbook/06-backup-restore.md\n涉及财务的库要求 180 天可恢复，比通用的 90 天长。这类库的全量备份周期是 7 天而不是 30 天，保留 180 天。合规审计时看的是「任意一个历史时点能否恢复」，不是「有多少个备份文件」。\n[2] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n单次批量退款超过 20 笔，无论总金额多少，都要二级审批。批量操作的风险不在金额而在笔数：20 笔里错 1 笔很难被发现，而金额小的时候人不会逐笔检查。\n[3] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n## 谁不能审批\n[4] s3://contexta-landing/seed_s3_apac/handbook/15-monitoring-thresholds.md\n核心链路错误率超过 1%（5 分钟窗口）告警。1% 是业务能承受的上限，超过就是 P2 起步。不要去调成 2% 来减少告警，那等于把故障的定义往后退了一步。\n[5] s3://contexta-landing/seed_s3_apac/handbook/15-monitoring-thresholds.md\n## 队列积压\n[6] s3://contexta-landing/seed_s3_apac/handbook/15-monitoring-thresholds.md\n核心接口可用性低于 99.9%（1 分钟窗口）告警。这个窗口很短，是为了早发现；代价是偶发告警多，所以配了「连续 2 个窗口才触发」的抑制。\n[7] s3://contexta-landing/seed_s3_apac/handbook/15-monitoring-thresholds.md\n## 延迟\n[8] s3://contexta-landing/seed_s3_apac/handbook/15-monitoring-thresholds.md\n核心接口 P95 超过 800 毫秒告警，P99 超过 2000 毫秒告警。只设 P95 会漏掉长尾，长尾往往才是用户抱怨的那个。只设 P99 会太晚，因为它要积累足够样本才准。\n[9] s3://contexta-landing/seed_s3_apac/handbook/15-monitoring-thresholds.md\n## 错误率\n[10] s3://contexta-landing/seed_s3_apac/handbook/15-monitoring-thresholds.md\n阈值不是拍脑袋定的，是从过去 30 天的实际分布里取的。改动阈值要在告警历史里验证：改完之后回放一遍最近 7 天的数据，看会不会漏掉真实故障。\n\n问题：核心接口错误率超过多少要告警\n回答：",
+  "key": "39e04f3011112383f816523215cefc8d35d530cc31d7b87f59c1f3e979e8118c",
+  "kind": "generate",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "text": "核心接口错误率超过 1%（5 分钟窗口）要告警 [4]。"
+  }
+}

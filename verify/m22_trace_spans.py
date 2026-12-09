@@ -48,6 +48,13 @@ os.environ["CONTEXTA_RECORD_ORIGIN"] = "verify"
 # 所以这个 import 顺序不是风格问题，是能不能观测到的问题。
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter  # noqa: E402
 
+# 默认不碰外网：生成 mock、判定关掉、embedding 走夹具。
+# 这里验的是 trace span 的层级与耗时字段。
+# 想验真模型路径：`CONTEXTA_VERIFY_REAL_LLM=1 make verify-xxx`。
+from _env import harden  # noqa: E402
+
+harden()
+
 from serve import tracing  # noqa: E402
 
 EXPORTER = InMemorySpanExporter()

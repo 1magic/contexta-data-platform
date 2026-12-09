@@ -48,6 +48,7 @@ for p in (str(PLATFORM), str(DATA_MODEL)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+from serve import fixture  # noqa: E402
 from serve import judge as jg  # noqa: E402
 from serve import lexical_index as lx  # noqa: E402
 from serve import llm  # noqa: E402
@@ -173,7 +174,10 @@ def baseline(
     同一个指标名不是同一个量 —— 切过去的那天门禁会报「引用准确率退步」，
     而真实事件是「换了把更严格的尺子」。
     """
-    emb = get_embedder().name
+    # 编码器名字带模式后缀（回放 vs 真实），理由同 judge_name / llm_name：
+    # 回放报告不能成为真实报告的基线。`embedder.name` 本身不带后缀 ——
+    # 它参与索引批次号计算，带了会建出重复批次。
+    emb = fixture.decorate(get_embedder().name)
     judge_name = jg.identity()
     llm_name = llm.provider_name()
     if top_k is None:
@@ -413,7 +417,10 @@ def _config_hint() -> str:
     四条口径维度（emb / judge / k / llm）都是「会改变指标数值」的东西，
     任何一个变了，旧报告的分数就不再是同一把尺子量出来的。
     """
-    emb = get_embedder().name
+    # 编码器名字带模式后缀（回放 vs 真实），理由同 judge_name / llm_name：
+    # 回放报告不能成为真实报告的基线。`embedder.name` 本身不带后缀 ——
+    # 它参与索引批次号计算，带了会建出重复批次。
+    emb = fixture.decorate(get_embedder().name)
     judge_name = jg.identity()
     llm_name = llm.provider_name()
     with lx.pg_conn() as conn:

@@ -1,0 +1,10 @@
+{
+  "input_head": "判断下面的材料能否回答用户的问题。\n\n材料：\n[1] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n## E-1042 重复扣款\n[2] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n错误码 E-1042 表示重复扣款：同一笔业务单号在 24 小时内被扣了两次以上。处置方式是核对渠道流水后按原路退回，不要走人工补单，补单会变成第三次扣款。\n[3] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n排查顺序：先看网络抖动（`ping` 对端并查 ARP 表），再看对端是否限流（返回头里 `X-RateLimit-Remaining` 为 0 即限流），最后核对对端是否异步返回了成功。不要按 E-1042 的方式退回，会退成双份。\n[4] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n## E-2201 余额不足与冻结\n[5] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n判定依据是 `biz_no` 相同而 `channel_txn_id` 不同。若两个字段都不同，属于 E-1043 并发扣款，处置路径不同，不要套用本条的退回流程。\n\n问题：E-1042 和 E-1043 有什么区别\n\n只输出 JSON，不要任何解释：{\"answerable\": true 或 false, \"reason\": \"一句话理由\"}\n\n判 true 当且仅当满足下面**任一**条：\n（一）材料中**明确包含**回答该问题所需的信息；\n（二）材料中的几项事实**组合起来**足以推出答案（例如问题问「这种情况该不该升级」，而材料分别写明了「哪些情形要升级」和「当前属于哪种情形」）。\n\n如果材料只是话题相关、但缺少问题问的那个具体信息（比如问「多久」但材料没给任何时间），判 false。",
+  "key": "de880a4abc59c41b4eda7a2d43750725542386bc0ff033c5b14201f0abcb98fe",
+  "kind": "judge",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "answerable": true,
+    "reason": "材料说明 E-1042 是同一 biz_no 在24小时内重复扣款，而 E-1043 是 biz_no 与 channel_txn_id 都不同的并发扣款，两者判定依据和处置路径不同。"
+  }
+}

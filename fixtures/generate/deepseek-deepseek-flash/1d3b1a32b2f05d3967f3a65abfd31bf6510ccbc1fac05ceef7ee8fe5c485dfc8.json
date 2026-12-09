@@ -1,0 +1,9 @@
+{
+  "input_head": "只依据下面标注编号的材料回答问题。\n每句结论后面必须跟 [编号]；材料里没有的内容，回答「材料中没有」。\n\n[1] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n## E-1042 重复扣款\n[2] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n错误码 E-1042 表示重复扣款：同一笔业务单号在 24 小时内被扣了两次以上。处置方式是核对渠道流水后按原路退回，不要走人工补单，补单会变成第三次扣款。\n[3] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n排查顺序：先看网络抖动（`ping` 对端并查 ARP 表），再看对端是否限流（返回头里 `X-RateLimit-Remaining` 为 0 即限流），最后核对对端是否异步返回了成功。不要按 E-1042 的方式退回，会退成双份。\n[4] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n## E-2201 余额不足与冻结\n[5] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n判定依据是 `biz_no` 相同而 `channel_txn_id` 不同。若两个字段都不同，属于 E-1043 并发扣款，处置路径不同，不要套用本条的退回流程。\n\n问题：E-1042 和 E-1043 有什么区别\n回答：",
+  "key": "1d3b1a32b2f05d3967f3a65abfd31bf6510ccbc1fac05ceef7ee8fe5c485dfc8",
+  "kind": "generate",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "text": "E-1042 表示重复扣款：同一笔业务单号在 24 小时内被扣了两次以上 [2]。E-1043 是并发扣款，其判定情形是 `biz_no` 和 `channel_txn_id` 两个字段都不同 [5]。材料中没有说明 E-1043 的具体处置方式，只说明其处置路径与 E-1042 不同，不要套用 E-1042 的退回流程 [5]。"
+  }
+}

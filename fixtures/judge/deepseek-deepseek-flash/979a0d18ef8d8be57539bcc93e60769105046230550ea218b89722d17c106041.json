@@ -1,0 +1,10 @@
+{
+  "input_head": "判断下面的材料能否回答用户的问题。\n\n材料：\n[1] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n## 联系不上怎么办\n[2] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n一线联系人 5 分钟无响应，转备用联系人。备用也无响应，5 分钟后直接联系值班经理。值班经理无响应，走 `#ops-escalation` 频道并 @ 全员。这条链路不能跳步，跳过会导致有人被重复通知而不知道前面已经有人处理。\n[3] s3://contexta-landing/seed_s3_apac/handbook/03-certificate-rotation.md\n## 步骤三：切换主证书\n[4] s3://contexta-landing/seed_s3_apac/handbook/03-certificate-rotation.md\n并行期结束后，把新证书提升为 `primary`，旧证书降为 `additional`。这一步会让所有新建连接使用新证书，存量连接不受影响。\n[5] s3://contexta-landing/seed_s3_apac/handbook/15-monitoring-thresholds.md\n## 数据库\n[6] s3://contexta-landing/seed_s3_apac/handbook/15-monitoring-thresholds.md\n主从延迟超过 10 秒告警，连接池使用率超过 80% 告警，慢查询（超过 1 秒）每分钟超过 10 条告警。三条要一起看：只有延迟高可能是正常的大事务，只有连接池高可能是慢查询占着连接。\n[7] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n# 数据库主从切换手册\n[8] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n主库故障时，切换的目标不是「尽快恢复」，而是「不在切换过程中丢掉已确认的写入」。这两者在紧急情况下经常冲突，本手册的选择是后者。\n[9] s3://contexta-landing/seed_s3_apac/handbook/04-rate-limit-policy.md\n## 调整配额的正确方式\n[10] s3://contexta-landing/seed_s3_apac/handbook/04-rate-limit-policy.md\n调整租户配额走 `tenantctl quota set --tenant <id> --qps <n>`，立刻生效且不需要重启。但不要用它临时救火：配额是合同的一部分，临时放开要在 24 小时内回滚，否则下个月的账单会和客户预期不一致。\n\n问题：怎么修改数据库密码\n\n只输出 JSON，不要任何解释：{\"answerable\": true 或 false, \"reason\": \"一句话理由\"}\n\n判 true 当且仅当满足下面**任一**条：\n（一）材料中**明确包含**回答该问题所需的信息；\n（二）材料中的几项事实**组合起来**足以推出答案（例如问题问「这种情况该不该升级」，而材料分别写明了「哪些情形要升级」和「当前属于哪种情形」）。\n\n如果材料只是话题相关、但缺少问题问的那个具体信息（比如问「多久」但材料没给任何时间），判 false。",
+  "key": "979a0d18ef8d8be57539bcc93e60769105046230550ea218b89722d17c106041",
+  "kind": "judge",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "answerable": false,
+    "reason": "材料涉及值班升级、证书轮换、监控阈值、主从切换和配额调整，但没有关于修改数据库密码的任何信息。"
+  }
+}

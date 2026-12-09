@@ -61,6 +61,15 @@ for p in (str(PLATFORM), str(CTX / "data-model")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+# **这两个脚本的 embedding 必须 live，不能走夹具。**
+# 本脚本 ⑤ 测「同一段文本编两次，余弦 ≥ 0.9999」。
+# 走夹具的话两次读到同一个文件，余弦恒等于 1.0 —— 断言必然过，
+# 但它什么都没验证，只是把恒真式写成了绿灯。
+# 生成侧仍然 mock（这些脚本不验答案）。
+from _env import harden  # noqa: E402
+
+harden(embedding="live")
+
 from serve import lexical_index as lx  # noqa: E402
 from serve import vector_index as vx  # noqa: E402
 import serve.embedding as emb_module  # noqa: E402
