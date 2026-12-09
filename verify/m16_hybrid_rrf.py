@@ -53,6 +53,16 @@ for p in (str(PLATFORM), str(CTX / "data-model")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+# 生成侧默认强制 mock（调用方显式指定时可覆盖）。理由同 m19：
+# 这里验的是**融合排序**，跟答案由谁生成无关，而真模型会让答案每次不同、
+# 白烧 3 轮 × 41 次生成。`setdefault` 让 `CONTEXTA_LLM_PROVIDER=deepseek` 仍能覆盖。
+# 注意：**不能写 setdefault**。`make verify-*` 走 WITH_ENV，已经把 .env 里的
+# CONTEXTA_LLM_PROVIDER 导出成真实环境变量了，setdefault 看到「已存在」就不动 ——
+# 那是坑 95「参数被接受但没生效」的同一个形态。所以要显式覆盖，
+# 另开一个开关来放行真模型。
+if os.environ.get("CONTEXTA_VERIFY_REAL_LLM") != "1":
+    os.environ["CONTEXTA_LLM_PROVIDER"] = "mock"
+
 from serve import fusion  # noqa: E402
 from serve import lexical_index as lx  # noqa: E402
 from serve import rag  # noqa: E402

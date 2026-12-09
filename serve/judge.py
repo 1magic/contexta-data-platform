@@ -111,6 +111,31 @@ def provider_name() -> str:
     return (os.environ.get("CONTEXTA_JUDGE_PROVIDER") or "").strip().lower()
 
 
+# 判据版本。**改 `llm.build_judge_prompt` 就必须动这里。**
+#
+# 为什么版本号要进 `judge_name`（= 基线过滤的一个维度）：
+# 判定结果由「模型 + 判据」共同决定，而 `judge_name` 原来只记模型。
+# 2026-12-09 把判据从「明确包含」放宽到「包含 或 组合可推出」，
+# 误拒率从 6.06% 掉到 3.03% —— 如果不改这个字符串，门禁会拿旧判据的报告
+# 当基线，把「换了尺子」报成「判定器变好了」。方向虽然是好的，
+# **因果记错了**；下次有人回滚判据，它还会把「换回原尺子」报成「退化」。
+#
+# 这是同一个坑的第五次（0017 编码器 / 0018 判定开关 / 0019 窗口 / 0021 生成侧）。
+# 形态永远一样：**换了一个会改变数值的东西，而报告只记数值不记条件。**
+JUDGE_PROMPT_VERSION = "combo"
+
+
+def identity() -> str:
+    """判定器的完整身份：`<provider>:<判据版本>`。空串 = 判定关着。
+
+    `judge_name` 这一列存的应该是**这个**，不是 `provider_name()`：
+    「deepseek」说的是用哪个模型，「deepseek:combo」说的是用哪个模型加哪套判据。
+    两种判据下的 refusal_accuracy 不是同一个量，就像 k=5 和 k=10 下的命中率。
+    """
+    name = provider_name()
+    return f"{name}:{JUDGE_PROMPT_VERSION}" if name else ""
+
+
 def ceiling() -> float:
     """灰区上界。`1.0` = 全量判（用于量「灰区之外还有多少错答案」）。"""
     raw = (os.environ.get("CONTEXTA_JUDGE_CEILING") or "").strip()

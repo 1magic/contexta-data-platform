@@ -42,6 +42,22 @@ for p in (str(PLATFORM), str(CTX / "data-model")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+# 生成侧默认强制 mock（调用方显式指定时可覆盖）。
+#
+# 2026-12-09 生成侧切到 DeepSeek 之后，这个脚本一次要跑 5 轮评测 = 200+ 次真实生成：
+# 从「秒过」变成 **10 分 50 秒**，还花钱，而且**模型输出每次不同** ——
+# 断言一旦依赖答案文本就今天绿明天红，那等于没有断言。
+#
+# 它验的是**机制**（三路评测、拒答对照、台账结构），不是答案好不好。
+# 答案质量归 `make eval` + 人看日志。
+# 用 `setdefault` 不硬写：想验真模型路径时 `CONTEXTA_LLM_PROVIDER=deepseek make verify-eval` 仍能覆盖。
+# 注意：**不能写 setdefault**。`make verify-*` 走 WITH_ENV，已经把 .env 里的
+# CONTEXTA_LLM_PROVIDER 导出成真实环境变量了，setdefault 看到「已存在」就不动 ——
+# 那是坑 95「参数被接受但没生效」的同一个形态。所以要显式覆盖，
+# 另开一个开关来放行真模型。
+if os.environ.get("CONTEXTA_VERIFY_REAL_LLM") != "1":
+    os.environ["CONTEXTA_LLM_PROVIDER"] = "mock"
+
 from serve import evaluate as ev  # noqa: E402
 from serve import lexical_index as lx  # noqa: E402
 

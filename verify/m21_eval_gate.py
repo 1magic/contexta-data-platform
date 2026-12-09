@@ -32,6 +32,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -40,6 +41,17 @@ CTX = PLATFORM.parent
 for p in (str(PLATFORM), str(CTX / "data-model")):
     if p not in sys.path:
         sys.path.insert(0, p)
+
+# 生成侧默认强制 mock（调用方显式指定时可覆盖）。理由同 m19：
+# 这里验的是**门禁比较逻辑**，而真模型让答案每次不同 ——
+# 断言一旦依赖答案文本就会随机红绿。而且 `llm_name` 进了基线过滤，
+# 脚本用 mock 生成的报告不会污染 deepseek 的基线，两边各自成线。
+# 注意：**不能写 setdefault**。`make verify-*` 走 WITH_ENV，已经把 .env 里的
+# CONTEXTA_LLM_PROVIDER 导出成真实环境变量了，setdefault 看到「已存在」就不动 ——
+# 那是坑 95「参数被接受但没生效」的同一个形态。所以要显式覆盖，
+# 另开一个开关来放行真模型。
+if os.environ.get("CONTEXTA_VERIFY_REAL_LLM") != "1":
+    os.environ["CONTEXTA_LLM_PROVIDER"] = "mock"
 
 import psycopg  # noqa: E402
 

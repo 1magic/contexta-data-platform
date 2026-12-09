@@ -124,9 +124,28 @@ def build_judge_prompt(question: str, evidence: list[Evidence]) -> str:
     现在唯一分不开的地方（检索层已经证明分不开：无答案题 0.6063~0.7359
     与有答案题 0.4994~0.6305 重叠）。
 
-    提示词里那句「话题相关但缺少问题问的那个具体信息，判 false」是有针对性的：
-    它对应的正是「退款多久能到账」撞上「退款失败的处置」这一类
-    —— 语义很近，但一个问到账时间、一个讲失败后怎么办。
+    ── 判据从「明确包含」放宽到「包含 或 组合可推出」（2026-12-09）──────
+    原来只有一条「材料中**明确包含**」。它漏掉了一类真问题：
+
+        「因为回滚失败被叫去值班，要不要升级」
+        材料里写着「哪些情形要升级」，也写着「回滚失败属于哪种情形」，
+        **两块拼起来就是答案**，但没有哪一句是「这种情况要升级」。
+
+    这类题被判 false 不是保守，是判据不完整 —— 它把「需要推理」当成了
+    「材料没有」。所以加一条 (二)：几项事实组合起来足以推出答案。
+
+    反例条款（问「多久」但材料没给时间）**原样保留**：它针对的是「缺具体信息」，
+    跟「需要组合」是两回事。两条一起放宽就分不清是哪一条在起作用。
+
+    实测（41 条金标，同一批证据，两份 prompt 各判一次，82 次调用）：
+        现役：无答案误放 0/8，有答案误拒 3/33
+        放宽：无答案误放 **0/8**，有答案误拒 **2/33**（救回 m-101）
+    **没付出任何代价** —— 之前担心的「放宽会让 8 条无答案题掉下来」没有发生。
+    但 n=8 很小，0/8 只能说「这次没掉」，不能说「永远不会掉」；
+    所以 false_refusal_rate 的 max_value 保留，别当成已经解决。
+
+    改这段判据必须同时改 `judge.JUDGE_PROMPT_VERSION` —— 否则门禁会拿
+    旧判据的报告当基线，把「换了尺子」报成「进步」。
     """
 
     blocks = [f"[{e.n}] {e.object_uri}\n{e.text}" for e in evidence]
@@ -135,7 +154,10 @@ def build_judge_prompt(question: str, evidence: list[Evidence]) -> str:
         f"材料：\n{chr(10).join(blocks)}\n\n"
         f"问题：{question}\n\n"
         '只输出 JSON，不要任何解释：{"answerable": true 或 false, "reason": "一句话理由"}\n\n'
-        "判 true 当且仅当材料中**明确包含**回答该问题所需的信息。\n"
+        "判 true 当且仅当满足下面**任一**条：\n"
+        "（一）材料中**明确包含**回答该问题所需的信息；\n"
+        "（二）材料中的几项事实**组合起来**足以推出答案（例如问题问「这种情况该不该升级」，"
+        "而材料分别写明了「哪些情形要升级」和「当前属于哪种情形」）。\n\n"
         "如果材料只是话题相关、但缺少问题问的那个具体信息（比如问「多久」但材料没给任何时间），判 false。"
     )
 
@@ -278,6 +300,17 @@ class DeepSeekProvider:
             if attempt < self._retries - 1:
                 time.sleep(min(2 ** attempt, 8))
         raise ProviderUnavailable(f"deepseek_unavailable: {last}")
+
+
+def provider_name() -> str:
+    """生成侧配的是哪个 provider（缺省 mock）。**只读环境变量，不构造实例。**
+
+    为什么单独给一个函数：`get_provider("deepseek")` 在没有 key 时会抛
+    `ProviderUnavailable`（那是故意的）。而门禁只是想知道「该按哪个名字找基线」，
+    它不该因为「key 没传进容器」这件事被拦住 —— 那会把一个配置问题
+    变成一次「门禁自己崩了」。同 `judge.provider_name()` 的形态。
+    """
+    return (os.environ.get("CONTEXTA_LLM_PROVIDER") or "mock").strip().lower()
 
 
 def get_provider(name: str | None = None):

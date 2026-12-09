@@ -50,6 +50,7 @@ for p in (str(PLATFORM), str(DATA_MODEL)):
 
 from serve import judge as jg  # noqa: E402
 from serve import lexical_index as lx  # noqa: E402
+from serve import llm  # noqa: E402
 from serve.embedding import get_embedder  # noqa: E402
 
 DEFAULT_GATE = DATA_MODEL / "evals" / "gate.yaml"
@@ -165,9 +166,16 @@ def baseline(
     `top_k=None` 时取**当前金标集声明的 k**（`scoring.top_k` 是这套系统里 k 的
     唯一真源），而不是「不过滤」—— 不过滤等于悄悄放弃这道保护，
     而这道保护存在的全部理由就是消灭「拿两把尺子比」。
+
+    **生成侧 provider 同理（2026-12-09 加，第四个变量）：** `citation_accuracy`
+    是生成侧的指标。mock 的答案是程序拼的，必然覆盖全部证据，那个数接近满分
+    说明的是「程序没写错」；真模型只引用它实际用到的那几条。两种 provider 下
+    同一个指标名不是同一个量 —— 切过去的那天门禁会报「引用准确率退步」，
+    而真实事件是「换了把更严格的尺子」。
     """
     emb = get_embedder().name
-    judge_name = jg.provider_name()
+    judge_name = jg.identity()
+    llm_name = llm.provider_name()
     if top_k is None:
         try:
             from serve import evaluate as _ev
@@ -186,10 +194,11 @@ def baseline(
                AND embedding_model IS NOT DISTINCT FROM %s
                AND judge_name IS NOT DISTINCT FROM %s
                AND top_k IS NOT DISTINCT FROM %s
+               AND llm_name IS NOT DISTINCT FROM %s
              ORDER BY created_at DESC
              LIMIT 20
             """,
-            (exclude, exclude, emb, judge_name, top_k),
+            (exclude, exclude, emb, judge_name, top_k, llm_name),
         ).fetchall()
     for rid, size, metrics, created, k in rows:
         if size and metrics and any(metrics.get(m) is not None for m in GATED_METRICS):
@@ -392,6 +401,42 @@ def compare(report: dict, base: dict | None, config: dict, *, explicit_base: boo
     }
 
 
+def _config_hint() -> str:
+    """没有同口径基线时，把「为什么没有」说清楚。
+
+    `first_release` 的措辞是「库里没有基线」。这句话**字面没错但会误导**：
+    换编码器 / 换判定开关 / 抬窗口 / 切生成侧 的那一天，库里明明有二十份报告，
+    只是没有一份跟当前口径相同。两者的处置完全不同 ——
+    真正的首次发布该放行，换了尺子该去「先发一版建立新基线」并知道
+    新旧分数不可比。混成一句话，读的人只会觉得「统计坏了」。
+
+    四条口径维度（emb / judge / k / llm）都是「会改变指标数值」的东西，
+    任何一个变了，旧报告的分数就不再是同一把尺子量出来的。
+    """
+    emb = get_embedder().name
+    judge_name = jg.identity()
+    llm_name = llm.provider_name()
+    with lx.pg_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT eval_report_id, embedding_model, judge_name, top_k, llm_name
+              FROM ops.eval_report WHERE passed
+             ORDER BY created_at DESC LIMIT 3
+            """
+        ).fetchall()
+    if not rows:
+        return ""
+    shown = "；".join(
+        f"{r[0]}（emb={r[1]} judge={r[2] or '关'} k={r[3]} llm={r[4]}）" for r in rows
+    )
+    return (
+        f"   当前口径：emb={emb} judge={judge_name or '关'} llm={llm_name}\n"
+        f"   库里最近的 passed 报告：{shown}\n"
+        "   → 上面至少有一项跟当前不同，所以**不是首次发布，是换了尺子**。\n"
+        "   新旧分数不可比；先发一版建立新口径的基线，之后的比较才有意义。"
+    )
+
+
 def gate(report: dict, config: dict | None = None, exclude: str | None = None) -> dict:
     """一步到位：读配置 → 取基线 → 比。`report` 是 `evaluate.run()` 的返回值。"""
     cfg = config or load_config()
@@ -399,6 +444,9 @@ def gate(report: dict, config: dict | None = None, exclude: str | None = None) -
                     top_k=report.get("top_k"))
     out = compare(report, base, cfg)
     out["report"] = report.get("label") or report.get("eval_report_id") or "?"
+    if base is None:
+        # 只在「没有同口径基线」时查，正常比较一次库都不碰。
+        out["config_hint"] = _config_hint()
     return out
 
 
@@ -437,6 +485,9 @@ def render(out: dict) -> str:
     if out.get("reason") == "first_release":
         lines.append("   ⚠ 首次发布：库里没有基线可比，**只判了绝对下限，没有比跌幅**。")
         lines.append("   这张表要读成「够格当第一版」，不是「没有退化」。")
+        if out.get("config_hint"):
+            lines.append("")
+            lines.append(out["config_hint"])
         lines.append("")
         lines.append(f"{'指标':22s} {'本次':>8s} {'阈值':>8s}  结论")
         for name, row in out["metrics"].items():

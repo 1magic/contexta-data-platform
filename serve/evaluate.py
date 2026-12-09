@@ -149,6 +149,10 @@ class CaseOutcome:
     refused: bool = False
     elapsed_ms: float = 0.0
     note: str = ""
+    # 答案是谁生成的（`mock` / `deepseek`）。逐条记而不是全局记一次，
+    # 是因为「同一份报告里混了两种 provider」必须看得出来 —— 那意味着
+    # 跑到一半配置变了，这份报告的 citation_accuracy 没有意义。
+    provider: str = ""
 
 
 # ------------------------------------------------------------------ 读与校验
@@ -376,6 +380,7 @@ def run(
                 cited_ids=[c.get("evidence_id", "") for c in d.get("citations") or []],
                 refused=bool(d.get("refused")),
                 elapsed_ms=float(d.get("elapsed_ms") or 0.0),
+                provider=str(d.get("provider") or ""),
             )
         )
 
@@ -449,10 +454,29 @@ def summarize(
             if o.verdict == "refused_ok" or (o.verdict == "hit" and not o.refused):
                 slot["ok"] += 1
 
+    # ── 生成侧 provider（2026-12-09 加）────────────────────────────────
+    # `citation_accuracy` 是**生成侧**的指标：mock 的答案由程序拼装，必然覆盖
+    # 全部证据，引用正确率天生接近满分；真模型只引用它实际用到的那几条。
+    # 同一个指标名在两种 provider 下不是同一个量，理由和 embedding_model /
+    # judge_name 完全一样（0017 / 0018 / 0019 是同一个坑挖了三次）。
+    #
+    # 被拒答的条目不会构造 provider（拒答在生成之前），所以它们的 provider 是空串；
+    # 只从非空的里面取，否则「全部拒答」会被记成一个叫 "" 的 provider。
+    providers = {o.provider for o in outcomes if o.provider}
+    if len(providers) > 1:
+        # 混跑**不能**记成其中一个：记成 "deepseek" 会让一份半 mock 的报告
+        # 冒充真模型基线，下次拿它比就会凭空「退步」或「进步」。
+        llm_name: str | None = "mixed:" + "+".join(sorted(providers))
+    elif providers:
+        llm_name = next(iter(providers))
+    else:
+        llm_name = None
+
     return {
         "label": label or f"{mode}@{top_k}",
         "mode": mode,
         "top_k": top_k,
+        "llm_name": llm_name,
         "source": source,
         # 切分必须进报告。否则「hybrid 41 条 0.697」和「hybrid 15 条 0.60」
         # 并排放在一起时，看不出分母不是同一批题 —— 而两张表的列头一模一样。
@@ -502,11 +526,15 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
     # 判定开关同理（见 migrations/0018）：关着的时候 refusal 的上限就是检索层的
     # 37.5%，开着是 100%。两种配置下的同一个指标名**不是同一个量**，
     # 不记下来，门禁会把「额外保险没上班」报成「退步 62 个点」。
-    judge_name = jg.provider_name()
+    judge_name = jg.identity()
     # 窗口大小同理（见 migrations/0019）：`top_k_hit_rate` 的定义里带着 k ——
     # 「锚点在 top-k 里算命中」。k=5 和 k=10 实测是 81.8% 和 100.0%，
     # 不是同一个量。不记下来，抬 k 的那天门禁会把「换了尺子」报成「涨了 18 点」。
     top_k = report.get("top_k")
+    # 生成侧 provider 同理（见 migrations/0021）：`citation_accuracy` 是生成侧指标，
+    # mock 自己拼答案、必然覆盖全部证据，真模型只引用它用到的几条。
+    # **这一列不加，切真模型那天门禁会把「换了尺子」报成「引用准确率退步」。**
+    llm_name = report.get("llm_name")
     # 默认通过标准：三个指标都算得出来且 top-k 命中率非空。
     # **不设「必须 ≥ 某个数」—— 那个阈值要等有真实语料和真模型之后再定，
     # 现在拍一个数只会变成一个随缘的红绿灯。**
@@ -518,8 +546,8 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
             """
             INSERT INTO ops.eval_report
                 (eval_report_id, golden_set_size, metrics, passed, note, split,
-                 embedding_model, judge_name, top_k)
-            VALUES (%s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s)
+                 embedding_model, judge_name, top_k, llm_name)
+            VALUES (%s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (eval_report_id) DO UPDATE
                SET golden_set_size = EXCLUDED.golden_set_size,
                    metrics = EXCLUDED.metrics,
@@ -528,7 +556,8 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
                    split = EXCLUDED.split,
                    embedding_model = EXCLUDED.embedding_model,
                    judge_name = EXCLUDED.judge_name,
-                   top_k = EXCLUDED.top_k
+                   top_k = EXCLUDED.top_k,
+                   llm_name = EXCLUDED.llm_name
             """,
             (
                 eid,
@@ -540,6 +569,7 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
                 emb_name,
                 judge_name,
                 top_k,
+                llm_name,
             ),
         )
         conn.commit()
@@ -551,6 +581,7 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
         "embedding_model": emb_name,
         "judge_name": judge_name,
         "top_k": top_k,
+        "llm_name": llm_name,
     }
 
 
