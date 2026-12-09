@@ -339,8 +339,14 @@ def main() -> int:
             ).fetchone()
             check("报告真的在库里", row is not None)
             if row:
-                check("metrics 是 JSON 且含三个已算出的指标",
-                      isinstance(row[2], dict) and "top_k_hit_rate" in row[2], str(row[2])[:120])
+                # 断言跟着 schema 走，不写死指标个数 —— 写死「三个」的那天，
+                # 加第四个指标会让这条红在「名字过时」上，而它本该验的是
+                # 「算出来的指标真的落库了」。
+                want = [k for k in ("top_k_hit_rate", "citation_accuracy",
+                                    "refusal_accuracy", "false_refusal_rate")]
+                check(f"metrics 是 JSON 且含已算出的指标（{len(want)} 个）",
+                      isinstance(row[2], dict) and all(k in row[2] for k in want),
+                      str(row[2])[:160])
 
             # 真能当 manifest 的评测证据用（B15 那条校验）
             try:

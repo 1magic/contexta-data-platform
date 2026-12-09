@@ -54,9 +54,11 @@ from serve.embedding import get_embedder  # noqa: E402
 
 DEFAULT_GATE = DATA_MODEL / "evals" / "gate.yaml"
 
-# 三个现在算得出来的指标。另外三个（p95 / 成本 / 覆盖率）等真模型和真流量 ——
+# 四个现在算得出来的指标。另外三个（p95 / 成本 / 覆盖率）等真模型和真流量 ——
 # 它们**不在门禁里**：一个分母都不稳定的指标进不了门禁，进去只会变成随机红绿灯。
-GATED_METRICS = ("top_k_hit_rate", "citation_accuracy", "refusal_accuracy")
+GATED_METRICS = (
+    "top_k_hit_rate", "citation_accuracy", "refusal_accuracy", "false_refusal_rate",
+)
 
 # 核心指标：它不可比时，整份结论就不能是 pass。
 #
@@ -67,9 +69,29 @@ GATED_METRICS = ("top_k_hit_rate", "citation_accuracy", "refusal_accuracy")
 # 判据是「这个指标缺了，结论还成立吗」。top_k_hit_rate 缺了，结论不成立。
 REQUIRED_FOR_VERDICT = ("top_k_hit_rate",)
 
-# 「跌」的方向：这三个都是越高越好。将来如果有「越低越好」的指标（延迟就是），
-# 要在这里登记方向，而不是在比较函数里写 if metric == "..."。
-HIGHER_IS_BETTER = {"top_k_hit_rate": True, "citation_accuracy": True, "refusal_accuracy": True}
+# 「跌」的方向。将来如果有「越低越好」的指标（延迟就是），在这里登记，
+# 而不是在比较函数里写 if metric == "..."。
+#
+# ⚠️ 这张表曾经是**装饰**：2026-12-09 之前它被定义了但没有任何代码读它，
+# 比较逻辑里写死的是 `drop = was - now`（越高越好）。也就是说「登记一个方向」
+# 和「让方向生效」当时是两件事，而只有前者被做完了 —— 表在、注释在、
+# 行为没有。直到加 `false_refusal_rate`（越低越好）时才发现。
+# **一张没人读的登记表比没有这张表更坏：它让人以为改方向只要加一行。**
+HIGHER_IS_BETTER = {
+    "top_k_hit_rate": True,
+    "citation_accuracy": True,
+    "refusal_accuracy": True,
+    "false_refusal_rate": False,   # 越低越好：误拒是纯粹的损失
+}
+
+# 配置字段名跟着方向走。**字段名就是方向** —— `min_value` 出现在一个「越低越好」
+# 的指标下面，读配置的人一定会把它当下限，而它其实是上限。错位一次，
+# 后面就没人敢改那行配置了（改了不知道会往哪边动）。
+LIMIT_KEYS = {
+    name: (("max_drop", "min_value") if higher else ("max_rise", "max_value"))
+    for name, higher in HIGHER_IS_BETTER.items()
+}
+_ALL_LIMIT_KEYS = ("max_drop", "min_value", "max_rise", "max_value")
 
 
 class GateConfigError(Exception):
@@ -91,9 +113,22 @@ def load_config(path: str | Path | None = None) -> dict:
     for name, spec in metrics.items():
         if name not in GATED_METRICS:
             raise GateConfigError(f"{p}: 未知指标 {name!r}（可选：{', '.join(GATED_METRICS)}）")
-        for key in ("max_drop", "min_value"):
+        need = LIMIT_KEYS[name]
+        for key in need:
             if key not in spec:
-                raise GateConfigError(f"{p}: {name} 缺 {key}。两个都要 —— 只看跌幅会放过低分，只看下限会放过跳水")
+                raise GateConfigError(
+                    f"{p}: {name} 缺 {key}。两个都要 —— 只看幅度会放过低分，只看阈值会放过跳水"
+                )
+        # 反向字段出现 → 报错，不静默忽略。
+        # 具体场景：有人给 false_refusal_rate 写 `min_value: 0.10`（想表达「不超过 10%」），
+        # 而 min_value 在越高越好的指标里是**下限**。静默忽略的后果是那行配置看起来
+        # 设了阈值、实际一点作用都没有 —— 又一张装饰。
+        wrong = [k for k in _ALL_LIMIT_KEYS if k in spec and k not in need]
+        if wrong:
+            raise GateConfigError(
+                f"{p}: {name} 是{'越高越好' if HIGHER_IS_BETTER[name] else '越低越好'}，"
+                f"该用 {need}，不该出现 {wrong}。字段名就是方向，混着写读的人一定会理解反。"
+            )
     return raw
 
 
@@ -163,7 +198,7 @@ def baseline(
     return None
 
 
-def _min_value(spec: dict) -> float:
+def _min_value(name: str, spec: dict) -> float:
     """这条指标的下限。**判定开着和关着是两个数**，因为它们不是同一个量。
 
     `refusal_accuracy` 在判定关着时的天花板就是检索层的 0.375（8 条无答案题的
@@ -179,9 +214,33 @@ def _min_value(spec: dict) -> float:
           min_value_judged: 0.80    # 判定开
     没配 `min_value_judged` 就退回 `min_value`，老配置照旧能用。
     """
-    if jg.provider_name():
-        return float(spec.get("min_value_judged", spec.get("min_value", 0.0)))
-    return float(spec.get("min_value", 0.0))
+    # 双值逻辑只属于 refusal_accuracy：它是唯一一个「天花板随判定开关变化」的指标。
+    # 别的指标就算被误配了 `min_value_judged` 也不该跟着跳 —— 那会让
+    # 「判定开/关」这个开关顺带改变检索类指标的及格线，两件事纠缠在一起。
+    if name == "refusal_accuracy" and jg.provider_name():
+        return float(spec.get("min_value_judged", spec["min_value"]))
+    return float(spec["min_value"])
+
+
+def _limits(name: str, spec: dict) -> tuple[float, float]:
+    """返回 (允许恶化的幅度, 及格阈值)。**两个数的方向都跟着指标走。**
+
+    higher-better：(max_drop, min_value) —— 跌超 max_drop 挂，跌破 min_value 也挂
+    lower-better ：(max_rise, max_value) —— 涨超 max_rise 挂，涨过 max_value 也挂
+
+    字段缺失时**抛**，不用 0.0 / 1.0 兜底。`load_config` 已经校验过一遍，但
+    `compare()` 是公开函数：测试夹具、将来的调用方都能绕过它。静默默认的后果
+    很具体 —— `max_rise` 缺了取 0.0 意味着「一点都不许涨」（红灯），
+    `max_value` 缺了取 1.0 意味着「涨到 100% 都行」（绿灯）。
+    **同一个缺失，两种兜底，一个假红一个假绿**，而配置看起来只是少了一行。
+    """
+    need = LIMIT_KEYS.get(name, ("max_drop", "min_value"))
+    missing = [k for k in need if k not in spec]
+    if missing:
+        raise GateConfigError(f"{name} 的阈值缺 {missing}（该有 {list(need)}）")
+    if HIGHER_IS_BETTER.get(name, True):
+        return float(spec["max_drop"]), _min_value(name, spec)
+    return float(spec["max_rise"]), float(spec["max_value"])
 
 
 def compare(report: dict, base: dict | None, config: dict, *, explicit_base: bool = False) -> dict:
@@ -231,14 +290,20 @@ def compare(report: dict, base: dict | None, config: dict, *, explicit_base: boo
                 first_rows[name] = {"status": "insufficient_evidence", "now": None, "was": None}
                 continue
             first_compared += 1
-            min_value = _min_value(spec)
-            status = "fail" if now < min_value - 1e-9 else "ok"
-            if status == "fail":
+            higher = HIGHER_IS_BETTER.get(name, True)
+            _allowed, limit = _limits(name, spec)
+            # 首次发布只判绝对阈值。方向同样跟着指标走：
+            # 越高越好的「跌破下限」挂，越低越好的「涨过上限」挂。
+            bad = (now < limit - 1e-9) if higher else (now > limit + 1e-9)
+            status = "fail" if bad else "ok"
+            if bad:
                 first_failures.append(
-                    f"{name} = {now:.1%} < 下限 {min_value:.1%}（首次发布，无基线可比跌幅）")
+                    f"{name} = {now:.1%} {'<' if higher else '>'} "
+                    f"{'下限' if higher else '上限'} {limit:.1%}（首次发布，无基线可比幅度）"
+                )
             first_rows[name] = {
                 "status": status, "now": now, "was": None,
-                "min_value": min_value, "first_release": True,
+                "limit": limit, "higher_is_better": higher, "first_release": True,
             }
         if first_compared == 0:
             return {
@@ -269,21 +334,29 @@ def compare(report: dict, base: dict | None, config: dict, *, explicit_base: boo
             rows[name] = {"status": "insufficient_evidence", "now": now, "was": was}
             continue
         compared += 1
-        drop = was - now
-        max_drop = float(spec.get("max_drop", 0.0))
-        min_value = _min_value(spec)
+        higher = HIGHER_IS_BETTER.get(name, True)
+        allowed, limit = _limits(name, spec)
+        # 「恶化幅度」：越高越好的看跌，越低越好的看涨。
+        # 这是 `HIGHER_IS_BETTER` 第一次真的被比较逻辑读 —— 之前它被定义、
+        # 被注释、被信任，但没人读它（见那张表上方的注）。
+        worsen = (was - now) if higher else (now - was)
         status = "ok"
-        if drop > max_drop + 1e-9:
+        if worsen > allowed + 1e-9:
             status = "fail"
-            failures.append(f"{name} 跌 {drop:.1%} > 允许 {max_drop:.1%}")
-        elif now < min_value - 1e-9:
-            # 「跌得不多但本来就很低」也要拦。只看跌幅的门禁在连续小幅下滑时全绿，
+            failures.append(
+                f"{name} {'跌' if higher else '涨'} {worsen:.1%} > 允许 {allowed:.1%}"
+            )
+        elif (now < limit - 1e-9) if higher else (now > limit + 1e-9):
+            # 「恶化得不多但本来就不及格」也要拦。只看幅度的门禁在连续小幅下滑时全绿，
             # 而那正是最常见的退化方式 —— 没有哪一天特别糟，只是每天差一点。
             status = "fail"
-            failures.append(f"{name} = {now:.1%} < 下限 {min_value:.1%}")
+            failures.append(
+                f"{name} = {now:.1%} {'<' if higher else '>'} "
+                f"{'下限' if higher else '上限'} {limit:.1%}"
+            )
         rows[name] = {
-            "status": status, "now": now, "was": was, "drop": round(drop, 4),
-            "max_drop": max_drop, "min_value": min_value,
+            "status": status, "now": now, "was": was, "worsen": round(worsen, 4),
+            "allowed": allowed, "limit": limit, "higher_is_better": higher,
         }
 
     if compared == 0:
@@ -329,6 +402,12 @@ def gate(report: dict, config: dict | None = None, exclude: str | None = None) -
     return out
 
 
+def _label(name: str, row: dict) -> str:
+    """指标名后面标方向箭头。越低越好的加 ↓ —— 不标的话人会默认所有指标
+    都是越高越好，然后对着 6.1% 的误拒率想「才 6 个点，还行」。"""
+    return name if row.get("higher_is_better", True) else f"{name} ↓"
+
+
 def render(out: dict) -> str:
     """压成一张人能一眼看完的表。"""
     lines = []
@@ -359,13 +438,15 @@ def render(out: dict) -> str:
         lines.append("   ⚠ 首次发布：库里没有基线可比，**只判了绝对下限，没有比跌幅**。")
         lines.append("   这张表要读成「够格当第一版」，不是「没有退化」。")
         lines.append("")
-        lines.append(f"{'指标':22s} {'本次':>8s} {'下限':>8s}  结论")
+        lines.append(f"{'指标':22s} {'本次':>8s} {'阈值':>8s}  结论")
         for name, row in out["metrics"].items():
             if row["status"] == "insufficient_evidence":
                 lines.append(f"{name:22s} {'—':>8s} {'—':>8s}  算不出来")
                 continue
             mark = "  ✗" if row["status"] == "fail" else "  ✓"
-            lines.append(f"{name:22s} {row['now']:>8.1%} {row['min_value']:>8.1%}{mark}")
+            lines.append(
+                f"{_label(name, row):22s} {row['now']:>8.1%} {row['limit']:>8.1%}{mark}"
+            )
         lines.append("")
         if out["verdict"] == "pass":
             lines.append("够格当第一版：没有指标低于绝对下限。")
@@ -375,14 +456,19 @@ def render(out: dict) -> str:
                 lines.append(f"  · {f}")
         return "\n".join(lines)
 
-    lines.append(f"{'指标':22s} {'本次':>8s} {'基线':>8s} {'变化':>8s}  结论")
+    lines.append(f"{'指标':22s} {'本次':>8s} {'基线':>8s} {'恶化':>8s}  结论")
     for name, row in out["metrics"].items():
         if row["status"] == "insufficient_evidence":
             lines.append(f"{name:22s} {'—':>8s} {'—':>8s} {'—':>8s}  无数据")
             continue
         mark = "  ✗" if row["status"] == "fail" else "  ✓"
+        # 「恶化」列统一成**正数 = 变差**，不再叫「变化」。原来那列是
+        # `was - now`（跌了显示正数），只对「越高越好」的指标成立；
+        # 混进一个越低越好的指标之后，同一个 +6.1% 会在一行表示「变差」、
+        # 在另一行表示「变好」—— 一列两个方向，读的人只能靠猜。
         lines.append(
-            f"{name:22s} {row['now']:>8.1%} {row['was']:>8.1%} {row['drop']:>+8.1%}{mark}"
+            f"{_label(name, row):22s} {row['now']:>8.1%} {row['was']:>8.1%}"
+            f" {row['worsen']:>+8.1%}{mark}"
         )
     lines.append("")
     if out["verdict"] == "pass":

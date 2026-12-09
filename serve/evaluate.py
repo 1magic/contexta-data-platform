@@ -100,12 +100,13 @@ KINDS = ("error_code", "procedure", "policy", "multi_hop", "no_answer")
 # 现在仍然可跑（用来对比「同一批题上，切之前和切之后的数是不是同一个」）。
 SPLITS = ("full", "dev", "holdout")
 
-# 六个指标的位置。前三个现在填得出来，后三个等真模型 / 真实语料。
+# 指标的位置。前四个现在填得出来，后三个等真模型 / 真实语料。
 # **留空比编一个数好**：一个恒为 0 的延迟指标会让人以为「很快」。
 _METRIC_SCHEMA = {
     "top_k_hit_rate": None,      # ← 现在能算
     "citation_accuracy": None,   # ← 现在能算
     "refusal_accuracy": None,    # ← 现在能算
+    "false_refusal_rate": None,  # ← 现在能算（越低越好，2026-12-09 加）
     "p95_latency_ms": None,      # 等真实模型
     "cost_per_1k_queries": None,  # 等真实模型
     "coverage_rate": None,       # 等真实语料
@@ -414,6 +415,22 @@ def summarize(
             if hit_outs
             else None
         )
+        # ── 误拒率（坑 99，2026-12-09 加）────────────────────────────────
+        # 分母：**有答案且检索命中了**的题。分母这样选是全部意义所在 ——
+        #   没命中的题被拒是**对的**（证据确实没捞到），算进来就成了
+        #   「检索越差、误拒率越低」，方向反了。
+        #
+        # 为什么必须有这条：在这之前，「命中 + 被判定器拒掉」这个状态在报告里
+        # **不存在**。`refusal_accuracy` 的分母只有无答案题，`by_kind.ok` 只看
+        # verdict，于是 m-101 / m-102（证据捞到了、却判 false 拒答）在报告上
+        # 表现为「命中率 100% + 拒答准确率 100%」两个满分，而用户拿到的是
+        # 「答不出来」。**两个满分掩盖两次误拒**，而且这盏灯坏着的时候，
+        # 将来任何一次判定器变严都会静默发生。
+        metrics["false_refusal_rate"] = (
+            round(sum(1 for o in hit_outs if o.refused) / len(hit_outs), 4)
+            if hit_outs
+            else None
+        )
     if no_answer:
         metrics["refusal_accuracy"] = round(
             sum(1 for o in no_answer if o.verdict == "refused_ok") / len(no_answer), 4
@@ -425,7 +442,11 @@ def summarize(
         slot["n"] += 1
         if o.case.labeled:
             slot["labeled"] += 1
-            if o.verdict in ("hit", "refused_ok"):
+            # 「命中」不等于「答对」：命中后被判定器拒掉，用户看到的是「答不出来」。
+            # 原来这里只判 `verdict in ("hit", "refused_ok")`，于是 by_kind 在
+            # m-101 / m-102 上显示 multi_hop 6/6 全对，而实际有两条一个引用都没给出去。
+            # **报告里不存在的状态，会被就近算进好的一格里** —— 坑 99 的另一半。
+            if o.verdict == "refused_ok" or (o.verdict == "hit" and not o.refused):
                 slot["ok"] += 1
 
     return {
@@ -597,13 +618,17 @@ def main() -> int:  # pragma: no cover - CLI
                 reports[m] = run(args.golden, mode=m, top_k=args.top_k,
                                  label=f"{m}@{args.split}", split=args.split)
             print(f"切分 {args.split}：{reports['hybrid']['n_cases']} 条")
-            print(f"{'模式':10s} {'top-k 命中':>10s} {'引用正确':>10s} {'拒答准确':>10s}  未标注")
+            print(
+                f"{'模式':10s} {'top-k 命中':>10s} {'引用正确':>10s}"
+                f" {'拒答准确':>10s} {'误拒率':>8s}  未标注"
+            )
             for m, r in reports.items():
                 mt = r["metrics"]
                 fmt = lambda v: "—" if v is None else f"{v:.0%}"  # noqa: E731
                 print(
                     f"{m:10s} {fmt(mt['top_k_hit_rate']):>10s} {fmt(mt['citation_accuracy']):>10s}"
-                    f" {fmt(mt['refusal_accuracy']):>10s}  {r['n_unlabeled']}/{r['n_cases']}"
+                    f" {fmt(mt['refusal_accuracy']):>10s} {fmt(mt['false_refusal_rate']):>8s}"
+                    f"  {r['n_unlabeled']}/{r['n_cases']}"
                 )
             if args.out:
                 Path(args.out).write_text(
