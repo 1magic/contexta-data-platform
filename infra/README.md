@@ -5148,8 +5148,9 @@ if row.golden_set_size <= 0: raise ManifestRefused("eval_report_empty", ...)
 **① `check_eval_evidence(conn, eval_report_id, index_release=None)`** —— 加两个判据：
 
 ```python
-if llm_name.endswith(":replay") or judge_name.endswith(":replay"):
-    raise ManifestRefused("eval_report_replayed", ...)   # 没真跑
+mode = fixture.mode_of(llm_name) or fixture.mode_of(judge_name)
+if mode:                                              # replay / record 都不行
+    raise ManifestRefused("eval_report_not_live", ...) # 不是 live 产出的
 if evaluated is None:
     raise ManifestRefused("eval_report_unversioned", ...) # 不知道评的哪批
 if evaluated != index_release:
@@ -5163,10 +5164,31 @@ if evaluated != index_release:
 代价是刚加完这一列的当天，**所有历史报告（包括当天早上那份干净的）都不能用了**，
 得重跑一次。那不是误伤，那是它说的实话。
 
-**只拒 `:replay`，不拒 `:record`。** 后者真调用了模型，只是同时把结果写进了夹具，
-数值就是那一刻的真实表现。一刀切拒掉 `:record` 会让 `RECORD=1` 这条路无法发布，
-而**说不通的规矩，结局一定是有人手工往表里 INSERT 一条假报告**。
-`m18 ⑨` 有一条反事实专门钉这个：`:record` 必须放行。
+#### 当天下午的纠正：`:record` 也不行
+
+上午我写的是「只拒 `:replay`，不拒 `:record`」，理由是后者真调用了模型、
+只是顺手写了盘。**这句话对空目录下的第一次录制成立，对增量补缺不成立。**
+
+`record` 模式下已有的键直接读盘（`embedding.py` 的
+`elif not self._refresh and fixture.exists(...)`），只有**缺的键**才真调。
+于是第二次 `RECORD=1` 的报告，数字是**混合来源**：一部分来自夹具、一部分
+来自此刻的模型，而报告里没有任何一列看得出哪条是哪种。它带着 `:record` 后缀，
+看上去像「真跑过」，实际可能九成是复读。
+
+「可第一次录制全是真跑啊」—— 对，但「这是不是第一次」取决于**跑之前夹具目录
+空不空**，那是环境状态，不是报告属性。用环境状态给报告背书，等于说
+「这台机器上跑过，所以这份报告可信」。
+
+判据收成一句话：**只有 `live` 产出的报告能当证据。** 它不是「更严」，
+是终于问对了问题 —— 名字里有没有模式后缀，是报告自己带的信息。
+`m18 ⑨` 的反事实也跟着翻过来了：`:record` 从「必须放行」改成「必须拒绝」，
+另外补一条「无后缀的能过」，否则前五条可能只是恒拒。
+
+**`mode_of()` 按「段」找，不按结尾找。** `judge_name` 是
+`provider:判据:模式`，但 12-09 上午有个版本拼成了 `provider:模式:判据`
+（`deepseek:record:combo`），库里还留着那批行。按结尾匹配会漏掉它们，
+而漏掉的方向恰好是**放行**。所以拆段比对：任何一段命中 `MODES`（`live` 除外）就算，
+`deepseek:combo` 里的 `combo` 不在 `MODES` 里，不会误判。
 
 **② 迁移 `0022`** 给 `ops.eval_report` 加 `index_release`，`publish()` 写入，
 值来自 `lx.ready_index(conn)` —— **同一个连接**里读，因为体检、发布、报告三处
@@ -5194,8 +5216,8 @@ if evaluated != index_release:
 判断标准是：**这个条件在什么情况下会红？** 如果答案是「它想防的那个场景
 在别的维度上」，那它不是严，是偏。
 
-`m18 ⑨`（6 条）+ `m19 ⑦`（2 条）把这两条钉死，包括反事实和 `:record` 放行。
-今天这两条如果没人写下来，下次换个人加第五个「尺子」列的时候，
+`m18 ⑨`（6 条）+ `m19 ⑦`（2 条）把这两条钉死，包括反事实（无后缀的必须能过）
+和「`:record` 也必须拒」。今天这两条如果没人写下来，下次换个人加第五个「尺子」列的时候，
 还会以为「隔离做完就没事了」。
 
 ---

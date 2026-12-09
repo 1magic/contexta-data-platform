@@ -57,6 +57,7 @@ for p in (str(PLATFORM), str(CTX / "data-model")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+from serve import fixture  # noqa: E402
 from serve import lexical_index as lx  # noqa: E402
 from serve.embedding import get_embedder  # noqa: E402
 
@@ -219,27 +220,44 @@ def check_eval_evidence(conn, eval_report_id: str | None, index_release: str | N
             "eval_report_empty", f"{eval_report_id} 的 golden_set_size=0（空报告不算证据）"
         )
 
-    # ── ① 回放报告不能当发布证据（2026-12-09）────────────────────────────
+    # ── ① 只有 live 报告能当发布证据（2026-12-09，17:05 收紧）──────────────
     #
-    # `:replay` 后缀表示这次评测**一次网络调用都没发**，读的是夹具文件。
-    # 它的数值确实等于录制那次（实测四个指标逐位相同），但它证明的是
-    # 「夹具对应的那次运行通过了」，不是「此刻的系统通过了」。
+    # 三个旧条件（存在 / passed / 规模>0）回答的是「评过吗、过了吗、真评了东西吗」。
+    # 发布需要的是另一个问题：「这份数是不是此刻的系统量出来的」。
     #
-    # 这个缺口是查回滚漂移时顺带发现的：`eval_gate.baseline()` 靠后缀把回放报告
-    # 和真实报告隔开（防止互相当基线），但**发布门这条路没堵** ——
-    # 上面三个条件全过。于是「回放不能当基线」成立，「回放能当发布证据」也成立。
-    # 而后者更严重：基线错了只是比错，证据错了是**发错**。
+    # `:replay` 显然不是 —— 它一次网络调用都没发，读的是夹具文件。
     #
-    # 只拒 `:replay`，不拒 `:record`：后者真调用了模型，只是同时把结果写进了夹具，
-    # 数值就是那一刻系统的真实表现。要拒它就得解释「为什么真跑出来的分数不能用」，
-    # 而那句话说不通 —— 说不通的规矩只会让人绕开 `RECORD=1` 去手工造报告。
+    # ── 为什么 `:record` 也不行（当天上午我判错了，这里纠正）──────────────
+    #
+    # 上午的理由是「它真调用了模型，只是同时把结果写进了夹具」。这句话对
+    # **空夹具目录下的第一次录制**成立，对**增量补缺**不成立：
+    # `record` 模式下已有的键直接读盘（`embedding.py` 的
+    # `elif not self._refresh and fixture.exists(...)`），只有缺的键才真调。
+    #
+    # 于是第二次 `RECORD=1` 跑出来的报告，数字是**混合来源**：一部分来自夹具、
+    # 一部分来自此刻的模型，而报告里没有任何一列看得出哪条是哪种。
+    # 它带着 `:record` 后缀，看上去像「真跑过」，实际可能九成是复读。
+    #
+    # 「可第一次录制全是真跑啊」—— 对，但「这是不是第一次录制」取决于
+    # **跑之前夹具目录是不是空的**，那是环境状态，不是报告属性。
+    # 用环境状态给报告背书，等于说「这台机器上跑过，所以这份报告可信」。
+    #
+    # 判据收成一句话：**只有 `live` 产出的报告能当证据。** 它不是「更严」，
+    # 是终于问对了问题 —— 名字里有没有后缀，是报告自己带的信息。
+    # 逃生路是现成的：`make eval REAL=1 PUB=1`，一分四十五秒，它不读也不写夹具。
     llm_name, judge_name = row[4], row[5]
-    if (llm_name or "").endswith(":replay") or (judge_name or "").endswith(":replay"):
+    modes = {
+        f"{field}={name!r}（{fixture.mode_of(name)}）"
+        for field, name in (("llm_name", llm_name), ("judge_name", judge_name))
+        if fixture.mode_of(name)
+    }
+    if modes:
         raise ManifestRefused(
-            "eval_report_replayed",
-            f"{eval_report_id} 是回放报告（llm={llm_name!r} / judge={judge_name!r}）—— "
-            f"它证明的是夹具对应的那次运行，不是此刻的系统。"
-            f"发布前用 `make eval REAL=1 PUB=1` 重跑一份",
+            "eval_report_not_live",
+            f"{eval_report_id} 不是在 live 模式下产出的：{' / '.join(sorted(modes))}。"
+            f"`replay` 读的是夹具；`record` 是增量补缺 —— 已有的键读盘、只有缺的才真调，"
+            f"所以它的数字是混合来源，名字上看不出哪条是哪种。"
+            f"发布前用 `make eval REAL=1 PUB=1` 重跑一份（不读也不写夹具）",
         )
 
     # ── ② 证据必须钉在要发布的那个批次上（迁移 0022）────────────────────

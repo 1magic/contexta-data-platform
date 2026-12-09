@@ -665,9 +665,15 @@ make release-switch REL=<新 id> BY=<你的名字>
 make checklist               # 这时才是「4 通过 / 1 待定 / 0 阻断」
 ```
 
-**为什么必须 `REAL=1`**（2026-12-09 加）：`make eval` 默认走回放，一次网络调用都不发。
-那种报告的数值和真跑逐位相同（实测四个指标一致），但它证明的是「夹具对应的那次运行
-通过了」，不是「此刻的系统通过了」。发布门会拒绝它，理由是 `eval_report_replayed`。
+**为什么必须 `REAL=1`**（2026-12-09 加，当天下午收紧）：`make eval` 默认走回放，
+一次网络调用都不发。那种报告的数值和真跑逐位相同（实测四个指标一致），
+但它证明的是「夹具对应的那次运行通过了」，不是「此刻的系统通过了」。
+
+`RECORD=1` 也不行，这一点容易想错：它**不是全真跑，是增量补缺** ——
+已有的键直接读盘，只有缺的键才真调。所以第二次 `RECORD=1` 的报告，
+数字是混合来源（一部分夹具、一部分真调），而名字上看不出哪条是哪种。
+
+发布门现在只认 `live` 产出的报告，拒绝理由是 `eval_report_not_live`。
 
 **数据前进过就必须重跑评测**。报告里记着它评的是哪个索引批次（迁移 0022），
 批次对不上会拒，理由是 `eval_report_stale`；2026-12-09 之前的报告没有这一列，
@@ -680,7 +686,7 @@ make checklist               # 这时才是「4 通过 / 1 待定 / 0 阻断」
 | `no_eval_evidence` | 没给报告 id | 跑 `make eval REAL=1 PUB=1` |
 | `eval_report_failed` | 报告 passed=false | 先修指标，别发 |
 | `eval_report_empty` | 规模为 0 的空报告 | 同上 |
-| `eval_report_replayed` | 回放报告，没真跑 | `make eval REAL=1 PUB=1` |
+| `eval_report_not_live` | 回放或增量录制，不是真跑 | `make eval REAL=1 PUB=1` |
 | `eval_report_unversioned` / `_stale` | 不知道评的哪批 / 评的不是这一批 | 重跑评测 |
 
 反过来做（先解阻断、再跑回归）的话，回归会把 `ready` 又推一次，阻断当场回来 ——

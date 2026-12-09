@@ -314,6 +314,11 @@ def main() -> int:
     #   ② 报告不记它评的是哪个索引批次 —— 于是「用 A 批次的证据发 B 批次」
     #      查不出来，`checklist` 还判「评测证据 ✓」。
     # 这一组把两条都钉死，并且**反事实必须真造一次**（不靠注释声明）。
+    #
+    # 17:05 收紧：判据从「拒绝 `:replay`」改成「只认 live」。上午我以为
+    # `:record` 是真跑了顺手写盘，所以放它过；实际 `record` 是**增量补缺**
+    # —— 已有的键读盘、只有缺的才真调，报告的数字是混合来源。
+    # 下面 `recorded` 那条从「必须放行」翻成「必须拒绝」，就是这个纠正的落点。
     with lx.pg_conn() as conn:
         replay_llm = seed_eval(conn, "replay_llm", 40, True, {"top5": 0.92},
                                index_release=cur_ready, llm_name="deepseek:replay",
@@ -332,11 +337,11 @@ def main() -> int:
 
     check(
         "回放报告（生成侧带 :replay）被拒 —— 它证明的是夹具那次，不是此刻的系统",
-        refused(rel.make_manifest, replay_llm, GOOD_REDLINES) == "eval_report_replayed",
+        refused(rel.make_manifest, replay_llm, GOOD_REDLINES) == "eval_report_not_live",
     )
     check(
         "回放报告（判定侧带 :replay）同样被拒 —— 两个字段都得看，只查一个等于没查",
-        refused(rel.make_manifest, replay_judge, GOOD_REDLINES) == "eval_report_replayed",
+        refused(rel.make_manifest, replay_judge, GOOD_REDLINES) == "eval_report_not_live",
     )
     check(
         "不知道评的是哪批（index_release=NULL）被拒 —— 「不知道」不是「没问题」",
@@ -346,15 +351,29 @@ def main() -> int:
         "评的是别的批次被拒（eval_report_stale）—— 尺子没变、对象变了",
         refused(rel.make_manifest, stale, GOOD_REDLINES) == "eval_report_stale",
     )
-    # 反事实的另一半：`:record` 必须放行。
-    # 它真调用了模型，只是同时把结果写进了夹具，数值就是那一刻的真实表现。
-    # 一刀切把 `:record` 也拒，会让 `make eval RECORD=1` 这条路无法发布 ——
-    # 而说不通的规矩，结局一定是有人手工往表里 INSERT 一条假报告。
+    # `:record` 必须拒 —— 这条上午写反了，现在翻过来。
+    #
+    # 上午的理由「它真调用了模型，只是同时写了盘」，对**空夹具目录的首次录制**
+    # 成立，对增量补缺不成立：`record` 模式下已有的键直接读盘，只有缺的才真调。
+    # 于是第二次 `RECORD=1` 的报告，数字是混合来源，而名字上看不出哪条是哪种。
+    # 「是不是首次录制」取决于跑之前目录空不空 —— 那是环境状态，不是报告属性。
     check(
-        "`:record` 不被拒（真跑了、只是顺手写了盘）",
+        "`:record` 也被拒（增量补缺 = 部分读盘，数字是混合来源）",
         refused(rel.make_manifest, recorded, GOOD_REDLINES, release_id=REL_PREFIX + "rec")
-        == "<没拒绝>",
+        == "eval_report_not_live",
     )
+    # 反事实的另一半必须还在：`live` 产出的报告能过。
+    # 没有这一条，上面五条「拒绝」都可能只是「这个函数对任何输入都拒」。
+    # 直接调 `check_eval_evidence` 而不是 `make_manifest` —— 只为验证判定，
+    # 不该顺手多插一行 manifest（测试自己制造的副作用，下一个用例会替它背锅）。
+    try:
+        with lx.pg_conn() as conn:
+            ev_live = rel.check_eval_evidence(conn, good_id, cur_ready)
+        check("反事实：无后缀（live）的报告能过 —— 否则上面五条可能只是恒拒",
+              ev_live.get("index_release") == cur_ready)
+    except rel.ManifestRefused as e:
+        check("反事实：无后缀（live）的报告能过 —— 否则上面五条可能只是恒拒",
+              False, f"{e.reason}: {e.detail}")
 
     # ── ⑧ 指针切换 ─────────────────────────────────────────────────
     print("\n⑧ 指针：发布和回滚走同一条路")

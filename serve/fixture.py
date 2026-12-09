@@ -111,6 +111,32 @@ def decorate(name: str) -> str:
     return f"{name}{suffix()}" if name else name
 
 
+def mode_of(name: str) -> str | None:
+    """反解：这个名字是哪个模式产出的。没有后缀 → None（即 `live`）。
+
+    存在的理由是**别把 `:replay` / `:record` 这两个字面量抄到别处去**。
+    发布门（`release.check_eval_evidence`）要判断「这份证据是不是真跑出来的」，
+    它得读名字；如果它在自己那儿写 `endswith(":replay")`，那么
+    `MODES` 里将来多一个模式时，两个地方会分叉 —— 而分叉的表现是
+    「新模式的报告能过发布门」，不报错。
+
+    ── 为什么按「段」找而不是按结尾找 ─────────────────────────────────
+    `judge_name` 是 `provider:判据:模式` 三段拼的，模式本来在最外层；
+    但 2026-12-09 上午有个版本拼成了 `provider:模式:判据`（`deepseek:record:combo`），
+    库里还留着那批行。按结尾匹配会漏掉它们 —— 而漏掉的方向恰好是**放行**
+    （`deepseek:record:combo` 判不出 record，于是当成 live 放过去）。
+
+    所以拆段比对：任何一段命中 `MODES`（`live` 除外）就算。
+    `deepseek:combo` 里的 `combo` 不在 `MODES` 里，不会误判。
+    """
+    if not name:
+        return None
+    for part in name.split(":"):
+        if part in MODES and part != "live":
+            return part
+    return None
+
+
 def root() -> Path:
     env = (os.environ.get("CONTEXTA_FIXTURE_DIR") or "").strip()
     if env:
