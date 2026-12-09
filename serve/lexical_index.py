@@ -117,6 +117,30 @@ def data_release() -> str:
     return nessie.head()
 
 
+def ready_index(conn) -> str | None:
+    """当前 ready 的索引批次。**这是唯一的读法。**
+
+    和上面 `data_release()` 转手给 `nessie.head()` 是同一个理由：`state = 'ready'`
+    这个条件原来散在 `rollback.py` 的两处体检和两处续接里，各写一遍 SQL。
+    两份实现的危险不是重复，是**它们会分叉** —— 一边加了 `ORDER BY built_at DESC`、
+    另一边没加（虽然 ready 全库唯一，但那是唯一约束保证的，不是查询保证的），
+    之后「体检说有版本」和「检索真的能查」就不再指同一行，而且两边都不算谎话。
+
+    返回 `None` = 一个 ready 都没有（索引还没建）。**这不是错误**：
+    「没有批次」和「批次是空的」是两件事 —— 前者该说「还没建」，
+    后者才是「建了但查不出东西」，两句话对处置完全不同。
+
+    调用方要自己传 conn：这个函数只读一行，不该替调用方决定事务边界。
+    体检类调用（`rollback.state()`）和写入类调用（`evaluate.publish()` 落证据）
+    必须共用同一个连接视图，否则「体检时看到的 ready」和「发布时记下的 ready」
+    可能不是同一行 —— 那正是 0022 这列要防的缺口本身。
+    """
+    row = conn.execute(
+        "SELECT index_release_id FROM idx.index_release WHERE state = 'ready'"
+    ).fetchone()
+    return row[0] if row else None
+
+
 def read_chunks(*, include_retired: bool = False,
                 include_test_sources: bool = False) -> list[dict]:
     """从 silver 读「有锚点的块」。锚点没解析出来的块不进索引。

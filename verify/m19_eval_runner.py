@@ -341,7 +341,8 @@ def main() -> int:
         # 连接出块即关，把 conn 泄漏到外面用就是 "the connection is closed"
         with lx.pg_conn() as conn:
             row = conn.execute(
-                "SELECT golden_set_size, passed, metrics FROM ops.eval_report WHERE eval_report_id = %s",
+                "SELECT golden_set_size, passed, metrics, index_release FROM ops.eval_report "
+                "WHERE eval_report_id = %s",
                 ("eval_verify_m19",),
             ).fetchone()
             check("报告真的在库里", row is not None)
@@ -361,6 +362,30 @@ def main() -> int:
                 check("release.check_eval_evidence() 认这份报告", True)
             except rel.ManifestRefused as e:
                 check("release.check_eval_evidence() 认这份报告", False,
+                      f"{e.reason}: {e.detail}")
+
+            # ── 0022：报告必须记住它评的是**哪一个索引批次** ──────────────
+            #
+            # 断言的是「publish 真的写了」，不是「列存在」——
+            # 列存在是迁移的事，写不写是代码的事，**两者会分叉**，
+            # 而分叉的表现是：列一直在、永远 NULL、没人发现。
+            # 加这一列之前，`checklist` 判「评测证据 ✓」而报告压根不知道评的哪批。
+            cur_ready = lx.ready_index(conn)
+            if row:
+                check(
+                    f"publish 写入了 index_release（{row[3]}）",
+                    row[3] is not None and row[3] == cur_ready,
+                    f"报告记 {row[3]!r}，当前 ready {cur_ready!r}",
+                )
+            # 而且它得能过**带批次**的那道校验 —— 不带参数调用走的是兼容路径，
+            # 只验「存在/passed/规模」；真实发布走的是带参数的那条。
+            try:
+                ev2 = rel.check_eval_evidence(conn, "eval_verify_m19", cur_ready)
+                check("带批次校验也认这份报告（发布时走的就是这条）",
+                      ev2.get("index_release") == cur_ready,
+                      str(ev2.get("index_release")))
+            except rel.ManifestRefused as e:
+                check("带批次校验也认这份报告（发布时走的就是这条）", False,
                       f"{e.reason}: {e.detail}")
 
         with lx.pg_conn() as conn:

@@ -553,12 +553,26 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
         passed = report["metrics"]["top_k_hit_rate"] is not None and labeled > 0
 
     with lx.pg_conn() as conn:
+        # 这份分数评的是**哪一个索引批次**（迁移 0022）。
+        #
+        # 前四列记的都是「用什么量」（编码器 / 判据 / 窗口 / 生成侧），
+        # 这一列记的是「量的是什么」。失效方向相反：尺子没变，对象变了 ——
+        # 2026-12-09 就是拿 `d4d4dacd` 上跑出的分数，去给 `f8a5b425` 的版本作证，
+        # 而报告里没有任何一列看得出这件事。
+        #
+        # 在**同一个连接**里读 ready，不是另起一个 —— 体检（`rollback.state()`）
+        # 和发布（`release.collect_components()`）都走 `lx.ready_index()`，
+        # 三处必须是同一行。分两次读的话，中间被 `build()` 顶掉一批，
+        # 就变成「报告记的是 A、manifest 钉的是 B」，而那正是这一列要防的东西。
+        #
+        # 取不到（没有 ready 批次）就写 NULL，不猜 —— 那时候压根没有批次可评。
+        idx_release = lx.ready_index(conn)
         conn.execute(
             """
             INSERT INTO ops.eval_report
                 (eval_report_id, golden_set_size, metrics, passed, note, split,
-                 embedding_model, judge_name, top_k, llm_name)
-            VALUES (%s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s)
+                 embedding_model, judge_name, top_k, llm_name, index_release)
+            VALUES (%s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (eval_report_id) DO UPDATE
                SET golden_set_size = EXCLUDED.golden_set_size,
                    metrics = EXCLUDED.metrics,
@@ -568,7 +582,8 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
                    embedding_model = EXCLUDED.embedding_model,
                    judge_name = EXCLUDED.judge_name,
                    top_k = EXCLUDED.top_k,
-                   llm_name = EXCLUDED.llm_name
+                   llm_name = EXCLUDED.llm_name,
+                   index_release = EXCLUDED.index_release
             """,
             (
                 eid,
@@ -581,6 +596,7 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
                 judge_name,
                 top_k,
                 llm_name,
+                idx_release,
             ),
         )
         conn.commit()

@@ -122,14 +122,31 @@ def cleanup() -> None:
         conn.commit()
 
 
-def seed_eval(conn, name: str, size: int, passed: bool, metrics: dict | None = None) -> str:
+def seed_eval(conn, name: str, size: int, passed: bool, metrics: dict | None = None,
+              *, index_release: str | None = None, llm_name: str | None = None,
+              judge_name: str | None = None) -> str:
+    """造一份假报告。
+
+    `index_release` / `llm_name` / `judge_name` 是 2026-12-09 加的可选参数（迁移 0022）——
+    因为 `check_eval_evidence()` 现在会问「这份证据为谁作证」，而**不知道**的答案
+    是「拒绝」。所以每个用例都得显式声明自己要造的是哪种报告：
+      · 什么都不传 = 一份不知道评了哪批的报告（用来验 unversioned 被拒）
+      · `llm_name="deepseek:replay"` = 回放报告（用来验 replayed 被拒）
+      · 传了当前 ready = 能过门的那份
+    默认全 `None` 而不是自动填当前 ready：**默认值会让人忘记自己造的是哪一种**，
+    而这一组测试的全部意义就是区分它们。
+    """
     eid = EVAL_PREFIX + name
     conn.execute(
-        "INSERT INTO ops.eval_report (eval_report_id, golden_set_size, metrics, passed, note) "
-        "VALUES (%s, %s, %s::jsonb, %s, %s) ON CONFLICT (eval_report_id) DO UPDATE "
+        "INSERT INTO ops.eval_report "
+        "    (eval_report_id, golden_set_size, metrics, passed, note, "
+        "     index_release, llm_name, judge_name) "
+        "VALUES (%s, %s, %s::jsonb, %s, %s, %s, %s, %s) ON CONFLICT (eval_report_id) DO UPDATE "
         "SET golden_set_size = EXCLUDED.golden_set_size, passed = EXCLUDED.passed, "
-        "    metrics = EXCLUDED.metrics",
-        (eid, size, json.dumps(metrics or {}, ensure_ascii=False), passed, "verify/m18 造"),
+        "    metrics = EXCLUDED.metrics, index_release = EXCLUDED.index_release, "
+        "    llm_name = EXCLUDED.llm_name, judge_name = EXCLUDED.judge_name",
+        (eid, size, json.dumps(metrics or {}, ensure_ascii=False), passed, "verify/m18 造",
+         index_release, llm_name, judge_name),
     )
     conn.commit()
     return eid
@@ -199,7 +216,13 @@ def main() -> int:
     # ── ⑤ 红线 ─────────────────────────────────────────────────────
     print("\n⑤ 红线：缺项 / 非正数都要拒绝")
     with lx.pg_conn() as conn:
-        good_id = seed_eval(conn, "good", 40, True, {"top5": 0.92})
+        # 这份「好报告」必须钉在**当前 ready 批次**上 —— 0022 之后，一份不知道
+        # 自己评了哪批的报告会被 `eval_report_unversioned` 拒。那是它该做的事，
+        # 不是测试要绕开的障碍：测试数据得跟着契约走。
+        cur_ready = lx.ready_index(conn)
+        good_id = seed_eval(conn, "good", 40, True, {"top5": 0.92},
+                            index_release=cur_ready, llm_name="deepseek",
+                            judge_name="deepseek:combo")
     check(
         "只给一半红线 → 拒绝（缺 refusal_rate）",
         refused(rel.make_manifest, good_id, {"error_rate": 0.02, "p95_latency_ms": 1500})
@@ -258,11 +281,18 @@ def main() -> int:
             ("0" * 40,),
         )
         conn.commit()
+        # ⑦ 用的报告必须钉在**那个假批次**上。否则它会先被 ⑨ 的
+        # `eval_report_stale` 拦下，测到的就不是「跨仓配对」了。
+        # **一条测试只该有一个失败理由** —— 两个闸叠在一起时，红了之后
+        # 第一件事是猜哪一层坏了，而猜错的代价是去修本来正确的那一半。
+        fake_ev = seed_eval(conn, "fakebatch", 40, True, {"top5": 0.92},
+                            index_release="irx_verifyfake0000001",
+                            llm_name="deepseek", judge_name="deepseek:combo")
 
     check(
         "索引钉的数据版本与当前数据不一致 → 拒绝（data_index_mismatch）",
         refused(
-            rel.make_manifest, good_id, GOOD_REDLINES, release_id=REL_PREFIX + "bad",
+            rel.make_manifest, fake_ev, GOOD_REDLINES, release_id=REL_PREFIX + "bad",
             index_release_id="irx_verifyfake0000001",
         )
         == "data_index_mismatch",
@@ -272,6 +302,57 @@ def main() -> int:
     check(
         f"反事实：对准真实的 ready 批次（{real_snapshot[:10]}）能过",
         refused(rel.make_manifest, good_id, GOOD_REDLINES, release_id=REL_PREFIX + "c")
+        == "<没拒绝>",
+    )
+
+    # ── ⑨ 证据必须为「这一批 + 这次真跑」作证 ──────────────────────
+    print("\n⑨ 证据的两个新问题：评的是哪批（对象）、有没有真跑（尺子）")
+    #
+    # 这两条是 2026-12-09 查回滚漂移时顺带发现的，当时都**不报错**：
+    #   ① 回放报告能当发布证据 —— `baseline()` 靠后缀把回放和真实隔开，
+    #      但发布门那条路没堵，三个旧条件全过；
+    #   ② 报告不记它评的是哪个索引批次 —— 于是「用 A 批次的证据发 B 批次」
+    #      查不出来，`checklist` 还判「评测证据 ✓」。
+    # 这一组把两条都钉死，并且**反事实必须真造一次**（不靠注释声明）。
+    with lx.pg_conn() as conn:
+        replay_llm = seed_eval(conn, "replay_llm", 40, True, {"top5": 0.92},
+                               index_release=cur_ready, llm_name="deepseek:replay",
+                               judge_name="deepseek:combo")
+        replay_judge = seed_eval(conn, "replay_judge", 40, True, {"top5": 0.92},
+                                 index_release=cur_ready, llm_name="deepseek",
+                                 judge_name="deepseek:combo:replay")
+        unversioned = seed_eval(conn, "unversioned", 40, True, {"top5": 0.92},
+                                llm_name="deepseek", judge_name="deepseek:combo")
+        stale = seed_eval(conn, "stale", 40, True, {"top5": 0.92},
+                          index_release="irx_verifyfake0000001",
+                          llm_name="deepseek", judge_name="deepseek:combo")
+        recorded = seed_eval(conn, "recorded", 40, True, {"top5": 0.92},
+                             index_release=cur_ready, llm_name="deepseek:record",
+                             judge_name="deepseek:record:combo")
+
+    check(
+        "回放报告（生成侧带 :replay）被拒 —— 它证明的是夹具那次，不是此刻的系统",
+        refused(rel.make_manifest, replay_llm, GOOD_REDLINES) == "eval_report_replayed",
+    )
+    check(
+        "回放报告（判定侧带 :replay）同样被拒 —— 两个字段都得看，只查一个等于没查",
+        refused(rel.make_manifest, replay_judge, GOOD_REDLINES) == "eval_report_replayed",
+    )
+    check(
+        "不知道评的是哪批（index_release=NULL）被拒 —— 「不知道」不是「没问题」",
+        refused(rel.make_manifest, unversioned, GOOD_REDLINES) == "eval_report_unversioned",
+    )
+    check(
+        "评的是别的批次被拒（eval_report_stale）—— 尺子没变、对象变了",
+        refused(rel.make_manifest, stale, GOOD_REDLINES) == "eval_report_stale",
+    )
+    # 反事实的另一半：`:record` 必须放行。
+    # 它真调用了模型，只是同时把结果写进了夹具，数值就是那一刻的真实表现。
+    # 一刀切把 `:record` 也拒，会让 `make eval RECORD=1` 这条路无法发布 ——
+    # 而说不通的规矩，结局一定是有人手工往表里 INSERT 一条假报告。
+    check(
+        "`:record` 不被拒（真跑了、只是顺手写了盘）",
+        refused(rel.make_manifest, recorded, GOOD_REDLINES, release_id=REL_PREFIX + "rec")
         == "<没拒绝>",
     )
 

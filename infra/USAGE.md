@@ -652,10 +652,36 @@ make checklist
 
 ```bash
 make verify                  # 全绿之后才发版
-make release ARGS="--eval-report <报告 id> --error-rate 0.02 --p95 1500 --refusal-rate 0.15"
+
+# ① 评测证据必须是「真跑 + 钉在当前批次」的 —— 两条都会被发布门检查
+make eval REAL=1 PUB=1       # 约 1 分 45 秒；默认的 replay 报告会被拒
+
+# ② 用上一步打印出来的报告 id（带 @split 后缀）
+make release ARGS="--eval-report eval_20261209_083243_hybrid@full \
+                   --error-rate 0.02 --p95 1500 --refusal-rate 0.15"
+
+# ③ 切指针
 make release-switch REL=<新 id> BY=<你的名字>
 make checklist               # 这时才是「4 通过 / 1 待定 / 0 阻断」
 ```
+
+**为什么必须 `REAL=1`**（2026-12-09 加）：`make eval` 默认走回放，一次网络调用都不发。
+那种报告的数值和真跑逐位相同（实测四个指标一致），但它证明的是「夹具对应的那次运行
+通过了」，不是「此刻的系统通过了」。发布门会拒绝它，理由是 `eval_report_replayed`。
+
+**数据前进过就必须重跑评测**。报告里记着它评的是哪个索引批次（迁移 0022），
+批次对不上会拒，理由是 `eval_report_stale`；2026-12-09 之前的报告没有这一列，
+一律拒，理由是 `eval_report_unversioned` —— 「不知道评的是哪批」不是「评的就是这批」。
+
+发布门现在有五种拒绝理由，各说各的事，看到哪个就知道该做什么：
+
+| 理由 | 意思 | 怎么办 |
+|---|---|---|
+| `no_eval_evidence` | 没给报告 id | 跑 `make eval REAL=1 PUB=1` |
+| `eval_report_failed` | 报告 passed=false | 先修指标，别发 |
+| `eval_report_empty` | 规模为 0 的空报告 | 同上 |
+| `eval_report_replayed` | 回放报告，没真跑 | `make eval REAL=1 PUB=1` |
+| `eval_report_unversioned` / `_stale` | 不知道评的哪批 / 评的不是这一批 | 重跑评测 |
 
 反过来做（先解阻断、再跑回归）的话，回归会把 `ready` 又推一次，阻断当场回来 ——
 2026-12-08 就这么白跑过一趟。

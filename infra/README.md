@@ -5112,6 +5112,94 @@ prompt 里含证据 → 键变 → miss。**「什么时候必须真跑」是机
 
 ---
 
+### 坑 104：三个条件都过，而它回答的不是你问的问题
+
+查回滚漂移时顺带撞上的（起因见下面「两件事的相遇」）。`check_eval_evidence()`
+当时有三个条件，写得都挺严：
+
+```python
+if not eval_report_id:      raise ManifestRefused("no_eval_evidence", ...)
+if row is None:             raise ManifestRefused("eval_report_missing", ...)
+if not row.passed:          raise ManifestRefused("eval_report_failed", ...)
+if row.golden_set_size <= 0: raise ManifestRefused("eval_report_empty", ...)
+```
+
+三个条件全过，报告就能给生产版本作证。而它们回答的都是同一个问题：
+**「评过吗、过了吗、真的评了东西吗」。**
+
+发布需要回答的是另一个问题：**「这份证据为这一批作证吗」。**
+
+两个问题差得很远，而差的那部分不报错：
+
+| 缺口 | 表现 | 为什么当时看不见 |
+|---|---|---|
+| 回放报告能当证据 | `llm_name='deepseek:replay'`，一次网络调用都没发 | `baseline()` 靠后缀把回放和真实隔开，**发布门这条路没堵** |
+| 报告不记评的哪批 | 用 `d4d4dacd` 上跑出的分数，给 `f8a5b425` 建出的版本作证 | 表里压根没有这一列，`checklist` 判「评测证据 ✓」 |
+
+**这两个缺口是同一个错误的两个面：校验在「尺子」的维度上做得越来越细
+（编码器 / 判据 / 窗口 / 生成侧四个后缀），而在「对象」的维度上一条都没有。**
+
+上一轮把回放和真实隔开，隔的是基线比较 —— 那是「别拿两种尺子互相量」。
+但发布门要的是「这份证据是不是为这个对象算的」，**换了个维度，同一套隔离不管用**。
+隔离做完之后，「回放不能当基线」成立，「回放能当发布证据」也成立，两条都真的。
+
+#### 怎么修的
+
+**① `check_eval_evidence(conn, eval_report_id, index_release=None)`** —— 加两个判据：
+
+```python
+if llm_name.endswith(":replay") or judge_name.endswith(":replay"):
+    raise ManifestRefused("eval_report_replayed", ...)   # 没真跑
+if evaluated is None:
+    raise ManifestRefused("eval_report_unversioned", ...) # 不知道评的哪批
+if evaluated != index_release:
+    raise ManifestRefused("eval_report_stale", ...)       # 评的不是这一批
+```
+
+**`NULL` 一律拒，不给「老报告放行」的例外。** 那一列的 `NULL` 语义是
+「不知道它评的是哪一批」，不是「评的是当前这批」。把「不知道」当「没问题」，
+是这个项目里反复出现过的那类错误 —— `checklist` 的「待定」不是通过、
+`gate` 的「没法比」不降级成 pass，同一个道理。
+代价是刚加完这一列的当天，**所有历史报告（包括当天早上那份干净的）都不能用了**，
+得重跑一次。那不是误伤，那是它说的实话。
+
+**只拒 `:replay`，不拒 `:record`。** 后者真调用了模型，只是同时把结果写进了夹具，
+数值就是那一刻的真实表现。一刀切拒掉 `:record` 会让 `RECORD=1` 这条路无法发布，
+而**说不通的规矩，结局一定是有人手工往表里 INSERT 一条假报告**。
+`m18 ⑨` 有一条反事实专门钉这个：`:record` 必须放行。
+
+**② 迁移 `0022`** 给 `ops.eval_report` 加 `index_release`，`publish()` 写入，
+值来自 `lx.ready_index(conn)` —— **同一个连接**里读，因为体检、发布、报告三处
+必须是同一行。原来这段 SQL 长在 `rollback.py` 的 `_ready()` 里，现在收进
+`lexical_index.ready_index()`，`rollback._ready` 变成一行转手。
+（和 `data_release()` 转手给 `nessie.head()` 是同一个理由：两份实现会分叉，
+一边改了排序另一边没改，之后「体检说有版本」和「检索真能查」就不再指同一行。）
+
+#### 修的时候踩到的一个次序问题
+
+`m18` 原来的 ⑦ 用 `good_id` 造「数据版本对不上」的跨仓配对用例。加完 ⑨ 之后，
+那条会**先被 `eval_report_stale` 拦下** —— 因为 `good_id` 钉的是当前 ready，
+而 ⑦ 要切到假批次。
+
+两个闸叠在一起时，测到的不是你想测的那个，而且红了之后第一件事是猜哪一层坏了。
+修法是给 ⑦ 单独造一份钉在假批次上的报告：**一条测试只该有一个失败理由**。
+（同理 ⑤⑥ 的 `good_id` 现在必须显式钉 `index_release=cur_ready` ——
+一份不知道评了哪批的报告会被拒，测试数据得跟着契约走，不是绕开它。）
+
+#### 教训
+
+**「校验很严」和「校验问对了问题」是两件事。** 前者会给人一种安全感，
+而这种安全感恰好掩盖后者 —— 四个条件层层递进，看起来再补一个也不会有什么不同。
+
+判断标准是：**这个条件在什么情况下会红？** 如果答案是「它想防的那个场景
+在别的维度上」，那它不是严，是偏。
+
+`m18 ⑨`（6 条）+ `m19 ⑦`（2 条）把这两条钉死，包括反事实和 `:record` 放行。
+今天这两条如果没人写下来，下次换个人加第五个「尺子」列的时候，
+还会以为「隔离做完就没事了」。
+
+---
+
 ## 目录
 
 ```
