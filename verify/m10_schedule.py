@@ -238,9 +238,55 @@ def wait_for(fn, timeout: int, interval: float = 3.0):
     return last
 
 
+# 「记状态 / 退回去」放在 `_state.py` 里，因为那件事必须能被单独验证 ——
+# 留在本文件里的话，只有某次 ingest 真产生新 commit 才会执行到，
+# 而它多数时候不产生。于是那行会一直显示 PASS，可能从来没跑过。
+# 逐段真造一次的地方是 `m33_isolation`。
+from _state import restore as _restore, snapshot as _snapshot  # noqa: E402
+
+
 def main() -> int:
+    """入口：**先记状态，跑完退回。**
+
+    拆成 `_snapshot / _run / _restore` 而不是把 try/finally 塞进 `_run`，
+    是因为 `_run` 里有五处 `return`（预检失败直接退）。那些路径还没动数据，
+    退回是空操作 —— 但「退不退」这件事只该有一处判断，散在各处早晚漏一处。
+
+    记不下状态就**不要往下跑**：拿不到起点，跑完也退不回去，
+    那还不如一开始就说「这个环境现在不适合跑这一项」。
+    """
     print("=" * 62)
     print("M10 DoD：定时调度（schedule + daemon）")
+
+    try:
+        before = _snapshot()
+    except Exception as e:  # noqa: BLE001 - PG 或 Nessie 读不到，就是不该跑
+        print(f"\n  [FATAL] 记不下跑之前的状态：{type(e).__name__}: {e}")
+        print("          这一项跑完会改生产数据，拿不到起点就不能开跑")
+        return 3
+
+    rc = 0
+    try:
+        rc = _run()
+    finally:
+        ok, detail = _restore(before)
+        check("跑完把生产状态退回跑之前（数据版本 + ready 批次）", ok, detail)
+        if not ok:
+            print(f"  ⚠ 收尾失败：{detail}")
+            print("    手工修：`make svc-rollback ROLLBACK=\"to <跑之前的 release>\"`")
+
+    failed = [r for r in results if not r[1]]
+    print("\n" + "=" * 62)
+    print(f"{len(results) - len(failed)}/{len(results)} 通过")
+    if failed:
+        print("未通过：")
+        for label, _, detail in failed:
+            print(f"  · {label}" + (f"\n    {detail}" if detail else ""))
+        return 4
+    return rc
+
+
+def _run() -> int:
 
     # ---------- ⓪ 预检 ----------
     print("\n⓪ 预检")
@@ -617,15 +663,10 @@ def main() -> int:
     leaked = {v: daemon_env[v] for v in need if v in daemon_env and "localhost" in str(daemon_env[v])}
     check("覆盖的值里没有 localhost（配错和没配同罪）", not leaked, str(leaked))
 
-    failed = [r for r in results if not r[1]]
-    print("\n" + "=" * 62)
-    print(f"{len(results) - len(failed)}/{len(results)} 通过")
-    if failed:
-        print("未通过：")
-        for label, _, detail in failed:
-            print(f"  · {label}" + (f"\n    {detail}" if detail else ""))
-        return 4
-    return 0
+    # 汇总交给 `main()`：它要等 `_restore()` 那条断言跑完才数得对。
+    # 留在这里的话，输出会是「20/20 通过」而紧接着一行「⚠ 收尾失败」——
+    # 同一个屏幕上一半说全过一半说没退回去，比多改一行代码贵得多。
+    return 4 if any(not ok for _, ok, _ in results) else 0
 
 
 if __name__ == "__main__":

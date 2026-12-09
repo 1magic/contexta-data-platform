@@ -516,6 +516,9 @@ verify-run-storage:  ## DoD：run storage 在 PG / CLI 的 run 进库 / 本地 S
 verify-schedule: dagster-home  ## DoD：定时真会跑（定义/配置不退化/心跳进 PG/tick 产生 run/asset 集合对/不改坏数据）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m10_schedule.py
 
+verify-isolation:  ## DoD：回归不改变生产状态（数据版本退得回去 / ready 翻得回去 / 收尾一致）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m33_isolation.py
+
 verify-retry-alert:  ## DoD：失败之后会怎样（重试真发生/失败产告警/成功不产/webhook 真发出/通道挂了不炸）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m11_retry_alert.py
 
@@ -546,10 +549,11 @@ VERIFY_ALL = purge-verify refresh-index verify-pg verify-raw verify-ingest verif
              verify-labelkit verify-retire verify-rollback verify-recycle verify-refgc \
              verify-split verify-judge verify-rag \
              verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state \
-             verify-run-storage verify-schedule verify-retry-alert verify-daemon
+             verify-run-storage verify-schedule verify-isolation verify-retry-alert verify-daemon
 
-verify:          ## 三十四项 DoD 都跑（含 SLOW=1 / EVAL=1 两笔慢账）
-	@$(MAKE) --no-print-directory DOD_FULL=1 $(VERIFY_ALL)
+verify:          ## 三十五项 DoD 都跑（含 SLOW=1 / EVAL=1 两笔慢账）；跑完把生产状态退回去
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/_suite.py guard -- \
+		$(MAKE) --no-print-directory DOD_FULL=1 $(VERIFY_ALL)
 
 verify-quick:    ## 日常回归：服务层十几项（跳过 dagster 四兄弟 / 全量重建 / 1 万条基准）
 	@echo "── quick：$(words $(QUICK)) 项；未跑的见上面 VERIFY_ALL 的差集（make verify 跑全量）──"
