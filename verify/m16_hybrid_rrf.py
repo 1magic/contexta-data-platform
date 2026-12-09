@@ -329,12 +329,15 @@ def group_5pt_claim() -> None:
         # rag.answer 每答一题就往 stdout 打一行 JSON 埋点 —— 41 题 × 3 路 = 123 行，
         # 会把这一节的输出冲掉。它测的是指标，不是日志，所以收进缓冲区丢掉了。
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            reports[mode] = ev.run(mode=mode, top_k=5)
+            # 不传 top_k：口径由 golden 的 scoring.top_k 决定（2026-12-09 起是 10）。
+            # 写死 5 会撞上 evaluate.run() 的「冲突即抛」—— 那个抛是故意的，
+            # 因为它防的正是「参数被接受但没生效」（infra/README 坑 95）。
+            reports[mode] = ev.run(mode=mode)
     hit = {m: (r["metrics"].get("top_k_hit_rate")) for m, r in reports.items()}
 
     n = reports["hybrid"]["n_cases"]
     unl = reports["hybrid"]["n_unlabeled"]
-    print(f"        评测集 {n} 条（未标注 {unl}）　top_k_hit_rate（k=5）")
+    print(f"        评测集 {n} 条（未标注 {unl}）　top_k_hit_rate（k={reports['hybrid']['top_k']}）")
     for m in ("lexical", "vector", "hybrid"):
         v = hit[m]
         print(f"          {m:8s} {'—' if v is None else f'{v:.3f}'}")

@@ -297,9 +297,9 @@ alert-test:      ## 告警通道自检：真发一条假告警。没配=退 2，
 ## ── 回归门（手动，不进 make verify）─────────────────────────────────
 ## 退出码是这台门禁的输出：0 过 / 1 没过 / 3 没法比。
 ## **3 和 0 必须分开** —— 并进去就等于「没比过也算绿」，而那是这一层最容易犯的错。
-gate:            ## 跑回归门：make gate [MODE=hybrid] [K=5] [BASELINE=eval_xxx] [JSON=1]
+gate:            ## 跑回归门：make gate [MODE=hybrid] [K=n 覆盖] [BASELINE=eval_xxx] [JSON=1]
 	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.eval_gate \
-		--mode $(or $(MODE),hybrid) --top-k $(or $(K),5) \
+		--mode $(or $(MODE),hybrid) $(if $(K),--top-k $(K),) \
 		$(if $(BASELINE),--baseline-id $(BASELINE),) $(if $(JSON),--json,)
 
 ## ── 台账 / 坏例（手动，不进 make verify）──────────────────────────────
@@ -356,10 +356,10 @@ prune-verify:    ## 探针批次只留最新 3 批（不会碰 serving: true 的
 ## 两者会一起变绿：把 runner 写错和把系统改坏，都可能让 verify 过而分数掉 ——
 ## 所以分数要看这张表，门槛要看 C11（回归门，还没做）。
 
-eval:            ## 跑一遍评测：make eval [GOLDEN=path] [MODE=hybrid] [K=5] [PUB=1]；CMP=1 三路对比
+eval:            ## 跑一遍评测：make eval [GOLDEN=path] [MODE=hybrid] [K=n 覆盖] [PUB=1]；CMP=1 三路对比
 	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.evaluate \
 		$(if $(GOLDEN),--golden $(GOLDEN),) \
-		--mode $(or $(MODE),hybrid) --top-k $(or $(K),5) \
+		--mode $(or $(MODE),hybrid) $(if $(K),--top-k $(K),) \
 		$(if $(CMP),--compare,) $(if $(PUB),--publish,)
 
 ## ── 标注辅助（人手那半的工具）────────────────────────────────────────

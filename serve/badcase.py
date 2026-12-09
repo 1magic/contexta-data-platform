@@ -78,7 +78,7 @@ def record(
     result: rag.AnswerResult,
     origin: str,
     mode: str = "hybrid",
-    top_k: int = 5,
+    top_k: int = 10,
     prompt_tokens: int = 0,
     completion_tokens: int = 0,
 ) -> str:
@@ -472,8 +472,14 @@ def main() -> int:  # pragma: no cover - CLI
     args = ap.parse_args()
 
     if args.cmd == "ask":
-        r = rag.answer(args.question)
-        record(args.question, r, origin=args.origin, mode="hybrid", top_k=5)
+        # 一个变量管两处：`rag.answer()` 用的 k 和 `record()` 记下的 k 必须是同一个数。
+        # 写死两个数（原来 answer 默认 5、record 也写 5）时它们恰好一致，
+        # 但 2026-12-09 把默认抬到 10 的那天，record 还是 5 —— 台账里记的窗口
+        # 和实际窗口就对不上了，而回放（`replay()`）正是按台账里那个数去重跑的，
+        # 它会复现出一个不存在的现场。
+        k = 10
+        r = rag.answer(args.question, top_k=k)
+        record(args.question, r, origin=args.origin, mode="hybrid", top_k=k)
         print(json.dumps({"trace_id": r.trace_id, "refused": r.refused,
                           "citations": len(r.citations)}, ensure_ascii=False))
     elif args.cmd == "sweep":

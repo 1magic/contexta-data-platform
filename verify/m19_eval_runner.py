@@ -183,7 +183,8 @@ def main() -> int:
         reports = {}
         for mode in ("lexical", "vector", "hybrid"):
             try:
-                reports[mode] = ev.run(mode=mode, top_k=5, label=mode)
+                # 不传 top_k：口径由 golden 的 scoring.top_k 决定（2026-12-09 起是 10）
+                reports[mode] = ev.run(mode=mode, label=mode)
             except Exception as e:  # noqa: BLE001
                 check(f"{mode} 模式跑得完", False, f"{type(e).__name__}: {e}")
                 return 4
@@ -230,12 +231,32 @@ def main() -> int:
 
         print("\n⑥ 拒答能力：门槛的直接证据（结构断言，不是模型好坏）")
         lex_ref = reports["lexical"]["metrics"]["refusal_accuracy"]
-        vec_ref = reports["vector"]["metrics"]["refusal_accuracy"]
         hyb_ref = reports["hybrid"]["metrics"]["refusal_accuracy"]
         print(
-            f"        词法 {lex_ref:.0%} ｜ 向量 {vec_ref:.0%} ｜ 融合 {hyb_ref:.0%}"
+            f"        词法 {lex_ref:.0%} ｜ 融合 {hyb_ref:.0%}"
             f"（{reports['hybrid']['by_kind'].get('no_answer', {}).get('n', 0)} 条无答案题）"
         )
+        # ⚠️ 2026-12-09 加：下面这一组必须在**关掉生成侧判定**的前提下跑。
+        #
+        # 判定器接上之后，它会独立地把无答案题拒掉。于是「开门槛 vs 关门槛」
+        # 两组都变成 1.0 —— 拉不开不是因为门槛失效，是因为**另一个机制在兜底**。
+        # 而这条断言的原意是「门槛是不是拒答能力的来源」，那就得让门槛单独上场，
+        # 否则测出来是合力，红的时候也说不清是谁坏了。
+        #
+        # 关的方式：摘掉环境变量（`judge.provider_name()` 每次调用都读它），
+        # 退出时原样放回 —— 包括「原本就没有这个变量」的情况。
+        _judge_env = os.environ.pop("CONTEXTA_JUDGE_PROVIDER", None)
+        try:
+            vec_ref = ev.run(mode="vector", label="vector@gate")["metrics"]["refusal_accuracy"]
+            vec_no_gate = ev.run(
+                mode="vector", label="vector@no-gate",
+                fusion_kwargs={"cutoffs": {"vector": -1.0}},
+            )["metrics"]["refusal_accuracy"]
+        finally:
+            if _judge_env is not None:
+                os.environ["CONTEXTA_JUDGE_PROVIDER"] = _judge_env
+        print(f"        向量 开门槛 {vec_ref:.0%} / 关门槛 {vec_no_gate:.0%}"
+              f"（判定已关，只测门槛）")
         # 这一组在 2026-12-08 改过判据，原因必须写清楚，否则以后看的人会以为
         # 是「为了让红变绿把方向反过来了」。
         #
@@ -271,12 +292,6 @@ def main() -> int:
         # 所以现在断的是**门槛本身有效**，而不是「哪条路更好」：
         # 同一路，开门槛 vs 关门槛，拒答准确率必须拉开差距。
         # 这样断在「机制」上，将来权重/默认模式怎么改都不会误伤。
-        no_gate = ev.run(
-            mode="vector", label="vector@no-gate",
-            fusion_kwargs={"cutoffs": {"vector": -1.0}},
-        )
-        vec_no_gate = no_gate["metrics"]["refusal_accuracy"]
-        print(f"        向量关掉门槛后 {vec_no_gate:.0%}（同一路，只动门槛）")
         check(
             "门槛是拒答能力的来源：向量路开门槛 vs 关门槛，拒答准确率必须拉开差距",
             vec_ref is not None and vec_no_gate is not None and vec_ref > vec_no_gate,

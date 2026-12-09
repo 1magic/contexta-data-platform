@@ -98,7 +98,7 @@ def load_config(path: str | Path | None = None) -> dict:
 
 
 def baseline(
-    exclude: str | None = None, name: str = "default"
+    exclude: str | None = None, name: str = "default", top_k: int | None = None
 ) -> dict | None:
     """取基线：最近一份**该指标非空**且 `passed` 的评测报告。
 
@@ -122,27 +122,44 @@ def baseline(
     开着是 100%。拿关着的当基线去比开着的，报「涨 62 点」；
     反过来（判定服务挂了、退回关着）报「跌 62 点」——
     而真实事件只是「额外的保险没上班」，主链路一点没坏。
+
+    **窗口大小同理（2026-12-09 加，第三个变量）：** `top_k_hit_rate` 的定义里
+    带着 k ——「锚点在 top-k 里算命中」。同一份金标集，k=5 是 81.8%，k=10 是 100.0%。
+    不按 k 过滤，抬窗口的那天门禁会报「涨 18 点」，而真实事件是「换了尺子」。
+
+    `top_k=None` 时取**当前金标集声明的 k**（`scoring.top_k` 是这套系统里 k 的
+    唯一真源），而不是「不过滤」—— 不过滤等于悄悄放弃这道保护，
+    而这道保护存在的全部理由就是消灭「拿两把尺子比」。
     """
     emb = get_embedder().name
     judge_name = jg.provider_name()
+    if top_k is None:
+        try:
+            from serve import evaluate as _ev
+
+            raw, _ = _ev.load()
+            top_k = int((raw.get("scoring") or {}).get("top_k") or 5)
+        except Exception:  # noqa: BLE001 — 读不到金标不该让门禁挂掉
+            top_k = 5
     with lx.pg_conn() as conn:
         rows = conn.execute(
             """
-            SELECT eval_report_id, golden_set_size, metrics, created_at
+            SELECT eval_report_id, golden_set_size, metrics, created_at, top_k
               FROM ops.eval_report
              WHERE passed
                AND (%s::text IS NULL OR eval_report_id <> %s)
                AND embedding_model IS NOT DISTINCT FROM %s
                AND judge_name IS NOT DISTINCT FROM %s
+               AND top_k IS NOT DISTINCT FROM %s
              ORDER BY created_at DESC
              LIMIT 20
             """,
-            (exclude, exclude, emb, judge_name),
+            (exclude, exclude, emb, judge_name, top_k),
         ).fetchall()
-    for rid, size, metrics, created in rows:
+    for rid, size, metrics, created, k in rows:
         if size and metrics and any(metrics.get(m) is not None for m in GATED_METRICS):
             return {"eval_report_id": rid, "golden_set_size": size,
-                    "metrics": metrics, "created_at": str(created)}
+                    "metrics": metrics, "created_at": str(created), "top_k": k}
     return None
 
 
@@ -305,7 +322,8 @@ def compare(report: dict, base: dict | None, config: dict, *, explicit_base: boo
 def gate(report: dict, config: dict | None = None, exclude: str | None = None) -> dict:
     """一步到位：读配置 → 取基线 → 比。`report` 是 `evaluate.run()` 的返回值。"""
     cfg = config or load_config()
-    base = baseline(exclude=exclude or report.get("eval_report_id"))
+    base = baseline(exclude=exclude or report.get("eval_report_id"),
+                    top_k=report.get("top_k"))
     out = compare(report, base, cfg)
     out["report"] = report.get("label") or report.get("eval_report_id") or "?"
     return out
@@ -384,7 +402,9 @@ def main() -> int:  # pragma: no cover - CLI
     ap = argparse.ArgumentParser(description="回归门（C11）：拿上一版的分数当基线")
     ap.add_argument("--golden", default=None, help="评测集路径")
     ap.add_argument("--mode", default="hybrid", choices=("hybrid", "lexical", "vector"))
-    ap.add_argument("--top-k", type=int, default=5)
+    # 同 evaluate.py：默认 None，让 golden 的 scoring.top_k 当唯一真源。
+    ap.add_argument("--top-k", type=int, default=None,
+                    help="覆盖评测窗口；不给则用 golden 里的 scoring.top_k")
     ap.add_argument("--config", default=None, help=f"阈值配置（默认 {DEFAULT_GATE}）")
     ap.add_argument("--baseline-id", default=None, help="指定基线报告（默认取最近一份）")
     ap.add_argument("--json", action="store_true", help="输出 JSON")
@@ -396,8 +416,19 @@ def main() -> int:  # pragma: no cover - CLI
         print(f"[配置错] {e}")
         return 2
 
-    report = ev.run(args.golden, mode=args.mode, top_k=args.top_k, label=f"{args.mode}@{args.top_k}")
-    base = baseline(exclude=None) if args.baseline_id is None else _by_id(args.baseline_id)
+    # label 交给 summarize 生成（`hybrid@10`）—— 这里不能拼 `args.top_k`，
+    # 它默认是 None，拼出来是 `hybrid@None`。
+    report = ev.run(args.golden, mode=args.mode, top_k=args.top_k, label="")
+    if args.baseline_id is None:
+        base = baseline(exclude=None, top_k=report.get("top_k"))
+    else:
+        base = _by_id(args.baseline_id)
+        # 点名基线的 k 和本次不同 → 提醒一句但不拦。拦的话「我想拿旧口径复现」
+        # 就做不到了；不提醒的话「涨了 18 点」会被当成真的进步。
+        if base is not None and base.get("top_k") != report.get("top_k"):
+            print(f"[注意] 点名基线的 top_k={base.get('top_k')}，本次是 "
+                  f"{report.get('top_k')} —— 这两个 top_k_hit_rate 不是同一个量。",
+                  file=sys.stderr)
     out = compare(report, base, cfg, explicit_base=args.baseline_id is not None)
     out["report"] = report["label"]
 

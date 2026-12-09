@@ -482,6 +482,10 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
     # 37.5%，开着是 100%。两种配置下的同一个指标名**不是同一个量**，
     # 不记下来，门禁会把「额外保险没上班」报成「退步 62 个点」。
     judge_name = jg.provider_name()
+    # 窗口大小同理（见 migrations/0019）：`top_k_hit_rate` 的定义里带着 k ——
+    # 「锚点在 top-k 里算命中」。k=5 和 k=10 实测是 81.8% 和 100.0%，
+    # 不是同一个量。不记下来，抬 k 的那天门禁会把「换了尺子」报成「涨了 18 点」。
+    top_k = report.get("top_k")
     # 默认通过标准：三个指标都算得出来且 top-k 命中率非空。
     # **不设「必须 ≥ 某个数」—— 那个阈值要等有真实语料和真模型之后再定，
     # 现在拍一个数只会变成一个随缘的红绿灯。**
@@ -493,8 +497,8 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
             """
             INSERT INTO ops.eval_report
                 (eval_report_id, golden_set_size, metrics, passed, note, split,
-                 embedding_model, judge_name)
-            VALUES (%s, %s, %s::jsonb, %s, %s, %s, %s, %s)
+                 embedding_model, judge_name, top_k)
+            VALUES (%s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (eval_report_id) DO UPDATE
                SET golden_set_size = EXCLUDED.golden_set_size,
                    metrics = EXCLUDED.metrics,
@@ -502,7 +506,8 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
                    note = EXCLUDED.note,
                    split = EXCLUDED.split,
                    embedding_model = EXCLUDED.embedding_model,
-                   judge_name = EXCLUDED.judge_name
+                   judge_name = EXCLUDED.judge_name,
+                   top_k = EXCLUDED.top_k
             """,
             (
                 eid,
@@ -513,6 +518,7 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
                 report.get("split", "full"),
                 emb_name,
                 judge_name,
+                top_k,
             ),
         )
         conn.commit()
@@ -523,6 +529,7 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
         "split": report.get("split", "full"),
         "embedding_model": emb_name,
         "judge_name": judge_name,
+        "top_k": top_k,
     }
 
 
@@ -569,7 +576,12 @@ def main() -> int:  # pragma: no cover - CLI
     ap = argparse.ArgumentParser(description="评测 runner（C5）")
     ap.add_argument("--golden", default=None, help=f"评测集路径（默认 {DEFAULT_GOLDEN}）")
     ap.add_argument("--mode", default="hybrid", choices=("hybrid", "lexical", "vector"))
-    ap.add_argument("--top-k", type=int, default=5)
+    # **默认 None，不是 5。** 评测口径的 k 属于数据集，`scoring.top_k` 是唯一真源；
+    # 这里再写一个默认值，就等于给「声明值 vs 参数值」制造了一次无意义的冲突 ——
+    # 2026-12-09 把 golden 抬到 10 的那天，默认 5 让 `make eval` 当场抛
+    # top_k_conflict（这个抛是对的，错的是给它机会抛）。
+    ap.add_argument("--top-k", type=int, default=None,
+                    help="覆盖评测窗口；不给则用 golden 里的 scoring.top_k")
     ap.add_argument("--out", default=None, help="把报告写到这个路径（JSON）")
     ap.add_argument("--label", default=None, help="报告里的标签（默认用 mode，compare 时必用）")
     ap.add_argument("--publish", action="store_true", help="同时写进 ops.eval_report")

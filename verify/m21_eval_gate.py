@@ -223,9 +223,10 @@ def main() -> int:
     check("映射表是 pass→0 / fail→1 / insufficient_evidence→3",
           codes["pass"] == 0 and codes["fail"] == 1 and codes["insufficient_evidence"] == 3)
     # 真跑一次 CLI 看 insufficient_evidence 那条走的是 3
+    # **不能传 --top-k**：口径由 golden 的 scoring.top_k 决定（2026-12-09 起是 10），
+    # 传 5 会撞上「冲突即抛」，退出码变成 4，于是这条断言测的不再是「基线不存在」。
     r2 = subprocess.run(
-        [sys.executable, "-m", "serve.eval_gate", "--top-k", "5",
-         "--baseline-id", "__nonexistent__"],
+        [sys.executable, "-m", "serve.eval_gate", "--baseline-id", "__nonexistent__"],
         cwd=str(PLATFORM), capture_output=True, text=True, timeout=300,
     )
     check("指定一个不存在的基线 → 退出码 3（不是 0，也不是 1）",
@@ -250,7 +251,8 @@ def main() -> int:
 
     # ── ⑦ 端到端：真跑 → 落库 → 取基线 → 给结论 ──────────────────────
     print("\n⑦ 端到端：真评测落库后，门禁能不能拿它当基线")
-    report = ev.run(None, mode="hybrid", top_k=5, label="gate_e2e")
+    # 不传 top_k：口径由 golden 的 scoring.top_k 决定（2026-12-09 起是 10）。
+    report = ev.run(None, mode="hybrid", label="gate_e2e")
     published = ev.publish(report, eval_report_id="eval_verify_m21", passed=True)
     check(f"报告落库（golden_set_size={published['golden_set_size']}）",
           published["eval_report_id"] == "eval_verify_m21")
@@ -300,10 +302,17 @@ def main() -> int:
 
     # 补一条正面证据：**给够了标注**，同一个门禁就该真能下结论。
     # 用构造数据而不是造标注集 —— 造标注要人看原文，而这里要验的是门禁的分支选择。
+    # 构造值必须**跟着门槛走**，不能写死 —— 门槛从 0.75 抬到 0.95 那天，
+    # 写死的 0.88 就从「高于下限、只是小跌」变成了「跌破下限」，
+    # 于是这条断言红在「测试数据过期」，而不是「门禁坏了」。
+    # 和 m30 那条写死 0.30 的门槛测试是同一个坑（2026-12-09 一起踩的）。
+    floor = float(real_cfg["metrics"]["top_k_hit_rate"]["min_value"])
+    hi = min(0.99, floor + 0.03)      # 高于下限 3 个点
+    was = min(0.99, hi + 0.01)        # 基线再高 1 个点 → 跌 1pt，在 max_drop 0.05 内
     rich = eg.compare(
-        mk({"top_k_hit_rate": 0.88, "citation_accuracy": 0.97, "refusal_accuracy": 0.95}),
+        mk({"top_k_hit_rate": hi, "citation_accuracy": 0.97, "refusal_accuracy": 0.95}),
         {"eval_report_id": "b_rich",
-         "metrics": {"top_k_hit_rate": 0.90, "citation_accuracy": 0.98, "refusal_accuracy": 0.95}},
+         "metrics": {"top_k_hit_rate": was, "citation_accuracy": 0.98, "refusal_accuracy": 0.95}},
         real_cfg,
     )
     check("核心指标有值时，同样的门禁会给出 pass/fail（证明上面那条不是永远 insufficient）",

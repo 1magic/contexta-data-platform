@@ -527,7 +527,7 @@ def _refuse(trace_id: str, reason: str, release: dict, strategy: str = "none", *
 
 def answer(
     question: str,
-    top_k: int = 5,
+    top_k: int = 10,
     provider_name: str | None = None,
     trace_id: str | None = None,
     mode: str | None = None,
