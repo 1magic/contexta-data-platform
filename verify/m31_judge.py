@@ -37,6 +37,16 @@ for p in (str(PLATFORM), str(CTX / "data-model")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+# 默认不碰外网：生成 mock、判定关掉、embedding 走夹具。
+# 这一组八项验的是「判定的结论怎么影响链路」（拒答 / 放行 / 预算 / fail-open），
+# 判定器本身已经被换成 `_Patch` 里的假 provider —— 真模型只会让断言依赖
+# 「模型今天怎么判」。但 `rag.answer()` 的**检索**那一段还是要编码问题文本，
+# 不 harden 的话每次回归都真调一次 bge-m3，而它跟本组要验的东西无关。
+# 想验真模型路径：`CONTEXTA_VERIFY_REAL_LLM=1 make verify-judge`。
+from _env import harden  # noqa: E402
+
+harden()
+
 from serve import judge as jg  # noqa: E402
 from serve import lexical_index as lx  # noqa: E402
 from serve import llm  # noqa: E402
