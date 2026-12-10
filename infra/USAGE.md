@@ -325,7 +325,9 @@ compose 里已经用 `SQLMESH__CACHE_DIR=/tmp/sqlmesh-cache` 解决。
 ⚠️ **但这一条同时也是坑，而且是很贵的那种**：`gateway` 变了 → 快照版本变 → **物理表名变**，
 非破坏性变更又不会回填 → 新物理表是**空的**，视图被指过去，生产表当场「数据不见了」。
 `--auto-apply` 不会报错，进度条照样绿。2026-12-10 实测踩到，6 张 prod 表全变 0 行。
-恢复靠 `--restate-model` 把每个模型重算一遍（旧物理表一直还在，数据没真丢）。
+**但这个「0 行」不是数据丢了**：新物理表的 `snapshots=0`、`files=0`，是一次都没被写过的空壳；
+旧物理表原地未动、数据完好。要救的是**指针**，不是数据 —— 判据看 Iceberg 的 `$snapshots` /
+`$files` 计数，别看 `COUNT(*)`。（这次实际用了 `--restate-model` 全量重算，结果对但代价不必要。）
 
 所以**切引擎之前先想清楚**：要么接受「切完必须全量 restate」，要么别切。
 `data-model/transforms/config.yaml` 里的 `model_defaults.gateway` 目前是 `trino`（已回滚），

@@ -242,9 +242,11 @@ D-04 字典 owner（读模型描述）┘
 手册那条「没有分母时门禁不会假装通过」是同一个道理——
 机制建成但从来没被真正调用，比没有机制更坏，因为它让人以为有保护。
 
-### 5.3 引擎拓扑：容器侧已就绪，Spark 计算路径**未通过验证**（2026-12-10）
+### 5.3 引擎拓扑：Spark 计算路径被 SQLMesh 适配器的 bug 挡掉（2026-12-10）
 
-原本记的是「已落地」，实测后改成「备好了但没启用」。两半分开说。
+三句话：容器能跑 Spark **成立**；用 SQLMesh 模型跑 Spark **不成立**；原因不是配置错，
+是 SQLMesh 0.236.4 的一个适配器 bug。本节推翻上一版两处说法——「数据被清空」和
+「原因待查」——都换成了实测证据。
 
 **已就绪（可信的部分）**：
 - 镜像加 JRE 17 + pyspark 3.5.10，jar 只读挂载 `/spark-cache`，compose 用
@@ -259,26 +261,73 @@ D-04 字典 owner（读模型描述）┘
   java/pyspark、jar 存在、catalog 连得上、真读一张表、**真写一张 scratch 表并提交 snapshot**。
   也就是说「Spark 在容器里读写 Iceberg」这件事本身是成立的。
 
-**未通过（卡在这）**：把 `model_defaults.gateway` 置成 `spark` 后跑
-`plan prod --auto-apply`，SQLMesh 报成功、进度条全绿，但 6 张 prod 表的行数全变 0。
-证据链：
-- 目标物理表被 `CREATE TABLE` 建出来，但**一个 Iceberg snapshot 都没有**（不是写了空数据，是压根没写）。
-- 批次执行 0.2–0.5 s，同期手工在 Spark 上跑同一段查询要 ~10 s / 156 个 stage
-  ——说明**没有真的跑过 Spark job**。
-- SQLMesh 自己的日志里只有 DDL 和状态表 INSERT，**没有面向模型表的 INSERT 语句**。
-- 渲染出来的查询是对的（无时间过滤，与模型正文一致），手工执行返回 1024 行。
-- 同一份配置回滚到 `gateway: trino` 后，用 `--restate-model` 逐个重算即恢复
-  （bronze 1024 / ticket_event 621 / doc_object 946 / doc_chunk 918 / evidence_anchor 918 / ticket_current 58）。
+**影响是什么（2026-12-10 复查修正）**
 
-**顺带挖出来的一个更贵的坑**（与 Spark 无关，任何 gateway 切换都会踩）：
-改 `gateway` 是 SQLMesh 眼里的 non-breaking 变更 → 只做 Virtual Update → **不回填**；
-但 gateway 变了快照版本也变 → 物理表名变 → 新表是空的 → 视图指过去 → 生产数据当场「消失」，
-而且**不报错**。切引擎的真实代价不是「重建视图」，是「必须全量 restate」。
+上一版写「6 张 prod 表的行数全变 0」，并据此推断数据被清空。**这个推断是错的**，
+错在把「读到 0 行」当成「数据没了」。复查证据：
+
+| 空壳表（6 个模型各一张） | snapshots | files | 行数 |
+|---|---|---|---|
+| `sqlmesh__bronze.bronze__doc_asset__1095916582` | 0 | 0 | 0 |
+| `sqlmesh__bronze.bronze__ticket_event__1053320659` | 0 | 0 | 0 |
+| `sqlmesh__silver.silver__doc_object__2330482255` | 0 | 0 | 0 |
+| `sqlmesh__silver.silver__doc_chunk__2337177128` | 0 | 0 | 0 |
+| `sqlmesh__silver.silver__evidence_anchor__706298314` | 0 | 0 | 0 |
+| `sqlmesh__silver.silver__ticket_current__1576029603` | 0 | 0 | 0 |
+
+`snapshots=0` 且 `files=0` 意味着**从来没有任何一个字节被写进去**——不是「写了又删」，
+删除会留 expiry/tombstone。表是 `CREATE TABLE` 建出来的骨架：schema 齐全、能查、返回 0 行。
+
+所以真实影响是：**快照版本变化 → 建出新表名的空壳 → 视图指过去 → 生产读到 0 行。**
+老物理表原地未动、数据完好。**坏掉的是指针，不是数据。**
+
+复查时的生产行数（视图直读）：bronze.doc_asset 1029 / ticket_event 621 /
+silver.doc_object 950 / doc_chunk 925 / evidence_anchor 925 / ticket_current 58。
+其中 4 个比事件当天（1024 / 946 / 918 / 918）多，是期间新增数据与 plan 的结果，与本节结论无关。
+
+**根因：七环，每环都跑代码验证过**
+
+1. `engine_adapter/spark.py:359` —— `_get_data_objects` 发的是
+   `SHOW TABLE EXTENDED IN {schema} LIKE '{pattern}'`。
+2. Iceberg 表是 v2 表，这条语法**直接不支持**：`AnalysisException: SHOW TABLE EXTENDED
+   is not supported for v2 tables`（Spark 3.5.10 实测）。
+3. `spark.py:369-370` —— `except Exception: return []`，异常被吞成空列表，一声不吭。
+4. `base.py:514` —— `replace_query` 里 `table_exists = get_data_object(...) is not None` 恒为 False。
+5. `spark.py:57` —— `SUPPORTS_REPLACE_TABLE = False`，没有第二条路。
+6. `base.py:554` —— `if supports_replace_table or not table_exists:` → 走 CTAS 分支。
+7. CTAS 是 `CREATE TABLE IF NOT EXISTS … AS SELECT`（`exists` 默认 True）。evaluator 的
+   `create()` 已经先建了空表，于是 Spark **跳过整个 SELECT**：实测 0.01 秒、不报错、表原封不动。
+
+`kind: FULL` 的模型全走 `replace_query`，所以全中。增量模型的首次插入
+（`is_first_insert`）同样走这条路；`INCREMENTAL_BY_TIME_RANGE` 的非首次插入不走，
+**可能**不受影响（读代码推的，未验）。
+
+**上游状态**：`~/Projects/git/sqlmesh` 的 `main` 分支 `spark.py:354-370` 与 0.236.4 完全一致，
+**没修**。这不是升级能解决的问题。
+
+**代价与一条方法论教训**
+
+事件当天用 `--restate-model` 把 6 个模型全量重算，**结果正确，但代价完全不必要**。
+当时只要查一下旧物理表还在不在，改视图指针就能恢复，成本差几个数量级。
+
+犯的错是：看到 0 行就判定「数据丢失」，没区分「数据没了」和「指针指错了」——
+在 Iceberg 上这是两件事，前者要重算，后者改个定义就回来。
+**判据应该是 `snapshots` / `files` 的计数，不是 `COUNT(*)`。**
+
+**遗留：14 张空壳表**
+
+`sqlmesh__bronze` + `sqlmesh__silver` 共 34 张物理表，其中 **14 张是 0 行空壳**
+（每个模型至少一张，`silver__doc_object` 有 7 张）。6 张与本次事件对得上，
+其余 8 张来源待查（可能是调试期反复 plan 留下）。不占数据盘（0 file），但会积累元数据，
+且**下次谁看到它们都会以为是数据**。清理策略另议。
 
 **当前状态**：`model_defaults.gateway: trino`（已回滚），Spark 网关定义保留但未启用。
-下一步要么查清 SQLMesh 0.236.4 的 Spark 写入为什么静默空转（`snapshot/evaluator.py` 的
-`_render_and_insert_snapshot` → `evaluation_strategy.insert` 这一段），要么换一条路
-（Spark 只做迁移作业、不走 SQLMesh 网关），本文件不预设结论。
+下一步三条候选（未定）：
+1. monkey-patch `_get_data_objects` 换 `spark.catalog.listTables()`，跑一次 plan 验证修复假设
+   （约 15 分钟，最省）；
+2. 落适配器补丁或给上游提 PR；
+3. 换路——Spark 只做迁移作业、不走 SQLMesh 网关。
+本文件不预设结论。
 
 **红线措辞同步收紧**：§4 的「不做多引擎」改成「不做多**写入**引擎」——
 多引擎计算本身不破坏单写者边界，真正危险的是「同一张表两个引擎写」。
