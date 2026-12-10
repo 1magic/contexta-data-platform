@@ -220,6 +220,21 @@ make verify-parse      # 失败可见 / 块数同口径 / 锚点逐字回指 / i
 make verify-anchor     # 双向覆盖 / resolved 有判别力 / locator 结构受控
 ```
 
+### 4.5 看血缘
+
+```bash
+# 表级：模型之间谁依赖谁，生成一张 HTML
+../../.venv/bin/sqlmesh -p ../../data-model/transforms dag /tmp/lineage.html
+
+# 列级：某列从上游哪张表的哪列来
+../../.venv/bin/python -c "from sqlmesh.core.context import Context; from sqlmesh.core.lineage import column_dependencies as c; x=Context(paths='../../data-model/transforms'); x.load(); print({k: sorted(v) for k, v in c(x,'silver.doc_object','current_asset_id').items()})"
+```
+
+两条都**不用 infra 起着**——只读模型定义，不查 Iceberg、不碰 state（实测把 Trino 和状态库都指到死端口，
+照样出结果）。三个坑：① `dag` 是**表级**，没有列；② 它的 JS 从 unpkg CDN 拉，断网打开是白纸，
+输出放 `/tmp`（仓里没有 `build/`，也没 ignore 它）；③ 列级只给**直接上游一跳**，多跳自己递归，
+而且改完模型**要重新 `load()`** 才看得见——同一个 Context 不 reload 会一直返回旧值，不用重启进程但要 reload。
+
 ---
 
 ## 5. 索引
