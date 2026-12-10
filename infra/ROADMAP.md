@@ -242,15 +242,21 @@ D-04 字典 owner（读模型描述）┘
 手册那条「没有分母时门禁不会假装通过」是同一个道理——
 机制建成但从来没被真正调用，比没有机制更坏，因为它让人以为有保护。
 
-### 5.3 引擎拓扑：Spark 计算路径被 SQLMesh 适配器的 bug 挡掉（2026-12-10）
+### 5.3 引擎拓扑：Spark 计算走独立作业，不进 SQLMesh 网关（2026-12-10 决策）
 
-三句话：容器能跑 Spark **成立**；用 SQLMesh 模型跑 Spark **不成立**；原因不是配置错，
-是 SQLMesh 0.236.4 的一个适配器 bug。本节推翻上一版两处说法——「数据被清空」和
-「原因待查」——都换成了实测证据。
+**决策**：给 SQLMesh 加 Spark 网关这条路**放弃**。Spark 改为**独立作业写表 + EXTERNAL 声明**，
+和 raw 层、`bronze.doc_text` 完全同一条路径——「能力决定归属」：纯 SQL 能算的交给 SQLMesh
+白拿血缘与增量，算不出来的由作业写、SQLMesh 只声明只读。
+
+三句话交代为什么：容器能跑 Spark **成立**；用 SQLMesh 模型跑 Spark **不成立**（上游一个适配器
+bug，不是配置错）；打补丁能救，但救回来的是「一个要长期跟着上游升级维护的分叉」，
+而 EXTERNAL 路径**一行补丁都不需要**，还是项目里已经跑了两层的成熟做法。
 
 **已就绪（可信的部分）**：
-- 镜像加 JRE 17 + pyspark 3.5.10，jar 只读挂载 `/spark-cache`，compose 用
-  `SQLMESH__GATEWAYS__SPARK__CONNECTION__CONFIG__*` 覆盖 3 处宿主机视角的配置。
+- 镜像加 JRE 17 + pyspark 3.5.10，jar 只读挂载 `/spark-cache`。**这套运行时全部保留**：
+  C 方案的 Spark 作业照样需要它们，只是不再由 SQLMesh 的网关配置驱动。
+- `verify/probe_spark.py` 已改成**独立探针**：不再读 `config.yaml` 的网关配置，
+  改为自带默认值 + 命令行覆盖（容器视角的地址由 `make verify-spark WHERE=container` 传入）。
 - 顺带修掉一个**本来就存在**的坑：SQLMesh 的模型定义缓存默认写项目目录的 `.cache/`，
   容器里那是只读挂载 —— 模型没变时全是缓存命中、一切正常，模型一变就 `Errno 30` 把 plan 带走。
   现在容器里 `SQLMESH__CACHE_DIR=/tmp/sqlmesh-cache`，容器 plan 恢复可用。
@@ -321,13 +327,40 @@ silver.doc_object 950 / doc_chunk 925 / evidence_anchor 925 / ticket_current 58�
 其余 8 张来源待查（可能是调试期反复 plan 留下）。不占数据盘（0 file），但会积累元数据，
 且**下次谁看到它们都会以为是数据**。清理策略另议。
 
-**当前状态**：`model_defaults.gateway: trino`（已回滚），Spark 网关定义保留但未启用。
-下一步三条候选（未定）：
-1. monkey-patch `_get_data_objects` 换 `spark.catalog.listTables()`，跑一次 plan 验证修复假设
-   （约 15 分钟，最省）；
-2. 落适配器补丁或给上游提 PR；
-3. 换路——Spark 只做迁移作业、不走 SQLMesh 网关。
-本文件不预设结论。
+**补丁方案为什么没走（记录在案，别重复评估）**
+
+根因已验证可修：只 patch `_get_data_objects` 一处，同一张空表、同一条查询，写入从
+0 行 / 0 snapshot 变成 3 行 / 1 snapshot。修法思路与上游 Databricks 适配器一致
+（`SHOW TABLES` + `SHOW VIEWS` 替代 `SHOW TABLE EXTENDED`）。但有三笔代价：
+
+1. **要长期跟着上游升级**——SQLMesh 每次动 adapter 内部接口，补丁就得重新对一遍；
+2. **有性能成本**——列对象从 1 条必失败的 SQL 变成 2 条真 SQL，实测 `get_data_object`
+   0.18s → 3.24s，而 `replace_query` 调用时不带 `safe_to_cache`，摊不掉；
+3. **上游无人在意**——`main` 分支同样未修，issue tracker 里也没人报过。
+
+C 方案下这三笔一笔都不用付。**真到了必须回网关那天，补丁实现细节见本节根因部分。**
+
+**这次落地删了什么**
+
+| 位置 | 删掉的东西 |
+|---|---|
+| `data-model/transforms/config.yaml` | 整个 `spark:` 网关（含 17 项 config 与独立 `state_connection`） |
+| `data-platform/infra/docker-compose.yml` | 5 个 `SQLMESH__GATEWAYS__SPARK__*` 覆盖，及解释它们为什么要这么写的长注释 |
+| `orchestration/run-daemon.sh` | Spark 的 state 密码桥接 |
+| `infra/Makefile` | `WITH_ENV` 里的 Spark 密码桥接 |
+
+**留了但改了用途**：`make spark-setup`（下 jar）、`verify/probe_spark.py`（改成独立探针）、
+`infra/requirements-dev.txt` 的 pyspark、`Dockerfile.daemon` 的 JRE——
+这些装/验的是「这台机器能跑 Spark」，跟「Spark 在不在 SQLMesh 网关里」无关。
+
+**一个踩到的坑**：删 `model_defaults.gateway: trino` 会触发 breaking change。
+它看着和 `default_gateway: trino` 完全冗余，但**会被写进每个模型的 metadata**
+（渲染出的 SQL 头部有一行 `gateway trino`），删掉后 SQLMesh 判定元数据变了，
+要求重建视图 + 全量重算。配置的「冗余」不一定是冗余，它可能已经是落进快照的契约的一部分。
+
+**当前状态**：单网关（trino），`make plan` 报 `No changes to plan`，
+`make verify-spark` 五段全绿。Spark 作业本身的接入（Dagster asset + `external_models.yaml`
+声明）还没开始，落地清单见 USAGE §4.6。
 
 **红线措辞同步收紧**：§4 的「不做多引擎」改成「不做多**写入**引擎」——
 多引擎计算本身不破坏单写者边界，真正危险的是「同一张表两个引擎写」。

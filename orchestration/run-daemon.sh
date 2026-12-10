@@ -77,10 +77,9 @@ if [ -f "$ENV_FILE" ]; then
         _key=${_line%%=*}
         case "$_key" in
           PWD|OLDPWD|SHLVL|_|HOME|PATH|TERM|HOSTNAME) continue ;;
-          # bash 的 export 只认合法标识符，名字里带点/横线的（SQLMesh 的 Spark 网关就有：
-          # SQLMESH__GATEWAYS__SPARK__CONNECTION__CONFIG__SPARK.SQL.CATALOG.ICEBERG.URI）
-          # 会直接报 `not a valid identifier`，在 set -e 下把整个脚本带走 ——
-          # 现象是 daemon 一起就退出、日志里刷同一条报错。
+          # bash 的 export 只认合法标识符。名字里带点或横线的（docker 的 environment
+          # 可以写，例如把 SparkConf 键直接当变量名）会报 `not a valid identifier`，
+          # 在 set -e 下把整个脚本带走 —— 现象是 daemon 一起就退出、日志里刷同一条报错。
           # 跳过它们是**安全的**：这种名字只有在 docker 的 environment 里才写得出来，
           # .env 那一侧（source 的唯一动作）根本赋不进去，所以还原它对它们本就无意义，
           # 而它们在进程环境里一直原样待着，没被谁动过。
@@ -96,10 +95,8 @@ else
 fi
 
 # state 密码桥接：.env 里叫 SQLMESH_DB_PASSWORD，SQLMesh 认的是「SQLMESH__ + 配置路径」。
-# **两个网关都要桥**：模型的计算跑在 spark 网关上，它有自己的 state_connection；
-# 只桥 trino 那个的话，Trino 侧一切正常、Spark 侧登录失败，报错长得像「state 库没建」。
+# 只有一个 trino 网关（Spark 不走网关，见 ROADMAP §5.3），所以只桥这一条。
 export SQLMESH__GATEWAYS__TRINO__STATE_CONNECTION__PASSWORD="${SQLMESH_DB_PASSWORD:-}"
-export SQLMESH__GATEWAYS__SPARK__STATE_CONNECTION__PASSWORD="${SQLMESH_DB_PASSWORD:-}"
 
 if [ -z "${DAEMON_BIN:-}" ] || [ ! -x "$DAEMON_BIN" ]; then
   echo "[FATAL] 找不到可执行的 dagster-daemon（宿主机先 make env；容器里是镜像没装全）" >&2

@@ -235,54 +235,51 @@ make verify-anchor     # 双向覆盖 / resolved 有判别力 / locator 结构�
 输出放 `/tmp`（仓里没有 `build/`，也没 ignore 它）；③ 列级只给**直接上游一跳**，多跳自己递归，
 而且改完模型**要重新 `load()`** 才看得见——同一个 Context 不 reload 会一直返回旧值，不用重启进程但要 reload。
 
-### 4.6 两个引擎：Spark 网关已备好，但**当前没启用计算**
+### 4.6 引擎：SQLMesh 只走 Trino；Spark 是独立作业
 
-现状：模型的计算仍跑 **Trino**；Spark 网关**定义好、验通了、没切**（原因在下面和 ROADMAP §5.3）。
-而 dev/mig 环境的**视图**（虚拟层）始终由 **Trino** 建 —— 这不是二选一的风格问题，是实测出来的
-不对称：Trino 严格校验 Iceberg 视图的 dialect 标签，见到 `spark` 直接拒；Spark 根本不校验这个标签。
-谁严格，谁负责建视图。配置在 `data-model/transforms/config.yaml`：
+**当前拓扑**：SQLMesh 只有一个网关（trino）。Spark **不在网关里**——它由独立作业（Dagster asset）
+执行，产出表在 `data-model/transforms/external_models.yaml` 里声明只读，和 `raw.*`、
+`bronze.doc_text` 完全同一条路径（「能力决定归属」：纯 SQL 能算的交给 SQLMesh 拿血缘，
+算不出来的由作业写、SQLMesh 只声明）。
 
-```yaml
-default_gateway: trino                 # 谁建虚拟层（只干杂活，不跑数据）
-gateway_managed_virtual_layer: false   # false = 虚拟层统一由上面那个建
-model_defaults:
-  gateway: trino                       # 谁跑模型（计算）；切 Spark 就是改这一个词 + 全量 restate
-  dialect: trino                       # SQL 方言不变，模型 SQL 不用重写
-```
+为什么不是「加个 Spark 网关」：SQLMesh 0.236.4 的 Spark 适配器在 Iceberg v2 表上写入会**静默失效**
+（建出空表、0 snapshot、plan 照样报成功）。根因与取证见 `infra/ROADMAP.md` §5.3。
 
-三个键的意思是**拆开的三件事**，「默认网关」不等于「默认引擎」：
+`config.yaml` 里三个键的现状：
 
 | 键 | 管什么 | 现在 |
 |---|---|---|
 | `default_gateway` | 谁建虚拟层、谁的连接给 CLI 兜底 | trino（建视图必须它） |
-| `model_defaults.gateway` | 模型的计算在哪个引擎上跑 | trino（**可切 spark，但见下面的警告**） |
-| `model_defaults.dialect` | 模型 SQL 按哪种方言渲染 | trino（不跟着引擎变） |
+| `model_defaults.gateway` | 模型的计算在哪个引擎上跑 | trino |
+| `model_defaults.dialect` | 模型 SQL 按哪种方言渲染 | trino |
 
-验这个环境能不能跑 Spark：
+⚠️ `model_defaults.gateway` 看着和 `default_gateway` 完全是冗余，但**不能删**：它会被写进
+每个模型的 metadata（渲染 SQL 头部有一行 `gateway trino`），删掉会判为 breaking change。
+2026-12-10 实测：删了立刻报 `Directly Modified: silver.ticket_current (Breaking)`。
 
-```bash
-make verify-spark                  # 宿主机：java/pyspark、jar、catalog、真读一张表
-make verify-spark WHERE=container  # 同一套检查组，在 dagster-daemon 容器里跑
-```
-
-**两边都要跑**。两边读同一份 `config.yaml`，但路径和地址被 compose 覆盖成了另一套 ——
-「宿主机全绿、容器全红」是这套配置最可能的失败形态，而它表现得像数据问题
-（手动 `make plan` 正常、整点 run 全红）。
-
-第一次（或换机器）先准备 jar 和 hosts：
+#### 验这个环境能不能跑 Spark 作业
 
 ```bash
-make spark-setup   # jar 下到 ~/.cache/contexta-spark/jars/，宿主机和容器共用这一份
-                   # 同时写 ~/.cache/contexta-spark/hosts（minio → 127.0.0.1，只给宿主机）
+make spark-setup                   # 第一次/换机器：下 jar + 写宿主机 hosts
+make verify-spark                  # 宿主机：五段
+make verify-spark WHERE=container  # 容器里同一套
 ```
 
-| | 宿主机 | 容器（compose 覆盖） |
+五段：java/pyspark → jar 存在 → catalog 连得上 → 真读一张表 → **真写 scratch 表并提交 snapshot**。
+最后一段才是判据：读全绿、写失败完全可能。
+
+**两边都要跑**，因为这是两套网络（宿主机得靠 hosts 文件把 minio 指到 127.0.0.1，
+容器里 minio 是真主机名）。「宿主机全绿、容器全红」是这套环境最可能的失败形态。
+
+| | 宿主机 | 容器 |
 |---|---|---|
 | jar | `~/.cache/contexta-spark/jars/` | `/spark-cache/jars/`（只读挂载，同一份文件） |
 | Nessie REST | `http://localhost:19120/iceberg/` | `http://host.docker.internal:19120/iceberg/` |
 | S3 端点 | `http://localhost:9000` | `http://minio:9000`（容器网络直接解析） |
 | hosts 覆盖 | `JAVA_TOOL_OPTIONS=-Djdk.net.hosts.file=…`（`make` 注入） | 不注入（minio 是真主机名） |
-| state 库 | `localhost:5432` | `host.docker.internal:5432` |
+
+探针是**独立脚本**，不读 `config.yaml`：默认宿主机视角，容器地址由 `make verify-spark` 传参。
+刻意如此——它验的是「这个环境」，不是「某个配置文件写得对不对」。
 
 四个坑，都踩过：
 
@@ -290,48 +287,34 @@ make spark-setup   # jar 下到 ~/.cache/contexta-spark/jars/，宿主机和容�
 和 `requirements-dev.txt` 里钉的 `pyspark 3.5.x` 是一对。单独升其中一个，症状是
 `NoClassDefFoundError` / `NoSuchMethodError`，报错里全是 Spark 内部类名，看不出是版本问题。
 
-② **不能写 `catalog: iceberg`**。SQLMesh 会调 `setCurrentCatalog`，Iceberg REST 不支持
-→ 回退成 `USE CATALOG`（Spark 4 语法）→ Spark 3.5 语法错。默认 catalog 用
-`spark.sql.defaultCatalog` 给。
-
-③ **宿主机要 hosts 覆盖**：Nessie 的 `/v1/config` 把 `s3.endpoint` 下发成 `http://minio:9000`
+② **宿主机要 hosts 覆盖**：Nessie 的 `/v1/config` 把 `s3.endpoint` 下发成 `http://minio:9000`
 （容器内主机名），宿主机解析不到，而且**客户端覆盖不掉**（`s3.endpoint` 设成 localhost 也没用）。
 做法是用 `-Djdk.net.hosts.file` 把 `minio` 指到 `127.0.0.1`：不动 `/etc/hosts`、不要 sudo。
-这个文件**只该在宿主机生效**（容器里 minio 是真的），所以它不能写进 `config.yaml`，
+这个文件**只该在宿主机生效**（容器里 minio 是真的），所以不能写进作业代码，
 而是 `make` 目标里用 `JAVA_TOOL_OPTIONS` 注入（`infra/Makefile` 的 `WITH_ENV`）——
 pyspark 的 gateway 是 `bin/spark-submit` 起的子 JVM，环境变量一路继承，一个变量就够。
 将来对象存储换成公网 DNS（OSS 等），这条自然失效，连同 `make spark-setup` 里那行一并删掉。
 
-④ **不是所有配置键都能用环境变量覆盖**。SQLMesh 合并 env 时把键名整个小写
-（`loader.load_config_from_env` 里 `key.lower()`），所以 camelCase 的键
-（`spark.driver.extraJavaOptions`、`spark.sql.defaultCatalog`）只能表达成
-`spark.driver.extrajavaoptions` —— 和 yaml 里的键对不上，**设了不报错、也不生效**。
-这就是坑③必须绕道 `JAVA_TOOL_OPTIONS` 而不是「在 compose 里覆盖掉整串」的原因。
-判据：`make verify-spark` 之外，改完 env 覆盖后**看一眼解析出来的配置**
-（`load_config_from_paths` 打印 `connection.config`），别信「我设了」。
-
-⑤ **不需要 aws-java-sdk-bundle**。Iceberg 的 `S3FileIO` 自带 shaded AWS SDK v2，
+③ **不需要 aws-java-sdk-bundle**。Iceberg 的 `S3FileIO` 自带 shaded AWS SDK v2，
 `iceberg-aws-bundle` 已经包含；`hadoop-aws` 那条路（约 290 MB）是给 `fs.s3a` 用的，走不到。
 
-⑥ **容器里改模型后 plan 会挂**（和 Spark 无关，但同一个坑面）：SQLMesh 把模型定义缓存写在
+④ **容器里改模型后 plan 会挂**（和 Spark 无关，但同一个坑面）：SQLMesh 把模型定义缓存写在
 **项目目录**的 `.cache/` 下，容器里 `/ctx` 是只读挂载 → 缓存未命中要写新条目时
 `[Errno 30] Read-only file system`，整个 plan 挂掉。**模型没变时完全正常**（全命中、不写盘），
 所以症状是「改完模型，容器里的整点 run 开始红，宿主机 `make plan` 一直是好的」。
 compose 里已经用 `SQLMESH__CACHE_DIR=/tmp/sqlmesh-cache` 解决。
 
-改网关的代价**比想象中小**：`gateway` 属于 SQLMesh 判定的 non-breaking 变更，
-`make plan` 出来是 **Virtual Update**（只重建视图、不重算数据）。
+#### 给 Spark 作业加一张表（C 方案的落地清单）
 
-⚠️ **但这一条同时也是坑，而且是很贵的那种**：`gateway` 变了 → 快照版本变 → **物理表名变**，
-非破坏性变更又不会回填 → 新物理表是**空的**，视图被指过去，生产表当场「数据不见了」。
-`--auto-apply` 不会报错，进度条照样绿。2026-12-10 实测踩到，6 张 prod 表全变 0 行。
-**但这个「0 行」不是数据丢了**：新物理表的 `snapshots=0`、`files=0`，是一次都没被写过的空壳；
-旧物理表原地未动、数据完好。要救的是**指针**，不是数据 —— 判据看 Iceberg 的 `$snapshots` /
-`$files` 计数，别看 `COUNT(*)`。（这次实际用了 `--restate-model` 全量重算，结果对但代价不必要。）
+1. **作业写表**：落到 `iceberg.<schema>.<table>`；表结构的唯一真相在 `data-model/lakehouse/*_tables.py`
+2. **声明只读**：在 `data-model/transforms/external_models.yaml` 加一段
+   （`name` + `description` + **全部 `columns`**）—— EXTERNAL 不执行查询，列类型推不出来，必须写全
+3. **下游引用**：SQLMesh 模型里 `FROM iceberg.<schema>.<table>`，血缘自动接上
+4. **编排触发**：Dagster asset 的 `compute_kind` 用 `"spark"`；下游 sqlmesh asset 照抄
+   `_make_bronze_asset` 的 `--restate-model` 写法
 
-所以**切引擎之前先想清楚**：要么接受「切完必须全量 restate」，要么别切。
-`data-model/transforms/config.yaml` 里的 `model_defaults.gateway` 目前是 `trino`（已回滚），
-Spark 网关定义留着但没启用 —— 见 `infra/ROADMAP.md` §5.3 的实测记录。
+第 4 条是 C 方案**唯一**需要人工记住的一条：**SQLMesh 看不见外部表的内容变化**，
+所以重算必须由编排层显式触发 —— 这也正是 Dagster 存在于这条链上的理由。
 
 
 ---

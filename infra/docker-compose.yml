@@ -217,35 +217,8 @@ services:
       # 指到 /tmp：缓存本来就是派生物，丢了重算即可，不需要持久化。
       SQLMESH__CACHE_DIR: /tmp/sqlmesh-cache
 
-      # ── Spark 网关（计算引擎）的容器化覆盖 ─────────────────────────────────
-      # 镜像里已经有 pyspark + JRE 17（Dockerfile.daemon），但配置里有**三样东西是宿主机
-      # 视角**，一条不覆盖就整条路径断。为什么用 env 而不是第二份 config.yaml：
-      # SQLMesh 的环境变量合并发生在**解析成 pydantic 之前**（loader.load_config_from_env
-      # → merge_dicts 深合并原始 dict），所以这里设一个键只改一个键，其余配置照旧继承。
-      #
-      # 键名里的点是有意的：SQLMesh 只按 `__` 切分，最后一段 `SPARK.JARS` 整段就是一个
-      # dict 键（config 是 Dict[str, Any]）。写成 `...__CONFIG__SPARK__JARS` 会变成
-      # config.spark.jars —— 一个谁都不认识的键，而 Spark 那侧**不会报错**，只会当没设过。
-      # 前提是键名全小写；camelCase 的键（extraJavaOptions / defaultCatalog）根本没法用
-      # env 表达（会被小写成对不上的名字）—— 这也是下面第 ④ 条存在的原因。
-      #
-      # ① jar 路径：宿主机缓存只读挂到 /spark-cache（见下面 volumes），不是 ~/.cache/…
-      SQLMESH__GATEWAYS__SPARK__CONNECTION__CONFIG__SPARK.JARS: /spark-cache/jars/iceberg-aws-bundle-1.7.1.jar,/spark-cache/jars/iceberg-spark-runtime-3.5_2.12-1.7.1.jar
-      # ② Nessie 的 Iceberg REST 地址：容器里的 localhost 是容器自己，Nessie 在宿主机上
-      SQLMESH__GATEWAYS__SPARK__CONNECTION__CONFIG__SPARK.SQL.CATALOG.ICEBERG.URI: http://host.docker.internal:19120/iceberg/
-      # ③ S3 端点：宿主机要写 localhost:9000，容器里**直接用服务名**（compose 网络里有 DNS）。
-      #    这一条反而是容器比宿主机省事的地方 —— 宿主机得靠 hosts 文件骗过 Nessie 下发的
-      #    `s3.endpoint=http://minio:9000`，容器里 `minio` 本来就能解析。
-      SQLMESH__GATEWAYS__SPARK__CONNECTION__CONFIG__SPARK.SQL.CATALOG.ICEBERG.S3.ENDPOINT: http://minio:9000
-      # ④ JVM 选项：**故意不覆盖**。宿主机那串里带 `-Djdk.net.hosts.file=<宿主机路径>`，
-      #    容器里没有那个文件、也不该有（minio 在容器里是真主机名，指到 127.0.0.1 反而错）。
-      #    想覆盖也覆盖不了：SQLMesh 合并环境变量时把键名**整个小写**，这个键是 camelCase，
-      #    只能表达成 `spark.driver.extrajavaoptions` —— 和 yaml 里的键对不上，
-      #    **设了不报错、也不生效**。所以宿主机那条 hosts 注入只能走 JAVA_TOOL_OPTIONS
-      #    （见 infra/Makefile 的 WITH_ENV），而容器里什么都不用做。
-      # ⑤ state 库地址：两个网关必须指向**同一个** state（否则 CLI 看不见 Spark 写了什么，
-      #    是软性不一致，比报错难查）。和上面 TRINO 网关那两条同源。
-      SQLMESH__GATEWAYS__SPARK__STATE_CONNECTION__HOST: host.docker.internal
+      # 注：这里**没有** Spark 网关的环境覆盖。Spark 计算不走 SQLMesh 网关（见 ROADMAP §5.3），
+      # 由独立 Dagster asset 提交作业，连接参数在作业侧自己构造。
 
       # 上面那两条 `SQLMESH__GATEWAYS__...` 只覆盖**走 SQLMesh 网关**的连接
       # （bronze / silver 的 plan+apply 就是）。而直连 Trino 的调用方读的是另外的名字，

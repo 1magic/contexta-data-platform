@@ -96,7 +96,7 @@ SPARK_JAR_BASE   := https://repo1.maven.org/maven2/org/apache/iceberg
 SPARK_JARS       := $(SPARK_CACHE_DIR)/jars/iceberg-spark-runtime-$(SPARK_SCALA)-$(ICEBERG_VERSION).jar \
                     $(SPARK_CACHE_DIR)/jars/iceberg-aws-bundle-$(ICEBERG_VERSION).jar
 
-spark-setup:     ## Spark 网关的一次性准备：下 Iceberg jar + 写宿主机 hosts 覆盖（幂等）
+spark-setup:     ## Spark 作业的一次性准备：下 Iceberg jar + 写宿主机 hosts 覆盖（幂等）
 	@mkdir -p $(SPARK_CACHE_DIR)/jars
 	@curl -fL --retry 3 -o $(SPARK_CACHE_DIR)/jars/iceberg-spark-runtime-$(SPARK_SCALA)-$(ICEBERG_VERSION).jar \
 		$(SPARK_JAR_BASE)/iceberg-spark-runtime-$(SPARK_SCALA)/$(ICEBERG_VERSION)/iceberg-spark-runtime-$(SPARK_SCALA)-$(ICEBERG_VERSION).jar
@@ -106,14 +106,16 @@ spark-setup:     ## Spark 网关的一次性准备：下 Iceberg jar + 写宿主
 	@echo "jar 就绪：$(SPARK_JARS)"
 	@echo "hosts 就绪：$(SPARK_CACHE_DIR)/hosts（minio → 127.0.0.1，只给宿主机用）"
 
-# 探针为什么是**两个环境都要跑**，不是跑一个就算：两边用的是同一份 config.yaml、
-# 但路径 / 地址被 compose 覆盖成了另一套（jars → /spark-cache，uri → host.docker.internal）。
-# 宿主机全绿 + 容器全红是这套配置最可能的失败形态（也是上一轮踩过的形态），
-# 而它的表现是「整点 run 全红、手动 make plan 正常」—— 只看一边永远发现不了。
-verify-spark:    ## DoD：Spark 网关四段（java/pyspark、jar、catalog、真读表）WHERE=container 走容器
+# 探针为什么是**两个环境都要跑**，不是跑一个就算：宿主机和容器是两套网络
+# （宿主机得靠 hosts 文件把 minio 指到 127.0.0.1，容器里 minio 是真主机名），
+# 一边全绿另一边全红是这套环境最可能的失败形态。只看一边永远发现不了。
+verify-spark:    ## DoD：Spark 运行时五段（java/pyspark、jar、catalog、真读表、真写表）WHERE=container 走容器
 ifeq ($(WHERE),container)
 	@docker compose -f $(COMPOSE) --env-file $(ENV_FILE) exec -T dagster-daemon \
-		python /ctx/data-platform/verify/probe_spark.py
+		python /ctx/data-platform/verify/probe_spark.py \
+		--jars /spark-cache/jars/iceberg-spark-runtime-$(SPARK_SCALA)-$(ICEBERG_VERSION).jar,/spark-cache/jars/iceberg-aws-bundle-$(ICEBERG_VERSION).jar \
+		--nessie http://host.docker.internal:19120/iceberg/ \
+		--s3 http://minio:9000
 else
 	@test -x $(PY) || (echo "先 make env"; exit 1)
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/probe_spark.py
@@ -125,12 +127,10 @@ test:            ## 跑契约测试（1 正 N 反）
 
 WITH_ENV = set -a; [ -f $(ENV_FILE) ] && . $(ENV_FILE); set +a; \
            export JAVA_TOOL_OPTIONS="-Djdk.net.hosts.file=$(SPARK_CACHE_DIR)/hosts $${JAVA_TOOL_OPTIONS:-}"; \
-           { [ -n "$$SQLMESH_DB_PASSWORD" ] && { export SQLMESH__GATEWAYS__TRINO__STATE_CONNECTION__PASSWORD="$$SQLMESH_DB_PASSWORD"; export SQLMESH__GATEWAYS__SPARK__STATE_CONNECTION__PASSWORD="$$SQLMESH_DB_PASSWORD"; }; } || true;
+           { [ -n "$$SQLMESH_DB_PASSWORD" ] && export SQLMESH__GATEWAYS__TRINO__STATE_CONNECTION__PASSWORD="$$SQLMESH_DB_PASSWORD"; } || true;
 # JAVA_TOOL_OPTIONS 那一行是**只给宿主机**的补丁，别搬进 compose。
 # 宿主机解析不到 `minio`（Nessie 下发的 s3.endpoint 是容器内主机名），要把它指到 127.0.0.1；
-# 容器里 minio 是真主机名，指到 127.0.0.1 反而错。而这件事没法写进 config.yaml 的
-# `spark.driver.extraJavaOptions`（那个键容器也得读，且是 camelCase、env 覆盖不了，见那里的注释），
-# 也没法写进 .env（run-daemon.sh 会把 .env 整个 source 进容器）。所以：宿主机的 make 目标注入。
+# 容器里 minio 是真主机名，指到 127.0.0.1 反而错。宿主机侧的 Spark 作业也吃这个变量。
 # 为什么是 JAVA_TOOL_OPTIONS 而不是 spark 的某个选项：pyspark 的 gateway 是
 # `bin/spark-submit` 起的子 JVM，环境变量会一路继承下去，一个变量管住所有 JVM。
 # 上面那一行不是装饰。SQLMesh 认的变量名是「SQLMESH__ + 配置路径」（双下划线分隔），
