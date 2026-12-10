@@ -77,19 +77,31 @@
 （递归、CTE、external 断链）和 `/api/lineage/{model}/{column}` 端点。
 缺的只是 Contexta 自己的消费入口：compose 没起 `sqlmesh ui`/LSP，`serve/api.py` 无血缘路由。
 
+**没有 CLI 子命令**（`sqlmesh --help` 29 项里没有 `lineage`），入口只有两处：Python 函数
+`column_dependencies` / `lineage`，和 web/LSP 的 `GET /api/lineage/{model}/{column}`。
+所以落地形态是「只读路由里调函数」，不是「跑一条命令」——想要现成命令得起 `sqlmesh ui`
+容器反代它（多一个容器，白拿一个 UI）。
+
+**能力边界（实测 2026-12-10）**：`Context.load()` **1.78 s**（9 个模型），单列现算 **0.02 s**，
+同列第二次 0.000 s（`sqlmesh/core/lineage.py` 的进程内 `CACHE`），换一列 0.07 s。
+把 Trino 和 SQLMesh 状态库**都指到死端口**，血缘照常出结果 —— 它只吃模型定义
+（`.sql` + `external_models.yaml`），不查数据表、不碰 state。「无落库」在实测层面是三件事：
+零新表、零迁移、零写入路径。
+
 **关键认知**：现算输入只有「当前模型定义」，没有时间维度和运行状态。
 能答「这列从哪来」，答不了「当时那版从哪来」「上游断没断」。**不要为此落库**。
 
 **目标**：`serve/api.py` 加只读端点（如 `GET /lineage/{model}/{column}`），
 直接调原生函数现算。零新表、零迁移、零 ADR。
+端点内常驻一个 `Context`，模型文件 mtime 变了才重新 `load()` —— 否则每请求 1.8 s。
 
 | 判据 | 怎么验 | 改坏什么会红 |
 |---|---|---|
-| silver 列反查到 raw | `silver.doc_object.current_asset_id` 两跳到 `raw.doc_asset.asset_id` | 只返回表级依赖 |
+| silver 列反查到 bronze | `silver.doc_object.current_asset_id` **一跳**到 `"iceberg"."bronze"."doc_asset"."asset_id"`（原生只算直接上游，多跳自己递归） | 只返回表级依赖 |
 | 复用原生计算 | 端点直接调 `column_dependencies` / `create_lineage_adjacency_list`，无解析器 | 另写解析逻辑 |
 | EXTERNAL 断链如实呈现 | `silver.doc_chunk.object_uri` 追到 `bronze.doc_text` 止步并标注 | 假装全通 |
-| 只读无写入 | 只读角色跑通；无新表无迁移 | 端点里出现 INSERT |
-| 改模型列后随之变 | 改一个 SELECT 列再查，结果跟着变 | 返回缓存快照 |
+| 只读无写入 | 只读角色跑通；无新表无迁移；反事实：Trino 与状态库指到死端口仍应出结果 | 端点里出现 INSERT，或依赖查数据表 |
+| 改模型列后重新 load 即变 | 改一个 SELECT 列 → **下一次 `load()` 后**再查，结果跟着变（实测：同 ctx 不 load 仍是旧值，load 一次即新值） | 永远不变；或非要重启进程才变 |
 
 **不做**：不抄 UC 三级命名空间 / ABAC；不写血缘表、不建视图、不引导出器。
 **触发式后继**：真有人问「上周那次发布这字段从哪来」或「上游断了哪些列受影响」，
@@ -159,6 +171,7 @@ SQLMesh `max_interval_end_per_model`（state_sync，转换侧）。
 | 反事实：孤儿列被指出 | 造一列契约没写，字典报未知列 | 永远显示正常 |
 
 **不做**：不建字典表 / PG 视图（等于复制）；不做术语树 / 数据类目——表数还没到。
+**新鲜度口径同 D-01**：改模型 `description` / `owner` 后，下一次 `Context.load()` 生效。
 
 ---
 
