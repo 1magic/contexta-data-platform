@@ -235,6 +235,103 @@ make verify-anchor     # 双向覆盖 / resolved 有判别力 / locator 结构�
 输出放 `/tmp`（仓里没有 `build/`，也没 ignore 它）；③ 列级只给**直接上游一跳**，多跳自己递归，
 而且改完模型**要重新 `load()`** 才看得见——同一个 Context 不 reload 会一直返回旧值，不用重启进程但要 reload。
 
+### 4.6 两个引擎：Spark 网关已备好，但**当前没启用计算**
+
+现状：模型的计算仍跑 **Trino**；Spark 网关**定义好、验通了、没切**（原因在下面和 ROADMAP §5.3）。
+而 dev/mig 环境的**视图**（虚拟层）始终由 **Trino** 建 —— 这不是二选一的风格问题，是实测出来的
+不对称：Trino 严格校验 Iceberg 视图的 dialect 标签，见到 `spark` 直接拒；Spark 根本不校验这个标签。
+谁严格，谁负责建视图。配置在 `data-model/transforms/config.yaml`：
+
+```yaml
+default_gateway: trino                 # 谁建虚拟层（只干杂活，不跑数据）
+gateway_managed_virtual_layer: false   # false = 虚拟层统一由上面那个建
+model_defaults:
+  gateway: trino                       # 谁跑模型（计算）；切 Spark 就是改这一个词 + 全量 restate
+  dialect: trino                       # SQL 方言不变，模型 SQL 不用重写
+```
+
+三个键的意思是**拆开的三件事**，「默认网关」不等于「默认引擎」：
+
+| 键 | 管什么 | 现在 |
+|---|---|---|
+| `default_gateway` | 谁建虚拟层、谁的连接给 CLI 兜底 | trino（建视图必须它） |
+| `model_defaults.gateway` | 模型的计算在哪个引擎上跑 | trino（**可切 spark，但见下面的警告**） |
+| `model_defaults.dialect` | 模型 SQL 按哪种方言渲染 | trino（不跟着引擎变） |
+
+验这个环境能不能跑 Spark：
+
+```bash
+make verify-spark                  # 宿主机：java/pyspark、jar、catalog、真读一张表
+make verify-spark WHERE=container  # 同一套检查组，在 dagster-daemon 容器里跑
+```
+
+**两边都要跑**。两边读同一份 `config.yaml`，但路径和地址被 compose 覆盖成了另一套 ——
+「宿主机全绿、容器全红」是这套配置最可能的失败形态，而它表现得像数据问题
+（手动 `make plan` 正常、整点 run 全红）。
+
+第一次（或换机器）先准备 jar 和 hosts：
+
+```bash
+make spark-setup   # jar 下到 ~/.cache/contexta-spark/jars/，宿主机和容器共用这一份
+                   # 同时写 ~/.cache/contexta-spark/hosts（minio → 127.0.0.1，只给宿主机）
+```
+
+| | 宿主机 | 容器（compose 覆盖） |
+|---|---|---|
+| jar | `~/.cache/contexta-spark/jars/` | `/spark-cache/jars/`（只读挂载，同一份文件） |
+| Nessie REST | `http://localhost:19120/iceberg/` | `http://host.docker.internal:19120/iceberg/` |
+| S3 端点 | `http://localhost:9000` | `http://minio:9000`（容器网络直接解析） |
+| hosts 覆盖 | `JAVA_TOOL_OPTIONS=-Djdk.net.hosts.file=…`（`make` 注入） | 不注入（minio 是真主机名） |
+| state 库 | `localhost:5432` | `host.docker.internal:5432` |
+
+四个坑，都踩过：
+
+① **jar 版本是咬死的**。`iceberg-spark-runtime-3.5_2.12` 对应 Spark 3.5 + Scala 2.12，
+和 `requirements-dev.txt` 里钉的 `pyspark 3.5.x` 是一对。单独升其中一个，症状是
+`NoClassDefFoundError` / `NoSuchMethodError`，报错里全是 Spark 内部类名，看不出是版本问题。
+
+② **不能写 `catalog: iceberg`**。SQLMesh 会调 `setCurrentCatalog`，Iceberg REST 不支持
+→ 回退成 `USE CATALOG`（Spark 4 语法）→ Spark 3.5 语法错。默认 catalog 用
+`spark.sql.defaultCatalog` 给。
+
+③ **宿主机要 hosts 覆盖**：Nessie 的 `/v1/config` 把 `s3.endpoint` 下发成 `http://minio:9000`
+（容器内主机名），宿主机解析不到，而且**客户端覆盖不掉**（`s3.endpoint` 设成 localhost 也没用）。
+做法是用 `-Djdk.net.hosts.file` 把 `minio` 指到 `127.0.0.1`：不动 `/etc/hosts`、不要 sudo。
+这个文件**只该在宿主机生效**（容器里 minio 是真的），所以它不能写进 `config.yaml`，
+而是 `make` 目标里用 `JAVA_TOOL_OPTIONS` 注入（`infra/Makefile` 的 `WITH_ENV`）——
+pyspark 的 gateway 是 `bin/spark-submit` 起的子 JVM，环境变量一路继承，一个变量就够。
+将来对象存储换成公网 DNS（OSS 等），这条自然失效，连同 `make spark-setup` 里那行一并删掉。
+
+④ **不是所有配置键都能用环境变量覆盖**。SQLMesh 合并 env 时把键名整个小写
+（`loader.load_config_from_env` 里 `key.lower()`），所以 camelCase 的键
+（`spark.driver.extraJavaOptions`、`spark.sql.defaultCatalog`）只能表达成
+`spark.driver.extrajavaoptions` —— 和 yaml 里的键对不上，**设了不报错、也不生效**。
+这就是坑③必须绕道 `JAVA_TOOL_OPTIONS` 而不是「在 compose 里覆盖掉整串」的原因。
+判据：`make verify-spark` 之外，改完 env 覆盖后**看一眼解析出来的配置**
+（`load_config_from_paths` 打印 `connection.config`），别信「我设了」。
+
+⑤ **不需要 aws-java-sdk-bundle**。Iceberg 的 `S3FileIO` 自带 shaded AWS SDK v2，
+`iceberg-aws-bundle` 已经包含；`hadoop-aws` 那条路（约 290 MB）是给 `fs.s3a` 用的，走不到。
+
+⑥ **容器里改模型后 plan 会挂**（和 Spark 无关，但同一个坑面）：SQLMesh 把模型定义缓存写在
+**项目目录**的 `.cache/` 下，容器里 `/ctx` 是只读挂载 → 缓存未命中要写新条目时
+`[Errno 30] Read-only file system`，整个 plan 挂掉。**模型没变时完全正常**（全命中、不写盘），
+所以症状是「改完模型，容器里的整点 run 开始红，宿主机 `make plan` 一直是好的」。
+compose 里已经用 `SQLMESH__CACHE_DIR=/tmp/sqlmesh-cache` 解决。
+
+改网关的代价**比想象中小**：`gateway` 属于 SQLMesh 判定的 non-breaking 变更，
+`make plan` 出来是 **Virtual Update**（只重建视图、不重算数据）。
+
+⚠️ **但这一条同时也是坑，而且是很贵的那种**：`gateway` 变了 → 快照版本变 → **物理表名变**，
+非破坏性变更又不会回填 → 新物理表是**空的**，视图被指过去，生产表当场「数据不见了」。
+`--auto-apply` 不会报错，进度条照样绿。2026-12-10 实测踩到，6 张 prod 表全变 0 行。
+恢复靠 `--restate-model` 把每个模型重算一遍（旧物理表一直还在，数据没真丢）。
+
+所以**切引擎之前先想清楚**：要么接受「切完必须全量 restate」，要么别切。
+`data-model/transforms/config.yaml` 里的 `model_defaults.gateway` 目前是 `trino`（已回滚），
+Spark 网关定义留着但没启用 —— 见 `infra/ROADMAP.md` §5.3 的实测记录。
+
+
 ---
 
 ## 5. 索引

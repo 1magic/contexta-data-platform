@@ -23,8 +23,16 @@ ENV PYTHONUNBUFFERED=1 \
 
 # libpq5 给 psycopg2 用（SQLMesh 的 postgres 适配器硬依赖 psycopg**2**，见 requirements 里的注释）。
 # curl 留着是为了容器里能自查（compose 里没有 healthcheck 用它，但排障时很省事）。
+#
+# default-jre-headless 给 Spark 网关用。为什么必须装：pyspark 的 wheel **只带 jar，不带 JVM**，
+# 而 SQLMesh 的 SparkConnectionConfig 是起一个本地 py4j gateway 进程当执行器 ——
+# 那个进程就是个 JVM。缺 java 的症状是 `Cannot run program "java"`，
+# 而这条路径只有在真跑模型时才走到，所以它不会在构建期暴露。
+#   为什么是 JRE 不是 JDK：模型只跑已编译的 Spark jar，容器里不编译任何 Java 代码。
+#   bookworm 的 default-jre-headless 就是 openjdk-17 —— 和宿主机 Temurin 17 同大版本，
+#   Spark 3.5 官方支持 8/11/17；正因为 17 有模块封装，config.yaml 里才要那一串 --add-opens。
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libpq5 curl ca-certificates \
+    && apt-get install -y --no-install-recommends libpq5 curl ca-certificates default-jre-headless \
     && rm -rf /var/lib/apt/lists/*
 
 # 依赖清单来自 infra/requirements-dev.txt —— **同一份**，不另写一份容器专用清单。

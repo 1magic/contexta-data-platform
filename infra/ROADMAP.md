@@ -209,7 +209,7 @@ D-04 字典 owner（读模型描述）┘
 | 让 agent 运行时写 Iceberg | 两仓写入边界是最值钱的东西 |
 | CDC / 实时接入 | 证据锚点依赖 Nessie commit，流式会另立真相；单开项目 |
 | BI / 即席分析 | 已有五个现成界面（Swagger / Dagster / Trino / MinIO / Nessie） |
-| 多引擎 | 破坏两仓「谁写数据」的单一边界 |
+| 多写入引擎（同一张表两个引擎写） | 破坏两仓「谁写数据」的单一边界。注意口径：**计算**可以多引擎（见 §5.3），**写入**不行 |
 | 50+ 数据源广度 | 加源只改 YAML 已够用 |
 | 重造原生已有的轮子 | 四次踩坑固化，见 §1 核查口径 |
 
@@ -241,3 +241,46 @@ D-04 字典 owner（读模型描述）┘
 **共同点**：这四项都是「让更多人用平台」或「将来可能要」的能力，不是「证明数据可信」。
 手册那条「没有分母时门禁不会假装通过」是同一个道理——
 机制建成但从来没被真正调用，比没有机制更坏，因为它让人以为有保护。
+
+### 5.3 引擎拓扑：容器侧已就绪，Spark 计算路径**未通过验证**（2026-12-10）
+
+原本记的是「已落地」，实测后改成「备好了但没启用」。两半分开说。
+
+**已就绪（可信的部分）**：
+- 镜像加 JRE 17 + pyspark 3.5.10，jar 只读挂载 `/spark-cache`，compose 用
+  `SQLMESH__GATEWAYS__SPARK__CONNECTION__CONFIG__*` 覆盖 3 处宿主机视角的配置。
+- 顺带修掉一个**本来就存在**的坑：SQLMesh 的模型定义缓存默认写项目目录的 `.cache/`，
+  容器里那是只读挂载 —— 模型没变时全是缓存命中、一切正常，模型一变就 `Errno 30` 把 plan 带走。
+  现在容器里 `SQLMESH__CACHE_DIR=/tmp/sqlmesh-cache`，容器 plan 恢复可用。
+- 另修 `run-daemon.sh` 的环境还原循环：`export` 只认合法标识符，名字带点的
+  （`SQLMESH__…__SPARK.SQL.CATALOG.ICEBERG.URI`）会让脚本在 `set -e` 下直接退出 ——
+  症状是 daemon 一起就崩、日志里刷同一条报错。
+- 判据 `make verify-spark` / `make verify-spark WHERE=container` 五段全绿：
+  java/pyspark、jar 存在、catalog 连得上、真读一张表、**真写一张 scratch 表并提交 snapshot**。
+  也就是说「Spark 在容器里读写 Iceberg」这件事本身是成立的。
+
+**未通过（卡在这）**：把 `model_defaults.gateway` 置成 `spark` 后跑
+`plan prod --auto-apply`，SQLMesh 报成功、进度条全绿，但 6 张 prod 表的行数全变 0。
+证据链：
+- 目标物理表被 `CREATE TABLE` 建出来，但**一个 Iceberg snapshot 都没有**（不是写了空数据，是压根没写）。
+- 批次执行 0.2–0.5 s，同期手工在 Spark 上跑同一段查询要 ~10 s / 156 个 stage
+  ——说明**没有真的跑过 Spark job**。
+- SQLMesh 自己的日志里只有 DDL 和状态表 INSERT，**没有面向模型表的 INSERT 语句**。
+- 渲染出来的查询是对的（无时间过滤，与模型正文一致），手工执行返回 1024 行。
+- 同一份配置回滚到 `gateway: trino` 后，用 `--restate-model` 逐个重算即恢复
+  （bronze 1024 / ticket_event 621 / doc_object 946 / doc_chunk 918 / evidence_anchor 918 / ticket_current 58）。
+
+**顺带挖出来的一个更贵的坑**（与 Spark 无关，任何 gateway 切换都会踩）：
+改 `gateway` 是 SQLMesh 眼里的 non-breaking 变更 → 只做 Virtual Update → **不回填**；
+但 gateway 变了快照版本也变 → 物理表名变 → 新表是空的 → 视图指过去 → 生产数据当场「消失」，
+而且**不报错**。切引擎的真实代价不是「重建视图」，是「必须全量 restate」。
+
+**当前状态**：`model_defaults.gateway: trino`（已回滚），Spark 网关定义保留但未启用。
+下一步要么查清 SQLMesh 0.236.4 的 Spark 写入为什么静默空转（`snapshot/evaluator.py` 的
+`_render_and_insert_snapshot` → `evaluation_strategy.insert` 这一段），要么换一条路
+（Spark 只做迁移作业、不走 SQLMesh 网关），本文件不预设结论。
+
+**红线措辞同步收紧**：§4 的「不做多引擎」改成「不做多**写入**引擎」——
+多引擎计算本身不破坏单写者边界，真正危险的是「同一张表两个引擎写」。
+
+

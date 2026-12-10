@@ -29,6 +29,17 @@ pyiceberg[pyarrow,s3fs]>=0.9,<0.11
 # transform 层：SQLMesh 负责 bronze 及之后的表。带 [trino] 是因为它走 Trino 网关，
 # 不直连 Iceberg REST —— 平台只允许一个写入者（见 conf/trino/iceberg.properties）。
 sqlmesh[trino]>=0.236,<0.237
+# Spark 网关的计算引擎。**为什么在清单里**：宿主机 .venv 和 dagster-daemon 镜像
+# 用的是同一份清单（见 infra/Dockerfile.daemon 的注释），一边装一边不装，
+# 症状只会在容器里表现成 `ModuleNotFoundError: pyspark`，而宿主机一切正常。
+#
+# 版本区间钉在 3.5.x 是硬约束，不是口味：
+#   · iceberg-spark-runtime 的 jar 名里写着 `3.5_2.12` —— Spark 3.5 + Scala 2.12
+#   · 升到 3.6/4.x 之后那个 jar 直接不兼容（Scala 版本 + 内部 API 都动过）
+#   · 而 Spark 4 又改了 `USE CATALOG` 语法（见 data-model/transforms/config.yaml 里
+#     「不能写 catalog: iceberg」那段），跨大版本升级要连着改网关配置一起验
+# 附带代价：wheel 约 300 MB，镜像会因此变大 —— 换来的是容器里真能跑模型。
+pyspark>=3.5.10,<3.6
 # 编排层：raw 落盘 → 自动触发 bronze 重算。
 # 不装 dagster-sqlmesh 官方集成：它会把整个 SQLMesh 项目映射成 asset 并接管 state，
 # 而现在只有 1 个模型，收益不够抵掉版本耦合的成本。手写两个 asset 更可控。
