@@ -359,8 +359,34 @@ C 方案下这三笔一笔都不用付。**真到了必须回网关那天，补�
 要求重建视图 + 全量重算。配置的「冗余」不一定是冗余，它可能已经是落进快照的契约的一部分。
 
 **当前状态**：单网关（trino），`make plan` 报 `No changes to plan`，
-`make verify-spark` 五段全绿。Spark 作业本身的接入（Dagster asset + `external_models.yaml`
-声明）还没开始，落地清单见 USAGE §4.6。
+`make verify-spark` 五段全绿。**第一个 Spark 清洗作业已落地并通过对拍**（见下节）。
+
+**第一个作业：`mig.clean_doc_asset`（2026-12-10）**
+
+`raw.doc_asset` → `mig.doc_asset`，清洗逻辑与 `bronze.doc_asset` 等价
+（`ROW_NUMBER() OVER (PARTITION BY source_id, asset_id ORDER BY ingested_at DESC)`）。
+选它当第一个，唯一理由是**能对拍** —— 有 Trino 版的现成对照物。
+
+| 判据 | 结果 |
+|---|---|
+| 行数 | raw 1029 → mig 1029（去重 0，raw 本身已幂等） |
+| **内容** | 与 `bronze.doc_asset` 双向 `EXCEPT` 均为 **0 行** |
+| 幂等 | 重复跑 `INSERT OVERWRITE`，行数不变 |
+| 环境 | 宿主机 33s / 经 Dagster 56s / 容器 30s，三者都写成功 |
+
+这一节之所以要写「内容对拍」而不是「跑通了」，是因为**「跑通了」在这条链路上是个
+不可信的判据**：网关那次也是跑通的（进度条全绿、退出码 0、表也在），区别只是 0 行。
+所以新作业的验收标准定为「与已知正确的对照物逐行一致」，不是「成功退出」。
+
+**两个认知修正**（都是实测撞出来的，写下来免得下次重查）：
+
+① **Iceberg `$snapshots` 恒为 1 条，是平台级现象**。`mig.doc_asset` 写了 5 次
+（Nessie 里 5 条 commit 齐全），但 `$snapshots` 只有 1 行、`parent` 为空、
+metadata 文件号永远是 `00000`。`raw.doc_asset`（被接入作业 append 过多次）完全一样，
+所以这是 Nessie 的 Iceberg REST 实现每次 commit 重写 metadata 文件所致，与 Spark 无关。
+**时间旅行查 Nessie commit 链，不查 `$snapshots`。**
+② 因此 §5.3 根因部分那个判据依然成立，但要说准：写过 → `snapshots≥1` 且有 `$files`；
+没写过 → **`snapshots=0` 且 `files=0`**。空壳表的特征是**两个 0**，不是「行数为 0」。
 
 **红线措辞同步收紧**：§4 的「不做多引擎」改成「不做多**写入**引擎」——
 多引擎计算本身不破坏单写者边界，真正危险的是「同一张表两个引擎写」。

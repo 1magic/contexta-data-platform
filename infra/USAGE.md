@@ -316,6 +316,71 @@ compose 里已经用 `SQLMESH__CACHE_DIR=/tmp/sqlmesh-cache` 解决。
 第 4 条是 C 方案**唯一**需要人工记住的一条：**SQLMesh 看不见外部表的内容变化**，
 所以重算必须由编排层显式触发 —— 这也正是 Dagster 存在于这条链上的理由。
 
+#### 已落地的第一个作业：`mig.clean_doc_asset`（2026-12-10）
+
+上面的清单已经不是纸面的了，有一张表走完了全程。**它是后续所有迁移作业的样板**：
+
+| 文件 | 职责 |
+|---|---|
+| `data-model/mig/spark.py` | Spark 会话工厂（作业侧唯一一份 conf，环境变量 + 默认值） |
+| `data-model/mig/clean_doc_asset.py` | 作业本体：`raw.doc_asset` → `mig.doc_asset` |
+| `data-model/lakehouse/mig_tables.py` | `mig` 层表结构真相（列与分区**照抄 raw**） |
+| `data-model/transforms/external_models.yaml` | SQLMesh 侧的只读声明（14 列） |
+| `data-platform/orchestration/definitions.py` | `mig_doc_asset` asset + `MIG_JOBS` 注册表 |
+
+为什么拿这个当第一个作业：它的清洗逻辑（`ROW_NUMBER` 去重）已经有 Trino 版
+（`bronze.doc_asset`），**能对拍**。对拍是这条链路唯一的正确性证据 —— 「跑绿了」
+什么都证明不了（SQLMesh Spark 网关那次就是跑绿、有表、0 行，见 ROADMAP §5.3）。
+
+```bash
+# 宿主机
+cd data-model && python -m mig.clean_doc_asset
+
+# 容器里（整点 run 走的就是这条）
+docker exec -e CONTEXTA_SPARK_CACHE=/spark-cache -w /ctx/data-model \
+    ctx-dagster-daemon python -m mig.clean_doc_asset
+
+# 经编排层触发（会顺带验证 subprocess + JSON 那条接线）
+dagster asset materialize -f orchestration/definitions.py --select mig_doc_asset
+```
+
+实测结果（2026-12-10，1029 行）：
+
+| 环境 | 耗时 | 写入 |
+|---|---|---|
+| 宿主机直跑 | 33 s | 1029 行 |
+| 宿主机经 Dagster | 56 s | 1029 行 |
+| 容器内直跑 | 30 s | 1029 行 |
+
+**对拍**：`mig.doc_asset` 与 `bronze.doc_asset` 双向 `EXCEPT` 均为 **0 行**，
+内容逐行一致（不是只比行数）。重复跑幂等：`INSERT OVERWRITE`，行数不变。
+
+两个必须知道的点：
+
+① **容器里要 `CONTEXTA_SPARK_CACHE=/spark-cache`**。作业默认按宿主机视角找
+`~/.cache/contexta-spark/jars`，容器里那份是只读挂到 `/spark-cache` 的。
+compose 里已经配好；漏了的症状是 `ClassNotFoundException: …SparkCatalog`，
+看着像「镜像缺 jar」，实际是路径指错，而宿主机一切正常。
+
+② **Iceberg 的 `$snapshots` 只有 1 条，这是平台级现象，不是丢历史**。控制台查：
+
+```sql
+SELECT * FROM iceberg.mig."doc_asset$snapshots"   -- 只有 1 行，parent 为空
+```
+
+`raw.doc_asset`（被接入作业 append 过多次）也一样，所以是 Nessie 的 Iceberg REST
+实现每次 commit 重写 metadata 文件所致，与 Spark 无关。**历史在 Nessie 的 commit 链里**：
+
+```bash
+curl -s "http://localhost:19120/api/v1/trees/tree/main/log?max-records=20"
+# Update ICEBERG_TABLE mig.doc_asset / Create ICEBERG_TABLE mig.doc_asset …
+```
+
+真正的判据是「**写过 / 没写过**」：写过 → `snapshots≥1` 且有 `$files`；
+没写过 → `snapshots=0` 且 `files=0`（那个 bug 的空壳表就是这样）。
+时间是查 Nessie commit，不是查 `$snapshots` —— 这也是 `lakehouse/refs.py` 里
+「换引用 = 换时间点」那句话的实际含义。
+
 
 ---
 

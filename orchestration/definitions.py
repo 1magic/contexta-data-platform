@@ -82,10 +82,12 @@ apac 物化留下的 rows_landed=2，于是 bronze 白跑一次全量重算 —�
 # 而报错信息完全不提 future import，会让人以为是 Config 类写错了。
 # Python 3.13 本来也不需要它（`dict` / `X | None` 都是原生支持的）。
 
+import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from dagster import (
@@ -690,6 +692,102 @@ def _make_chunk_asset(contract: str, parse_asset_name: str, chunk_model: str):
     return _chunk
 
 
+# ------------------------------------------------------- Spark 清洗（mig 层，C 方案）
+
+# 契约 → 负责它的 Spark 作业模块。**加一个清洗作业 = 这里加一行
+# + lakehouse/mig_tables.py 加一张表 + transforms/external_models.yaml 加一段**，
+# 编排逻辑本身不用动。三处都得改，少一处不会报错、只会让下游读到一张看不见的表。
+MIG_JOBS: dict[str, str] = {
+    "doc_asset": "mig.clean_doc_asset",
+}
+
+
+def _make_mig_asset(contract: str, job_module: str, upstream_asset_name: str):
+    """Spark 清洗作业：算 `mig` 层，SQLMesh 以 EXTERNAL 只读接走。
+
+    为什么走 subprocess，而 `parse_doc_asset` 是直接 import 调函数：
+      Spark 会在进程里拉一个 JVM。daemon 是常驻进程、Spark 作业是批处理，两者生命周期
+      本来就不该绑在一起 —— 作业 OOM 会带走 daemon，而 daemon 挂了是整个调度停摆，
+      比一个 asset 红严重得多。子进程隔离之后，将来搬去 k8s 只是换一条命令
+      （subprocess → spark-submit / k8s job），编排结构不用改。
+      代价是拿不到结构化返回值，所以作业支持 `--json-out`：读文件比从 Spark 那几百行
+      进度条里扒一行可靠得多。
+    """
+
+    @asset(name=f"mig_{contract}", group_name="mig", compute_kind="spark",
+           deps=[AssetKey(upstream_asset_name)], retry_policy=RETRY_POLICY)
+    def _mig(context: AssetExecutionContext) -> dict:
+        """**上游明确说「没新数据」才跳过。**
+
+        判断方向和 parse 相反，理由也相反：解析跑一次的成本是「扫一遍已解析指纹」，
+        还自带补跑能力，所以它每次都跑；Spark 清洗是**全量重算**（INSERT OVERWRITE），
+        没有新数据时跑一遍纯粹烧 CPU —— 千行级要 30 秒，真实清洗作业是分钟级起步。
+
+        但「上游根本没在本 run 出现」和「上游说没新数据」是两件事，不能一起跳过：
+          · 前者出现在**手动单独 materialize 这个 asset** 时（`dagster asset materialize
+            --select mig_doc_asset`），那是明确的执行意图，跳过它等于让这个 asset 永远
+            只能跟着整点 run 跑，调试和补跑都没法做；
+          · 后者才是「真的没活干」。
+        bronze 那边两种情况都跳过（`_make_bronze_asset` 里「不猜」那段），因为它上面
+        还有 raw 这一层判据；这里没有，所以照跑 —— 代价是一次可能多余的全量重算，
+        比「手动触发却什么都不发生」便宜得多。
+        """
+        facts = _upstream_facts(context, [AssetKey(upstream_asset_name)])
+        upstream = facts.get(upstream_asset_name) or {}
+        if upstream.get("skipped"):
+            context.log.info("上游本次跑过但明确跳过了（没新数据）—— 不重算 Spark 清洗。")
+            context.add_output_metadata({"skipped": True, "reason": "上游明确无新数据"})
+            return {"skipped": True, "contract": contract}
+        if not facts:
+            context.log.warning(
+                "上游不在本 run 里（多半是单独 materialize 这个 asset）—— 看不出有没有新数据，"
+                "按手动触发处理，照跑全量清洗。"
+            )
+
+        with tempfile.TemporaryDirectory(prefix="mig-") as tmp:
+            out = Path(tmp) / "mig.json"
+            cmd = [sys.executable, "-m", job_module, "--json-out", str(out)]
+            context.log.info(f"提交 Spark 清洗：{' '.join(cmd)}（cwd={DATA_MODEL}）")
+
+            # 不设 timeout：真实清洗作业能跑很久，掐断它只会留下半张表。
+            # 要限时应该在集群侧做（spark.task.maxFailures / k8s 的 activeDeadlineSeconds）。
+            proc = subprocess.run(cmd, cwd=str(DATA_MODEL), capture_output=True, text=True)
+
+            payload: dict = {}
+            if out.exists():
+                try:
+                    payload = json.loads(out.read_text(encoding="utf-8"))
+                except json.JSONDecodeError:
+                    # 作业写出了坏 JSON —— 当作没结果处理，下面会退到读 stderr。
+                    payload = {}
+
+            if proc.returncode != 0 or not payload.get("ok"):
+                raise Failure(
+                    description=(
+                        f"Spark 清洗失败（退出码 {proc.returncode}，阶段 {payload.get('stage', '未知')}）："
+                        f"{payload.get('error') or (proc.stderr or '')[-1200:]}"
+                    )
+                )
+
+        meta = {
+            "table": payload.get("table", ""),
+            "raw_rows": payload.get("raw_rows"),
+            "rows_written": payload.get("rows_written"),
+            "deduped": payload.get("deduped"),
+            "elapsed_ms": payload.get("elapsed_ms"),
+        }
+        context.add_output_metadata(meta)
+        context.log.info(
+            f"Spark 清洗完成：raw {meta['raw_rows']} 行 → {meta['table']} "
+            f"{meta['rows_written']} 行（去重 {meta['deduped']}），耗时 {meta['elapsed_ms']} ms"
+        )
+        # 返回 `rows_written` 而不只是 True：下游（如果真的接了下游）要靠它判断
+        # 「这次到底有没有东西可读」，而没有这个字段时缺省会被当成 False —— 静默跳过。
+        return {"skipped": False, "contract": contract, **meta}
+
+    return _mig
+
+
 # ------------------------------------------------------------------------ 装配
 
 _SOURCES_BY_CONTRACT = _contract_sources()
@@ -714,6 +812,25 @@ PARSE_ASSETS = {
 CHUNK_ASSETS = {
     contract: _make_chunk_asset(contract, f"parse_{contract}", CONTRACTS[contract]["chunks"])
     for contract in PARSE_ASSETS
+}
+
+# Spark 清洗**不在** raw → bronze → silver 这条主链上，它是另一条分支：
+# 同样从 raw 读，写 schema 上分开的 mig 层，再由 SQLMesh EXTERNAL 读走。
+# 所以它的上游接 bronze —— 借的是「这一批 raw 已经收敛」这个信号，不是 bronze 的数据。
+# （mig 作业自己从 raw 读，见 mig/clean_doc_asset.py。）
+#
+# 契约对不上就当场报错，**不静默过滤**：MIG_JOBS 里写了一个没有源的契约，
+# 症状会是「作业从来没被调度过」，而它看起来和「这周没有新数据」一模一样。
+_unknown_mig_contracts = set(MIG_JOBS) - set(_SOURCES_BY_CONTRACT)
+if _unknown_mig_contracts:
+    raise RuntimeError(
+        f"MIG_JOBS 里的契约没有对应源：{sorted(_unknown_mig_contracts)}；"
+        f"已知契约：{sorted(_SOURCES_BY_CONTRACT)}。"
+        "加作业顺序见 MIG_JOBS 上方注释（三处都要改）。"
+    )
+MIG_ASSETS = {
+    contract: _make_mig_asset(contract, job_module, f"bronze_{contract}")
+    for contract, job_module in MIG_JOBS.items()
 }
 
 
@@ -827,6 +944,7 @@ _ALL = [
     *SILVER_ASSETS.values(),
     *PARSE_ASSETS.values(),
     *CHUNK_ASSETS.values(),
+    *MIG_ASSETS.values(),
     *([INDEX_ASSET] if INDEX_ASSET else []),
 ]
 

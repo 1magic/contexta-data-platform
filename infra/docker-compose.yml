@@ -218,7 +218,16 @@ services:
       SQLMESH__CACHE_DIR: /tmp/sqlmesh-cache
 
       # 注：这里**没有** Spark 网关的环境覆盖。Spark 计算不走 SQLMesh 网关（见 ROADMAP §5.3），
-      # 由独立 Dagster asset 提交作业，连接参数在作业侧自己构造。
+      # 由独立 Dagster asset 提交作业（subprocess 调 `python -m mig.<job>`），
+      # 连接参数在作业侧自己构造（data-model/mig/spark.py），读的就是下面这套
+      # CONTEXTA_CATALOG_URI / S3_* —— 和解析作业、serve 用的是同一套地址。
+      #
+      # 唯一需要额外给的是 jar 目录：作业默认按宿主机视角找 ~/.cache/contexta-spark/jars，
+      # 而容器里那一份是只读挂到 /spark-cache 的（同一个目录，见 volumes）。
+      # 少了这条的症状是整点 run 里 Spark 作业红、报 ClassNotFoundException:
+      # org.apache.iceberg.spark.SparkCatalog —— 看着像「镜像缺 jar」，
+      # 实际是「路径指错了地方」，而宿主机 `python -m mig.<job>` 一直好好的。
+      CONTEXTA_SPARK_CACHE: /spark-cache
 
       # 上面那两条 `SQLMESH__GATEWAYS__...` 只覆盖**走 SQLMesh 网关**的连接
       # （bronze / silver 的 plan+apply 就是）。而直连 Trino 的调用方读的是另外的名字，
