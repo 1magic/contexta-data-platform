@@ -381,6 +381,74 @@ curl -s "http://localhost:19120/api/v1/trees/tree/main/log?max-records=20"
 时间是查 Nessie commit，不是查 `$snapshots` —— 这也是 `lakehouse/refs.py` 里
 「换引用 = 换时间点」那句话的实际含义。
 
+#### 第二个作业，也是第一个 **join**：`mig.clean_ticket_activity`（2026-12-10）
+
+样板升级：从「单表去重」到「事件流 LEFT JOIN 工单当前态」。旧平台那批清洗脚本
+大多长这样（流水 + 主档关联 + 派生指标），所以这个比第一个更能代表真实迁移。
+
+| 文件 | 职责 |
+|---|---|
+| `data-model/mig/clean_ticket_activity.py` | 作业本体：`raw.ticket_event` → `mig.ticket_activity` |
+| `data-model/lakehouse/mig_tables.py` | `_ticket_activity()`：27 列，四段结构 |
+| `data-model/transforms/external_models.yaml` | SQLMesh 只读声明（27 列） |
+| `data-platform/orchestration/definitions.py` | `MIG_JOBS` 加一行 → 自动生成 `mig_ticket_event` asset |
+| `data-platform/verify/m34_mig.py` | `make verify-mig`：六项对拍 + 判别力自检 |
+
+**列分四段，顺序不是随意的**：1-13 事件本体（与 `raw.ticket_event` 同序 → 可 EXCEPT 对拍）、
+14-15 从 payload 解出（`event_status` / `event_assignee`）、16-24 工单维度
+（与 `silver.ticket_current` 同义 → DISTINCT 后逐列对拍）、25-27 派生
+（`event_seq` / `is_latest_event` / `seconds_since_created`）。
+分段是为了「哪一段出错一眼可辨」，混在一起只能靠肉眼。
+
+**两个相互独立的对照物**（这是选它的真正理由，不是因为它简单）：
+
+| 对拍 | 比什么 | 能抓到的错 |
+|---|---|---|
+| ↔ `raw.ticket_event`（13 列双向 EXCEPT） | join 有没有改变左侧 | 列被 CAST 掉、别名覆盖、丢行 |
+| ↔ `silver.ticket_current`（DISTINCT 后 9 列双向 EXCEPT） | 聚合口径有没有漂 | `GROUP BY` 漏 `tenant_id` → 跨租户串单 |
+
+⚠️ **时间列：两边显示差 8 小时，这不是 bug，但会骗人**（实测结论）：
+
+| 环节 | `occurred_at` 显示 |
+|---|---|
+| Trino（原值） | `2026-11-20 08:00:00 UTC` |
+| Spark（会话时区 Asia/Shanghai） | `2026-11-20 16:00:00` |
+| Spark 写回后 Trino 读 | `2026-11-20 08:00:00 UTC` ✅ 往返无损 |
+
+成因：Iceberg 的 `timestamptz` 落 Spark 就是 `timestamp`（无时区），Spark 按会话时区
+显示；Trino 按 UTC 显示。**存储安全，比对危险** —— 所以 `verify-mig` 全部在 Trino 侧执行，
+两端落在同一个时钟上。别两边各看各的，会误判成「迁移整体偏移 8 小时」。
+
+实测结果（621 事件 / 58 工单）：
+
+| 环境 | 耗时 | 写入 |
+|---|---|---|
+| 宿主机直跑 | 35 s | 621 行 |
+| 宿主机经 Dagster | 37 s | 621 行 |
+| 容器内直跑 | 41 s | 621 行 |
+
+`make verify-mig` 的输出（六项全 PASS）：
+
+```
+① mig.doc_asset：1029 行 / snapshots=1 / files=6
+   mig.ticket_activity：621 行 / snapshots=1 / files=43
+② 双向差集 mig→bronze=0、bronze→mig=0
+③ 双向差集 mig→raw=0、raw→mig=0
+④ 双向差集 mig→silver=0、silver→mig=0
+⑤ 序号违规 0 张 / latest 违规 0 张
+⑥ raw 621 行 → 输出 621 行
+⑦ 判别力自检：把 event_count 加 1 → 比出 58 行差异
+```
+
+第 ⑦ 项值得单独说：它**故意造一处已知差异**，证明 ④ 那条对拍不是恒真式。
+如果两边 SELECT 都因为某个条件返回空集，`EXCEPT` 两个空集恒等于 0，脚本会一直绿着
+但不工作 —— 恒真的断言比缺失的断言更坏。
+
+还有一条业务口径值得记住，从实测里看到的真实分布：**105 条关闭类事件，但只有 1 张工单
+当前处于终态**。也就是说绝大多数工单都是「关闭后被重开」，这些工单的 `ticket_closed_at`
+必须回到 NULL 而不是留着上次的关闭时间。这个口径和 `silver.ticket_current` 完全一致
+（④ 已经验过），也是这个 join 最有业务价值的一列：**事件发生时的状态 ≠ 工单当前状态**。
+
 
 ---
 

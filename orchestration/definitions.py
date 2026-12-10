@@ -699,6 +699,11 @@ def _make_chunk_asset(contract: str, parse_asset_name: str, chunk_model: str):
 # 编排逻辑本身不用动。三处都得改，少一处不会报错、只会让下游读到一张看不见的表。
 MIG_JOBS: dict[str, str] = {
     "doc_asset": "mig.clean_doc_asset",
+    # 第二个：事件流 LEFT JOIN 工单当前态。产出表是 `mig.ticket_activity` 而不是
+    # `mig.ticket_event` —— 键是**输入契约**，表名是**产出物**，两者本来就不必同名。
+    # 「这条清洗吃的是 ticket_event」比「这条清洗产出的表叫什么」更稳定：
+    # 产出表可能会拆、会改名，输入契约不会。
+    "ticket_event": "mig.clean_ticket_activity",
 }
 
 
@@ -772,14 +777,22 @@ def _make_mig_asset(contract: str, job_module: str, upstream_asset_name: str):
         meta = {
             "table": payload.get("table", ""),
             "raw_rows": payload.get("raw_rows"),
+            "cleaned_rows": payload.get("cleaned_rows"),
             "rows_written": payload.get("rows_written"),
-            "deduped": payload.get("deduped"),
             "elapsed_ms": payload.get("elapsed_ms"),
         }
+        # 作业各自可能多报一项：去重作业报 `deduped`，join 作业报 `tickets`。
+        # 这里是「有就带上」而不是写死字段 —— 写死会让加第三种作业时改这里，
+        # 而改编排层是成本最高的一种改法。
+        for optional in ("deduped", "tickets"):
+            if payload.get(optional) is not None:
+                meta[optional] = payload[optional]
         context.add_output_metadata(meta)
+        # 日志不再写「去重」：这个词只对第一个作业成立，join 作业是「持平」。
+        # 描述动作会随着作业种类越写越歪，描述数字不会。
         context.log.info(
             f"Spark 清洗完成：raw {meta['raw_rows']} 行 → {meta['table']} "
-            f"{meta['rows_written']} 行（去重 {meta['deduped']}），耗时 {meta['elapsed_ms']} ms"
+            f"{meta['rows_written']} 行，耗时 {meta['elapsed_ms']} ms"
         )
         # 返回 `rows_written` 而不只是 True：下游（如果真的接了下游）要靠它判断
         # 「这次到底有没有东西可读」，而没有这个字段时缺省会被当成 False —— 静默跳过。

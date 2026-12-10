@@ -214,6 +214,9 @@ verify-bronze:   ## DoD：薄切下游（稳定名字/口径对/去重真生效/
 verify-silver:   ## DoD：silver 当前态（口径/一对象一行/upsert 不追加/重建不丢）
 	@$(PY) $(DATA_MODEL)/verify/m5_silver.py
 
+verify-mig:      ## DoD：mig 层（Spark 作业）产出与独立对照物一致 —— 含空壳判据（0 snapshot/0 file）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m34_mig.py
+
 parse:           ## 解析正文并重切：字节 → bronze.doc_text → silver.doc_chunk
 	@test -x $(SQLMESH) || (echo "先 make env"; exit 1)
 	@# 第 1 步：解析（按内容指纹幂等，没有新文档时就是 0 行）
@@ -589,7 +592,7 @@ QUICK = purge-verify refresh-index verify-parse verify-anchor verify-index \
         verify-judge verify-fixture
 
 VERIFY_ALL = purge-verify refresh-index verify-pg verify-raw verify-ingest verify-bronze \
-             verify-silver verify-parse verify-anchor verify-index verify-vector verify-hybrid \
+             verify-silver verify-mig verify-parse verify-anchor verify-index verify-vector verify-hybrid \
              verify-rebuild verify-release verify-release-state verify-checklist \
              verify-eval verify-ledger \
              verify-gate verify-trace \
@@ -598,7 +601,7 @@ VERIFY_ALL = purge-verify refresh-index verify-pg verify-raw verify-ingest verif
              verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state \
              verify-run-storage verify-schedule verify-isolation verify-retry-alert verify-daemon
 
-verify:          ## 三十五项 DoD 都跑（含 SLOW=1 / EVAL=1 两笔慢账）；跑完把生产状态退回去
+verify:          ## 四十项 DoD 都跑（含 SLOW=1 / EVAL=1 两笔慢账）；跑完把生产状态退回去
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/_suite.py guard -- \
 		$(MAKE) --no-print-directory DOD_FULL=1 $(VERIFY_ALL)
 
