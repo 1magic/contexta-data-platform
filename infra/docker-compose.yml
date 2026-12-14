@@ -11,7 +11,7 @@ services:
       context: .
       dockerfile: Dockerfile.postgres
     image: contexta/postgres:pg16-bigm
-    container_name: ctx-postgres
+    container_name: ${CTX_CONTAINER_PREFIX:-ctx}-postgres
     environment:
       POSTGRES_USER: ${PG_USER:-contexta}
       POSTGRES_PASSWORD: ${PG_PASSWORD:-contexta_dev}
@@ -32,7 +32,7 @@ services:
       context: .
       dockerfile: Dockerfile.minio
     image: ${MINIO_IMAGE:-contexta/minio:local}
-    container_name: ctx-minio
+    container_name: ${CTX_CONTAINER_PREFIX:-ctx}-minio
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: ${S3_ACCESS_KEY:-minioadmin}
@@ -52,7 +52,7 @@ services:
   minio-init:
     # 同一个镜像里带 server + mc；init 只用其中的 mc。
     image: ${MC_IMAGE:-contexta/minio:local}
-    container_name: ctx-minio-init
+    container_name: ${CTX_CONTAINER_PREFIX:-ctx}-minio-init
     depends_on:
       minio:
         condition: service_healthy
@@ -73,7 +73,7 @@ services:
   # 现在 SQL 归 .sql，compose 只负责把密码通过 psql 变量传进去。
   pg-init:
     image: pgvector/pgvector:pg16
-    container_name: ctx-pg-init
+    container_name: ${CTX_CONTAINER_PREFIX:-ctx}-pg-init
     depends_on:
       postgres:
         condition: service_healthy
@@ -102,7 +102,7 @@ services:
     # 版本一漂，「这周实测过的能力边界」下周就不成立了，排查时会以为是自己的代码坏了。
     # 升级姿势：改 tag → make up → 跑一遍 make verify，别只改数字了事。
     image: ghcr.io/projectnessie/nessie:0.110.1
-    container_name: ctx-nessie
+    container_name: ${CTX_CONTAINER_PREFIX:-ctx}-nessie
     depends_on:
       pg-init:
         condition: service_completed_successfully
@@ -152,7 +152,7 @@ services:
     # 跑着 latest 的话，「实测过」这句话过几天就不成立了。
     # 升级姿势：换 digest → make up → 跑一遍 make verify，别只改 tag 了事。
     image: trinodb/trino@sha256:0d22d9d4333a49dbb3194118d9a14e6726ed90f7eb76afdfe883df90a8b6ece1
-    container_name: ctx-trino
+    container_name: ${CTX_CONTAINER_PREFIX:-ctx}-trino
     depends_on:
       nessie:
         condition: service_healthy
@@ -192,7 +192,7 @@ services:
       context: ..                       # data-platform 仓根：要 infra/requirements-dev.txt
       dockerfile: infra/Dockerfile.daemon
     image: contexta/dagster-daemon:local
-    container_name: ctx-dagster-daemon
+    container_name: ${CTX_CONTAINER_PREFIX:-ctx}-dagster-daemon
     restart: unless-stopped
     depends_on:
       postgres:
