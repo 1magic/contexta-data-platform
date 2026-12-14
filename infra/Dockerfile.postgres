@@ -19,7 +19,7 @@ ARG PG_BIGM_VERSION=v1.2-20261118
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      build-essential postgresql-server-dev-16 curl ca-certificates \
+      build-essential postgresql-server-dev-16 libicu-dev curl ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
 RUN curl -fsSL "https://github.com/pgbigm/pg_bigm/archive/refs/tags/${PG_BIGM_VERSION}.tar.gz" \
