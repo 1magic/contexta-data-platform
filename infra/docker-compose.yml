@@ -27,7 +27,11 @@ services:
       retries: 20
 
   minio:
-    image: minio/minio:latest
+    # MinIO 官方镜像已从 Docker Hub / Quay 移除；从 GitHub Release 固定二进制本地构建。
+    build:
+      context: .
+      dockerfile: Dockerfile.minio
+    image: ${MINIO_IMAGE:-contexta/minio:local}
     container_name: ctx-minio
     command: server /data --console-address ":9001"
     environment:
@@ -46,7 +50,8 @@ services:
 
   # 一次性建桶，跑完就退出（restart: no）
   minio-init:
-    image: minio/mc:latest
+    # 同一个镜像里带 server + mc；init 只用其中的 mc。
+    image: ${MC_IMAGE:-contexta/minio:local}
     container_name: ctx-minio-init
     depends_on:
       minio:

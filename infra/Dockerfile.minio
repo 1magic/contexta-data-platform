@@ -1,0 +1,28 @@
+# MinIO 本地镜像：从 GitHub Release 的固定二进制构建。
+#
+# 为什么不用官方镜像：MinIO 在 2026-09 删除了 Docker Hub 上的 minio/minio、minio/mc，
+# 随后 Quay 也要求认证；dl.min.io 的归档返回 410。新机器/CI 冷拉会直接失败。
+# 这个 Dockerfile 只依赖 GitHub Release 的固定版本资产，不依赖任何容器 registry。
+#
+# 为什么固定 RELEASE 而不是 latest：社区版已经停更，latest 没有意义；
+# 固定版本至少保证 server 和 mc 的版本可复现。升级时改这两个 ARG 并重跑 verify。
+FROM debian:bookworm-slim
+
+ARG MINIO_RELEASE=RELEASE.2025-09-07T16-13-09Z
+ARG MC_RELEASE=RELEASE.2025-08-13T08-35-41Z
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && arch="$(uname -m)"; \
+    case "$arch" in \
+      aarch64|arm64) a=arm64 ;; \
+      *) a=amd64 ;; \
+    esac; \
+    curl -fsSL "https://github.com/minio/minio/releases/download/${MINIO_RELEASE}/minio.linux-${a}.${MINIO_RELEASE}" \
+      -o /usr/local/bin/minio; \
+    curl -fsSL "https://github.com/minio/mc/releases/download/${MC_RELEASE}/mc.linux-${a}.${MC_RELEASE}" \
+      -o /usr/local/bin/mc; \
+    chmod +x /usr/local/bin/minio /usr/local/bin/mc
+
+ENTRYPOINT ["minio"]
