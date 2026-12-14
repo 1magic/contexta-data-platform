@@ -11,7 +11,7 @@
 
 静态校验的四条，都是「改一处忘另一处、且不报错」的地方：
 
-  1. transforms/external_models.yaml 的列 ←→ lakehouse/{raw,parsed,mig}_tables.py
+  1. transforms/external_models.yaml 的列 ←→ lakehouse/{raw,parsed,mig,mirror}_tables.py
      同一份 schema 有多个副本，漂移不会当场报错，只会在 plan 阶段露出一份对不上的列清单。
   2. source → contract → raw_tables → contracts/data/*.schema.json
      源指向一个没建表的契约时，数据会落空，而表本身还在、行数还是 0。
@@ -127,11 +127,15 @@ def run_static() -> int:
         if str(DATA_MODEL) not in sys.path:
             sys.path.insert(0, str(DATA_MODEL))
         from lakehouse.mig_tables import MIG_TABLES
+        from lakehouse.mirror_tables import MIRROR_TABLES
         from lakehouse.parsed_tables import doc_text_schema
         from lakehouse.raw_tables import RAW_TABLES
     except Exception as exc:  # noqa: BLE001 - 缺依赖/路径错，统一按环境错误
         print(f"  ✗ 加载表定义失败：{type(exc).__name__}: {exc}", file=sys.stderr)
         return EXIT_USAGE
+
+    # MIRROR_TABLES 的 key 是 source_id（flex_order），这里按真实表名查。
+    mirror_by_name = {t.name: t for t in MIRROR_TABLES.values()}
 
     def schema_for(bare: str):
         """<schema>.<table> → (Iceberg Schema, None) / (None, 错误) / (None, None)=跳过。"""
@@ -141,7 +145,12 @@ def run_static() -> int:
         schema, table = parts
         if schema == "raw":
             t = RAW_TABLES.get(table)
-            return (t.schema, None) if t else (None, f"raw_tables.py 里没有 {table}")
+            if t:
+                return t.schema, None
+            m = mirror_by_name.get(table)
+            return (m.schema, None) if m else (
+                None, f"raw_tables.py / mirror_tables.py 里没有 {table}"
+            )
         if schema == "bronze" and table == "doc_text":
             return doc_text_schema(), None
         if schema == "mig":
