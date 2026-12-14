@@ -80,6 +80,32 @@ probe:           ## P0 探针：CREATE SCHEMA / TABLE / VIEW / 读回
 	@test -x $(PY) || (echo "先 make env"; exit 1)
 	@$(PY) $(PLATFORM)/verify/probe_catalog.py
 
+# Spark 网关的 Iceberg runtime jar。宿主机 CLI 和 dagster-daemon 容器**共用这一份**
+# （容器里只读挂到 /spark-cache，见 docker-compose.yml），所以版本只有一个来源。
+#
+# 为什么不用 `spark.jars.packages` 让 Spark 自己去 Maven 下：那要在每次起会话时联网解析依赖，
+# 而且下到 Ivy 缓存里的东西不受这里管 —— 离线 / 镜像源出问题时排查成本高得离谱。
+# 这里一次性下到固定位置，跑不起来就是文件不在，一句话能定位。
+#
+# 版本互相咬死：jar 名字里的 `3.5_2.12` 对应 pyspark 的 Spark 3.5 + Scala 2.12
+# （requirements-dev.txt 里钉了 pyspark 3.5.x）。改这里要连着改那个。
+ICEBERG_VERSION  := 1.7.1
+SPARK_SCALA      := 3.5_2.12
+SPARK_CACHE_DIR  := $(HOME)/.cache/contexta-spark
+SPARK_JAR_BASE   := https://repo1.maven.org/maven2/org/apache/iceberg
+SPARK_JARS       := $(SPARK_CACHE_DIR)/jars/iceberg-spark-runtime-$(SPARK_SCALA)-$(ICEBERG_VERSION).jar \
+                    $(SPARK_CACHE_DIR)/jars/iceberg-aws-bundle-$(ICEBERG_VERSION).jar
+
+spark-setup:     ## Spark 作业的一次性准备：下 Iceberg jar + 写宿主机 hosts 覆盖（幂等）
+	@mkdir -p $(SPARK_CACHE_DIR)/jars
+	@curl -fL --retry 3 -o $(SPARK_CACHE_DIR)/jars/iceberg-spark-runtime-$(SPARK_SCALA)-$(ICEBERG_VERSION).jar \
+		$(SPARK_JAR_BASE)/iceberg-spark-runtime-$(SPARK_SCALA)/$(ICEBERG_VERSION)/iceberg-spark-runtime-$(SPARK_SCALA)-$(ICEBERG_VERSION).jar
+	@curl -fL --retry 3 -o $(SPARK_CACHE_DIR)/jars/iceberg-aws-bundle-$(ICEBERG_VERSION).jar \
+		$(SPARK_JAR_BASE)/iceberg-aws-bundle/$(ICEBERG_VERSION)/iceberg-aws-bundle-$(ICEBERG_VERSION).jar
+	@printf '127.0.0.1 localhost\n127.0.0.1 minio\n' > $(SPARK_CACHE_DIR)/hosts
+	@echo "jar 就绪：$(SPARK_JARS)"
+	@echo "hosts 就绪：$(SPARK_CACHE_DIR)/hosts（minio → 127.0.0.1，只给宿主机用）"
+
 test:            ## 跑契约测试（1 正 N 反）
 	@test -x $(PY) || (echo "先 make env"; exit 1)
 	@$(PY) -m pytest $(DATA_MODEL)/tests -q
