@@ -37,7 +37,8 @@ services:
       retries: 20
 
   minio:
-    image: minio/minio:latest
+    # 镜像可配置：GitHub runner 未登录拉 Docker Hub 会被限流，CI 用 Quay 源。
+    image: ${MINIO_IMAGE:-minio/minio:latest}
     container_name: ${CTX_CONTAINER_PREFIX:-ctx}-minio
     command: server /data --console-address ":9001"
     environment:
@@ -56,7 +57,7 @@ services:
 
   # 一次性建桶，跑完就退出（restart: no）
   minio-init:
-    image: minio/mc:latest
+    image: ${MC_IMAGE:-minio/mc:latest}
     container_name: ${CTX_CONTAINER_PREFIX:-ctx}-minio-init
     depends_on:
       minio:
