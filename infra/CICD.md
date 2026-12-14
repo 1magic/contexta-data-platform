@@ -102,17 +102,20 @@
 
 1. `plan_guard.py --static`：校验声明层自洽——
    `external_models.yaml` ↔ `lakehouse/*_tables.py` 的列、source ↔ 契约 ↔ raw 表、模型文件 ↔ 模型名、SQL 引用的表能否解析；
-2. `pytest data-model/tests`：契约的 1 正 N 反；
-3. `sqlmesh lint`：模型静态 lint。
+2. `pytest data-model/tests`：契约的 1 正 N 反。
 
 这一层不连任何服务，几十秒内出结果。**它红 = 改动本身不自洽**，先修它，不用看 bot。
+
+> `sqlmesh lint` 已从 static 移到 bot job：它加载 `config.py` 时会实例化 spark gateway
+> 并连 Iceberg REST，必须先有测试栈。
 
 **job `sqlmesh-bot`（仅在 PR 上跑）**
 
 1. checkout **PR 的 merge ref**（`refs/pull/<n>/merge`），保证 plan 的是"合并后"的样子；
 2. 起测试栈（PG / MinIO / Nessie / Trino）并等就绪；
 3. 建 Iceberg 表（`raw` / `bronze.doc_text` / `mig`）——外部表声明需要真实表存在；
-4. 跑官方 bot：
+4. 跑 `sqlmesh lint`（加载 spark gateway 并连 Iceberg REST，需要测试栈就绪）；
+5. 跑官方 bot：
 
    ```bash
    sqlmesh_cicd -p transforms github --token "$GITHUB_TOKEN" run-all
@@ -281,7 +284,7 @@ make refgc REFGC=plan          # 回收旧 tag
 - 不在 CI 里自动合并 PR；
 - 不在 CI 里跑 `ingest` / `seed`（PR 环境 plan 不需要数据）；
 - 没有 SQLMesh 模型单测（`run-tests` 在 0 测试下视为通过）；
-- bot 的 linter 关闭，lint 放在 `static` job；
+- bot 的自动 linter 关闭；显式 `sqlmesh lint` 放在 bot job（需要测试栈）；
 - CI 只跑测试栈，生产 plan 永远在部署机上人工出；
 - Breaking 由 `plan_guard --plan` 阻断；`allow-breaking` label 是显式放行口；
 - `sqlmesh-bot` 需要在分支保护里设为 required check，否则门不生效。
@@ -312,8 +315,8 @@ make -C data-platform/infra verify-quick    # 日常回归
 python data-platform/verify/plan_guard.py --static   # 声明层一致性
 
 # ── CI（自动，PR 上）────────────────────────────────────
-# static:      plan_guard --static + pytest + sqlmesh lint
-# sqlmesh-bot: 起测试栈 + sqlmesh_cicd run-all（PR 环境 plan + 注释）
+# static:      plan_guard --static + pytest
+# sqlmesh-bot: 起测试栈 + sqlmesh lint + sqlmesh_cicd run-all（PR 环境 plan + 注释）
 
 # ── 部署机（发布）───────────────────────────────────────
 git -C data-platform pull && git -C data-model pull
