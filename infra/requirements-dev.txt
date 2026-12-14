@@ -18,6 +18,11 @@ psycopg[binary]>=3.2
 #     报错文案给的修法就是 `pip install "sqlmesh[postgres]"`，装的就是这个。
 psycopg2-binary>=2.9
 
+# ── data-model（业务库连接器）────────────────────────────────────────
+# MySQL 连接器用纯 Python 驱动，不依赖 libmysqlclient。
+# 源 YAML 只写 credential_ref，账号密码从环境变量注入（见 ingest/credentials.py）。
+pymysql>=1.1
+
 # ── data-model（湖仓侧：写 Iceberg + 接入作业 + 契约测试） ─────────
 jsonschema>=4.21
 pytest>=8.0

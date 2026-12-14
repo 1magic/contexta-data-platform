@@ -4,6 +4,9 @@
 > 记的是坑与设计理由）。两份不重叠：这里只写入口、参数、预期输出、出错先看哪。
 >
 > 所有示例输出都是**真跑出来的**（2026-12-08，本机），不是示意。
+>
+> **开发到发布的流程契约**（环境、生命周期、并发/回滚、P2/P3/P4 接口）见
+> [`WORKFLOW.md`](WORKFLOW.md)；本文只讲“怎么用”。
 
 ---
 
@@ -77,6 +80,73 @@ ctx-trino            Up 3 days (healthy)
 | 看检索效果 | `make api` → 打开 `/docs` → 调 `/rag/answer` | 1 分钟 |
 | 灌一批新文档走完全链路 | `make seed-corpus` → `make ingest` → `make parse` → `make index` | 10~15 分钟 |
 | 确认系统没退化 | `make verify` | 12 分钟（34 项 DoD，近千条断言） |
+
+### 1.4 双栈：测试环境跑同一套 SQLMesh 脚本
+
+**一份代码、一个 `transforms/` 项目，跑在两套互不相干的栈上。** 所有命令加 `STACK=test`
+就切到测试栈；不加就是生产（`prod`），旧命令一字不用改。
+
+> **两种用法都支持**：只起一套（最常见）或两套同时跑（同一个脚本要在两边各跑一遍）。
+> 测试栈的端口已经和生产错开，所以同时起不冲突；只起一套时这些端口也无害 ——
+> 它让「跑错栈」表现为 Connection refused，而不是悄悄连上另一套并写进去。
+
+```bash
+make up       STACK=test        # 起测试栈（生产栈可以同时在跑）
+make migrate  STACK=test        # 建 ops/gov/idx（测试栈自己的 PG）
+make ingest SRC=biz_test STACK=test
+make plan     STACK=test        # 只出计划
+make transform STACK=test       # 应用 + restate（EXTERNAL 表必须显式触发）
+
+make stack    STACK=test        # 随时看「这条命令会打到哪个地址」
+make down     STACK=test        # 停掉测试栈（保留数据卷）
+```
+
+隔离靠四样东西，端口只是其中最不容易出错的那一道：
+
+| | 生产 | 测试 |
+|---|---|---|
+| compose 项目 / 命名卷 | `contexta` / `contexta_pg_data` | `contexta-test` / `contexta-test_pg_data` |
+| 容器名前缀 | `ctx-` | `ctx-test-` |
+| bucket / warehouse | `contexta` | `contexta-test` |
+| 宿主端口 | 8080 / 5432 / 9000 / 19120 | 8081 / 5433 / 9100 / 19121 |
+
+测试 BI 连对应栈的 Trino 查 silver 表（视图是 `CREATE OR REPLACE VIEW`，切换原子）：
+
+```sql
+-- 测试栈: localhost:8081   （生产栈: localhost:8080）
+SELECT * FROM iceberg.silver.doc_object;
+SELECT * FROM iceberg.silver.ticket_current;
+SELECT * FROM iceberg.silver.doc_chunk;
+```
+
+**什么会随栈变、什么不会：**
+
+| 内容 | 随栈变？ |
+|---|---|
+| `transforms/models/**/*.sql` / `external_models.yaml` | ❌ 完全不改 |
+| 模型名 / `gateway: trino` / `dialect` / `start` | ❌ 它们进 snapshot metadata，改了 = breaking |
+| Trino / PG 的连接（host·port），SQLMesh state 库 | ✅ `.env.test` + `SQLMESH__*` 覆盖 |
+
+**三条红线**（少一条就会串台，而且都不报错）：
+
+1. **state 库必须是另一个 PG 实例**（compose 项目名隔离命名卷 + `PG_PORT` 错开）。
+   共用 state 时，测试栈 `plan` 完，生产栈会认为「模型没变、表都在」而**静默跳过**。
+2. **桶必须分开**（`S3_BUCKET` 不同）。Nessie 的 warehouse location 是单值，两个 catalog
+   指向同一批 S3 路径会互相把对方的文件当孤儿。
+3. **容器名 / compose 项目名必须分开**（`CTX_CONTAINER_PREFIX` / `COMPOSE_PROJECT_NAME`）。
+
+**dev 环境怎么用**：`make plan-dev STACK=test` 把视图建到 `silver__dev`，生产的
+`silver.doc_chunk` 不受影响，用来验「这段 SQL 语义对不对」。
+⚠️ dev 环境**不要** `--restate-model`：同一个栈里 dev 和 prod 共享物理表
+（fingerprint 相同就复用），restate 会真的重写它，生产视图跟着变。
+
+**发布到生产**：SQLMesh 没有跨栈 promote。测试栈验过之后，在生产栈重跑同一份代码：
+
+```bash
+make plan STACK=prod && make transform STACK=prod
+```
+
+`transforms/` 在两边跑出的是同一批 fingerprint，只是写进各自的 Nessie / warehouse。
 
 ---
 

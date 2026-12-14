@@ -8,6 +8,8 @@
 **只想用起来：[`infra/USAGE.md`](infra/USAGE.md)** —— 入口、参数、预期输出、出错先看哪。
 README 讲「为什么这样做」，USAGE 讲「怎么用」。
 
+**CI/CD 流程：[`infra/CICD.md`](infra/CICD.md)** —— 改了模型后 CI 跑什么、怎么上线、怎么回滚。
+
 > 没有自研前端：对外只有 JSON 接口，界面用现成的五个（Swagger / Dagster / Trino /
 > MinIO Console / Nessie）。见 USAGE 第 0 节。
 

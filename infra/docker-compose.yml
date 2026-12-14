@@ -1,6 +1,16 @@
 # Contexta · 地基四件套（P0 第一步：只要能起来、能连通，别的一概不加）
 # 用法：在仓库根目录 make up / make health / make probe
-name: contexta
+#
+# ── 双栈（STACK=prod|test）──────────────────────────────────────────────
+# 同一个文件要能起两套互不相干的栈。四个维度全部参数化，缺一个都会「起得来但串台」：
+#   · 项目名   COMPOSE_PROJECT_NAME —— 决定命名卷（pg_data / minio_data）归属
+#   · 容器名   CTX_CONTAINER_PREFIX —— container_name 是全局的，重名会直接起不来
+#   · 桶名     S3_BUCKET —— Nessie 的 warehouse 是单值，两个栈指向同一个前缀会互相删文件
+#   · 宿主端口 PG/MINIO/NESSIE/TRINO_PORT —— 默认两套**错开**（见 .env.test），
+#     所以两套可以同时跑；只起一套时错开也仍然有意义：跑错栈会表现为连不上，
+#     而不是悄悄连上另一套。
+# 默认值 = 原来的单栈行为，所以不带 STACK 的旧命令一字不用改。
+name: ${COMPOSE_PROJECT_NAME:-contexta}
 
 services:
   postgres:
@@ -11,13 +21,13 @@ services:
       context: .
       dockerfile: Dockerfile.postgres
     image: contexta/postgres:pg16-bigm
-    container_name: ctx-postgres
+    container_name: ${CTX_CONTAINER_PREFIX:-ctx}-postgres
     environment:
       POSTGRES_USER: ${PG_USER:-contexta}
       POSTGRES_PASSWORD: ${PG_PASSWORD:-contexta_dev}
       POSTGRES_DB: ${PG_DATABASE:-contexta}
     ports:
-      - "5432:5432"
+      - "${PG_PORT:-5432}:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
     healthcheck:
@@ -28,14 +38,14 @@ services:
 
   minio:
     image: minio/minio:latest
-    container_name: ctx-minio
+    container_name: ${CTX_CONTAINER_PREFIX:-ctx}-minio
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: ${S3_ACCESS_KEY:-minioadmin}
       MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-minioadmin}
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "${MINIO_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
     volumes:
       - minio_data:/data
     healthcheck:
@@ -47,7 +57,7 @@ services:
   # 一次性建桶，跑完就退出（restart: no）
   minio-init:
     image: minio/mc:latest
-    container_name: ctx-minio-init
+    container_name: ${CTX_CONTAINER_PREFIX:-ctx}-minio-init
     depends_on:
       minio:
         condition: service_healthy
@@ -68,7 +78,7 @@ services:
   # 现在 SQL 归 .sql，compose 只负责把密码通过 psql 变量传进去。
   pg-init:
     image: pgvector/pgvector:pg16
-    container_name: ctx-pg-init
+    container_name: ${CTX_CONTAINER_PREFIX:-ctx}-pg-init
     depends_on:
       postgres:
         condition: service_healthy
@@ -97,7 +107,7 @@ services:
     # 版本一漂，「这周实测过的能力边界」下周就不成立了，排查时会以为是自己的代码坏了。
     # 升级姿势：改 tag → make up → 跑一遍 make verify，别只改数字了事。
     image: ghcr.io/projectnessie/nessie:0.110.1
-    container_name: ctx-nessie
+    container_name: ${CTX_CONTAINER_PREFIX:-ctx}-nessie
     depends_on:
       pg-init:
         condition: service_completed_successfully
@@ -133,7 +143,7 @@ services:
       CTXS3_NAME: ${S3_ACCESS_KEY:-minioadmin}
       CTXS3_SECRET: ${S3_SECRET_KEY:-minioadmin}
     ports:
-      - "19120:19120"
+      - "${NESSIE_PORT:-19120}:19120"
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:19120/api/v1/config || exit 1"]
       interval: 5s
@@ -147,14 +157,14 @@ services:
     # 跑着 latest 的话，「实测过」这句话过几天就不成立了。
     # 升级姿势：换 digest → make up → 跑一遍 make verify，别只改 tag 了事。
     image: trinodb/trino@sha256:0d22d9d4333a49dbb3194118d9a14e6726ed90f7eb76afdfe883df90a8b6ece1
-    container_name: ctx-trino
+    container_name: ${CTX_CONTAINER_PREFIX:-ctx}-trino
     depends_on:
       nessie:
         condition: service_healthy
       minio:
         condition: service_healthy
     ports:
-      - "8080:8080"
+      - "${TRINO_PORT:-8080}:8080"
     environment:
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
       S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin}
@@ -187,7 +197,7 @@ services:
       context: ..                       # data-platform 仓根：要 infra/requirements-dev.txt
       dockerfile: infra/Dockerfile.daemon
     image: contexta/dagster-daemon:local
-    container_name: ctx-dagster-daemon
+    container_name: ${CTX_CONTAINER_PREFIX:-ctx}-dagster-daemon
     restart: unless-stopped
     depends_on:
       postgres:
@@ -199,15 +209,27 @@ services:
       PG_PASSWORD: ${PG_PASSWORD:-contexta_dev}
       PG_DATABASE: ${PG_DATABASE:-contexta}
       DAGSTER_DB_PASSWORD: ${DAGSTER_DB_PASSWORD:-contexta_dagster_dev}
-      SQLMESH__GATEWAYS__TRINO__STATE_CONNECTION__PASSWORD: ${SQLMESH_DB_PASSWORD:-contexta_sqlmesh_dev}
 
       # 地址全部要换成 host 网关：容器里的 localhost 是容器自己。
       # 少了任何一条，症状都是「宿主机跑得好好的，容器里的 run 全红」——
       # 而且报错长得像数据问题（连不上 Trino / 查不到证据表）。
       DAGSTER_PG_HOST: host.docker.internal
       PG_HOST: host.docker.internal
-      SQLMESH__GATEWAYS__TRINO__CONNECTION__HOST: host.docker.internal
-      SQLMESH__GATEWAYS__TRINO__STATE_CONNECTION__HOST: host.docker.internal
+
+      # 端口也必须显式给：宿主机端口在双栈下是错开的（5433 / 8081），
+      # 而 config.yaml 和 dagster.yaml 里写的是 5432 / 8080。
+      # 漏了这几行的症状和「主机名漏了」一模一样：容器里的 run 连到**另一套栈**上 ——
+      # 测试栈的整点 run 写进生产 PG / 生产 Nessie，而且不报错。
+      # DAGSTER_PG_PORT 由 dagster.yaml 的 {env: DAGSTER_PG_PORT} 读取。
+      PG_PORT: ${PG_PORT:-5432}
+      DAGSTER_PG_PORT: ${PG_PORT:-5432}
+      TRINO_PORT: ${TRINO_PORT:-8080}
+      CONTEXTA_TRINO_PORT: ${TRINO_PORT:-8080}
+
+      # 幂等：容器里的 run-daemon.sh 要 source 哪一份 env 文件。
+      # 不设的话它会去 source 宿主机挂进来的 infra/.env —— 那是**另一套栈**的配置。
+      # （run-daemon.sh 的「补缺不覆盖」会挡住大部分串台，但默认值不该靠它兜。）
+      CONTEXTA_ENV_FILE: /ctx/data-platform/infra/${STACK_ENV_FILE:-.env}
 
       # SQLMesh 的模型定义缓存默认落在**项目目录**的 `.cache/` 下，而容器里 /ctx 是只读挂载。
       # 这一条的症状特别阴：**模型没变时一切正常**（全是缓存命中，一个字节都不写），
@@ -241,13 +263,16 @@ services:
       # 这也是为什么「网关配了」不等于「Trino 配了」：网关是 SQLMesh 的私有通道，
       # 解析、证据查询、数据文件校验都自己 connect()，一条都不经过它。
       #
-      # 端口不在这里设：两个仓的默认值都是 8080，和容器外一致。
-      # 真改端口时**两个名字都要改**，只改一个的症状和上面完全一样。
+      # 端口的覆盖在**上面**（TRINO_PORT / CONTEXTA_TRINO_PORT / PG_PORT）。
+      # 这里只留一句提醒：改端口时两个名字都要改，只改一个的症状和地址漏了完全一样。
       TRINO_HOST: host.docker.internal
       CONTEXTA_TRINO_HOST: host.docker.internal
 
-      S3_ENDPOINT: http://host.docker.internal:9000
-      CONTEXTA_CATALOG_URI: http://host.docker.internal:19120/iceberg/
+      # 三个地址都要带端口变量，理由同上面的 PG_PORT / TRINO_PORT：
+      # 默认值让单栈行为不变，双栈时由 .env.test 覆盖成宿主机的错开端口。
+      S3_ENDPOINT: http://host.docker.internal:${MINIO_PORT:-9000}
+      CONTEXTA_CATALOG_URI: http://host.docker.internal:${NESSIE_PORT:-19120}/iceberg/
+      CONTEXTA_WAREHOUSE: s3://${S3_BUCKET:-contexta}/warehouse
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
       S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin}
 

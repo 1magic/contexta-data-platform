@@ -51,6 +51,9 @@ import psycopg
 import yaml
 
 PLATFORM = Path(__file__).resolve().parents[1]
+# 容器名跟栈走（见 infra/.env.test 的 CTX_CONTAINER_PREFIX）。m10 会 stop/start 这个容器，
+# 名字写死的话，`STACK=test` 下拉起来的会是**生产**的 daemon。
+DAEMON_CONTAINER = f"{os.environ.get('CTX_CONTAINER_PREFIX', 'ctx')}-dagster-daemon"
 CTX = PLATFORM.parent
 ORCHESTRATION = PLATFORM / "orchestration"
 DAGSTER_HOME = PLATFORM / ".dagster"
@@ -375,11 +378,11 @@ def _run() -> int:
         # 「不要同时开两个 daemon」是我们写在 README 里的纪律，DoD 自己更得守。
         paused = False
         probe = subprocess.run(
-            ["docker", "inspect", "-f", "{{.State.Running}}", "ctx-dagster-daemon"],
+            ["docker", "inspect", "-f", "{{.State.Running}}", DAEMON_CONTAINER],
             capture_output=True, text=True,
         )
         if probe.returncode == 0 and probe.stdout.strip() == "true":
-            subprocess.run(["docker", "stop", "ctx-dagster-daemon"],
+            subprocess.run(["docker", "stop", DAEMON_CONTAINER],
                            capture_output=True, text=True, timeout=120)
             paused = True
         check("常驻 daemon 已临时让位（同一时刻只有一个 daemon 看调度状态）",
@@ -570,7 +573,7 @@ def _run() -> int:
             # 把常驻服务还给人家。放在同一个 finally 里：中途 return 4 也必须恢复，
             # 否则一次失败的 DoD 会把生产上的定时器留在停止状态。
             if paused:
-                subprocess.run(["docker", "start", "ctx-dagster-daemon"],
+                subprocess.run(["docker", "start", DAEMON_CONTAINER],
                                capture_output=True, text=True, timeout=120)
 
     finally:

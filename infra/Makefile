@@ -17,7 +17,10 @@ CTX      := $(abspath $(PLATFORM)/..)
 DATA_MODEL ?= $(CTX)/data-model
 
 PY       := $(CTX)/.venv/bin/python
-SQLMESH  := $(CTX)/.venv/bin/sqlmesh
+SQLMESH_BIN := $(CTX)/.venv/bin/sqlmesh
+# 带 Spark/Iceberg 兼容补丁的 CLI；上游修好后 apply() 自动 no-op。
+# 补丁与移除条件见 data-model/transforms/sqlmesh_spark_compat.py。
+SQLMESH  := $(PY) $(DATA_MODEL)/transforms/sqlmesh_patched.py
 DAGSTER  := $(CTX)/.venv/bin/dagster
 DAGSTER_DAEMON := $(CTX)/.venv/bin/dagster-daemon
 TRANSFORMS := $(DATA_MODEL)/transforms
@@ -25,8 +28,34 @@ ORCHESTRATION := $(PLATFORM)/orchestration
 # 本地运行态（compute log / 旧 SQLite 残留），配置本体在 orchestration/dagster.yaml
 DAGSTER_HOME := $(PLATFORM)/.dagster
 COMPOSE  := $(INFRA)/docker-compose.yml
-ENV_FILE := $(INFRA)/.env
 REQ      := $(INFRA)/requirements-dev.txt
+
+# ── 双栈：STACK=prod（默认）| test ──────────────────────────────────────
+# 同一份代码、同一份 SQLMesh 项目，跑在两套互不相干的栈上。
+#
+# 为什么环境名不跟着改（两边都叫 `prod`）：SQLMesh 的模型名 / 网关名 / dialect 会写进
+# snapshot 的 metadata，按环境改它们 = 每次切栈都是一次 breaking change。而两套栈各有
+# 独立的 PG（state 库）和独立的 Nessie（warehouse），环境名相同不会串台 ——
+# 串台只会来自「共用一个 state 库」，那是靠 .env.test 的 PG_PORT 隔离的。
+#
+# 只参数化三类东西：**连接**（SQLMESH__*）、**env 文件**、**compose 项目名/端口**。
+STACK ?= prod
+ifeq ($(filter $(STACK),prod test),)
+$(error STACK 只能是 prod 或 test，现在是 '$(STACK)'（例：make up STACK=test）)
+endif
+# deploy 只允许生产栈；在解析期拒绝，避免顺手生成 test 栈的 env 文件。
+ifneq ($(filter deploy,$(MAKECMDGOALS)),)
+ifneq ($(STACK),prod)
+$(error deploy 只允许 STACK=prod（现在是 '$(STACK)'）)
+endif
+endif
+STACK_ENV_FILE := $(if $(filter test,$(STACK)),.env.test,.env)
+ENV_FILE       := $(INFRA)/$(STACK_ENV_FILE)
+# data-model 自己的 env（另一份文件：两仓不共享配置，只靠 Makefile 看见两边）。
+# 缺了它时 data-model 会退到代码里的默认值 = localhost:19120，也就是**生产**，
+# 所以测试栈必须要有；生产栈没有它也等价于默认值，行为不变。
+MODEL_ENV_FILE := $(DATA_MODEL)/$(STACK_ENV_FILE)
+STACK_PREREQS  := $(ENV_FILE) $(if $(filter test,$(STACK)),$(MODEL_ENV_FILE),)
 
 .DEFAULT_GOAL := help
 
@@ -53,13 +82,31 @@ env:             ## 建 .venv 并装两侧依赖（.venv 在工作区根，两�
 	@$(CTX)/.venv/bin/pip -q install -r $(REQ)
 	@echo ".venv 就绪：$(CTX)/.venv"
 
-$(ENV_FILE):
-	@cp $(INFRA)/.env.example $@ && echo "已生成 infra/.env（默认值都是开发用，别带进发布）"
+stack:           ## 看当前栈会把命令发到哪个地址（STACK=prod|test 切换）
+	@echo "STACK        = $(STACK)"
+	@printf 'ENV_FILE     = %s %s\n' "$(ENV_FILE)" \
+		"$$([ -f '$(ENV_FILE)' ] && echo '(存在)' || echo '(缺 —— make up 会从 $(STACK_ENV_FILE).example 生成)')"
+	@printf 'MODEL_ENV    = %s %s\n' "$(MODEL_ENV_FILE)" \
+		"$$([ -f '$(MODEL_ENV_FILE)' ] && echo '(存在)' || echo '(缺 —— data-model 会用代码默认值)')"
+	@if [ -f '$(ENV_FILE)' ]; then _f='$(ENV_FILE)'; else _f='$(INFRA)/$(STACK_ENV_FILE).example'; echo "  （暂无 $(STACK_ENV_FILE)，下面按模板 $(STACK_ENV_FILE).example 显示）"; fi; \
+		set -a; . "$$_f"; set +a; \
+		printf '  compose项目 = %s\n' "$${COMPOSE_PROJECT_NAME:-contexta}"; \
+		printf '  trino       = localhost:%s\n' "$${TRINO_PORT:-8080}"; \
+		printf '  postgres    = localhost:%s\n' "$${PG_PORT:-5432}"; \
+		printf '  nessie      = localhost:%s\n' "$${NESSIE_PORT:-19120}"; \
+		printf '  minio       = localhost:%s (console %s)\n' "$${MINIO_PORT:-9000}" "$${MINIO_CONSOLE_PORT:-9001}"; \
+		printf '  桶          = %s\n' "$${S3_BUCKET:-contexta}"
 
-up: $(ENV_FILE)  ## 起四个地基容器 + 常驻 daemon（首次会构建镜像）
+$(ENV_FILE):
+	@cp $(INFRA)/$(STACK_ENV_FILE).example $@ && echo "已生成 infra/$(STACK_ENV_FILE)（STACK=$(STACK)）"
+
+$(MODEL_ENV_FILE):
+	@cp $(DATA_MODEL)/$(STACK_ENV_FILE).example $@ && echo "已生成 data-model/$(STACK_ENV_FILE)（STACK=$(STACK)）"
+
+up: $(STACK_PREREQS)  ## 起四个地基容器 + 常驻 daemon（首次会构建镜像）；STACK=test 起测试栈
 	docker compose -f $(COMPOSE) --env-file $(ENV_FILE) up -d
 	@echo ""
-	@echo "等 trino 起来大约 30–60 秒，用 make health 看"
+	@echo "栈 $(STACK)：等 trino 起来大约 30–60 秒，用 make health STACK=$(STACK) 看"
 
 ps:              ## 看容器状态
 	@docker compose -f $(COMPOSE) --env-file $(ENV_FILE) ps
@@ -69,7 +116,9 @@ health:          ## 四项连通性检查
 	@docker compose -f $(COMPOSE) --env-file $(ENV_FILE) ps --format 'table {{.Name}}\t{{.Status}}'
 	@echo ""
 	@echo "[2/4] Nessie /api/v1/config"
-	@curl -sf http://localhost:19120/api/v1/config >/dev/null && echo "  OK" || echo "  FAIL（nessie 没起来）"
+	@set -a; [ -f $(ENV_FILE) ] && . $(ENV_FILE); set +a; \
+		curl -sf http://localhost:$${NESSIE_PORT:-19120}/api/v1/config >/dev/null \
+		&& echo "  OK (localhost:$${NESSIE_PORT:-19120})" || echo "  FAIL（nessie 没起来）"
 	@echo "[3/4] MinIO 桶"
 	@docker compose -f $(COMPOSE) --env-file $(ENV_FILE) run --rm --entrypoint sh minio-init -c \
 		"mc alias set local http://minio:9000 minioadmin minioadmin >/dev/null && mc ls local" 2>/dev/null || echo "  FAIL"
@@ -78,7 +127,7 @@ health:          ## 四项连通性检查
 
 probe:           ## P0 探针：CREATE SCHEMA / TABLE / VIEW / 读回
 	@test -x $(PY) || (echo "先 make env"; exit 1)
-	@$(PY) $(PLATFORM)/verify/probe_catalog.py
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/probe_catalog.py
 
 # Spark 网关的 Iceberg runtime jar。宿主机 CLI 和 dagster-daemon 容器**共用这一份**
 # （容器里只读挂到 /spark-cache，见 docker-compose.yml），所以版本只有一个来源。
@@ -111,10 +160,11 @@ spark-setup:     ## Spark 作业的一次性准备：下 Iceberg jar + 写宿主
 # 一边全绿另一边全红是这套环境最可能的失败形态。只看一边永远发现不了。
 verify-spark:    ## DoD：Spark 运行时五段（java/pyspark、jar、catalog、真读表、真写表）WHERE=container 走容器
 ifeq ($(WHERE),container)
-	@docker compose -f $(COMPOSE) --env-file $(ENV_FILE) exec -T dagster-daemon \
+	@set -a; [ -f $(ENV_FILE) ] && . $(ENV_FILE); set +a; \
+		docker compose -f $(COMPOSE) --env-file $(ENV_FILE) exec -T dagster-daemon \
 		python /ctx/data-platform/verify/probe_spark.py \
 		--jars /spark-cache/jars/iceberg-spark-runtime-$(SPARK_SCALA)-$(ICEBERG_VERSION).jar,/spark-cache/jars/iceberg-aws-bundle-$(ICEBERG_VERSION).jar \
-		--nessie http://host.docker.internal:19120/iceberg/ \
+		--nessie http://host.docker.internal:$${NESSIE_PORT:-19120}/iceberg/ \
 		--s3 http://minio:9000
 else
 	@test -x $(PY) || (echo "先 make env"; exit 1)
@@ -125,9 +175,29 @@ test:            ## 跑契约测试（1 正 N 反）
 	@test -x $(PY) || (echo "先 make env"; exit 1)
 	@$(PY) -m pytest $(DATA_MODEL)/tests -q
 
-WITH_ENV = set -a; [ -f $(ENV_FILE) ] && . $(ENV_FILE); set +a; \
+WITH_ENV = if [ "$(STACK)" = test ] && [ ! -f "$(ENV_FILE)" ]; then \
+             echo "[FATAL] STACK=test 但 $(ENV_FILE) 不存在 —— 先 make up STACK=test。" >&2; \
+             echo "        不自动兜底的原因：缺文件的下一步就是连到 localhost:8080/5432，也就是生产。" >&2; \
+             exit 78; fi; \
+           set -a; [ -f $(ENV_FILE) ] && . $(ENV_FILE); set +a; \
+           export CONTEXTA_ENV_FILE="$(ENV_FILE)"; \
            export JAVA_TOOL_OPTIONS="-Djdk.net.hosts.file=$(SPARK_CACHE_DIR)/hosts $${JAVA_TOOL_OPTIONS:-}"; \
-           { [ -n "$$SQLMESH_DB_PASSWORD" ] && export SQLMESH__GATEWAYS__TRINO__STATE_CONNECTION__PASSWORD="$$SQLMESH_DB_PASSWORD"; } || true;
+           export CONTEXTA_CATALOG_URI="$${CONTEXTA_CATALOG_URI:-http://localhost:$${NESSIE_PORT:-19120}/iceberg/}"; \
+           export CONTEXTA_WAREHOUSE="$${CONTEXTA_WAREHOUSE:-s3://$${S3_BUCKET:-contexta}/warehouse}"; \
+           export S3_ENDPOINT="$${S3_ENDPOINT:-http://localhost:$${MINIO_PORT:-9000}}"; \
+           export DAGSTER_PG_PORT="$${DAGSTER_PG_PORT:-$${PG_PORT:-5432}}";
+
+# data-model 侧（另一个仓、另一份 env、另一套变量名）。
+# 它读 CONTEXTA_CATALOG_URI / CONTEXTA_WAREHOUSE / S3_ENDPOINT / PG_* —— 都不是平台侧的名字。
+# 不套这一层，测试栈的接入/解析作业会用代码默认值 localhost:19120/9000，
+# 也就是**把测试数据写进生产 Iceberg**，而占用的是 data-model 的受限角色权限。
+WITH_MODEL_ENV = if [ "$(STACK)" = test ] && [ ! -f "$(MODEL_ENV_FILE)" ]; then \
+                   echo "[FATAL] STACK=test 但 $(MODEL_ENV_FILE) 不存在 —— 先 make up STACK=test。" >&2; \
+                   echo "        缺了它，接入/解析作业会退到代码默认值 localhost:19120 = 生产 Iceberg。" >&2; \
+                   exit 78; fi; \
+                 set -a; [ -f $(MODEL_ENV_FILE) ] && . $(MODEL_ENV_FILE); set +a; \
+                 export CONTEXTA_ENV_FILE="$(MODEL_ENV_FILE)"; \
+                 export JAVA_TOOL_OPTIONS="-Djdk.net.hosts.file=$(SPARK_CACHE_DIR)/hosts $${JAVA_TOOL_OPTIONS:-}";
 # JAVA_TOOL_OPTIONS 那一行是**只给宿主机**的补丁，别搬进 compose。
 # 宿主机解析不到 `minio`（Nessie 下发的 s3.endpoint 是容器内主机名），要把它指到 127.0.0.1；
 # 容器里 minio 是真主机名，指到 127.0.0.1 反而错。宿主机侧的 Spark 作业也吃这个变量。
@@ -160,82 +230,153 @@ migrate-status: $(ENV_FILE)  ## 看迁移状态，不执行
 migrate-digest:  ## 打迁移文件的模板哈希（checksum 口径：渲染前；不连库）
 	@$(PY) $(INFRA)/migrate.py --digest
 
-raw:             ## 建 raw 表（data-model，幂等）
+raw: $(STACK_PREREQS)  ## 建 raw 表（data-model，幂等）
 	@test -x $(PY) || (echo "先 make env"; exit 1)
-	@cd $(DATA_MODEL) && $(PY) -m lakehouse.raw_tables ensure
+	@$(WITH_MODEL_ENV) cd $(DATA_MODEL) && $(PY) -m lakehouse.raw_tables ensure
 
-raw-list:        ## 打出 raw 表定义
+raw-list:        ## 打出 raw 表定义（纯静态，不连任何东西）
 	@cd $(DATA_MODEL) && $(PY) -m lakehouse.raw_tables list
 
 verify-pg: $(ENV_FILE)   ## DoD：结构在 + 迁移幂等 + 权限边界
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m1_pg_state.py
 
 verify-raw:      ## DoD：raw 层结构对/写得进/锚点是(ref,hash)/Trino 读得到
-	@cd $(DATA_MODEL) && $(PY) verify/m1_raw_tables.py
+	@$(WITH_MODEL_ENV) cd $(DATA_MODEL) && $(PY) verify/m1_raw_tables.py
 
-seed:            ## 造 20 份假文档进 landing 桶（2 份故意坏的）
+seed: $(STACK_PREREQS)  ## 造 20 份假文档进 landing 桶（2 份故意坏的）
 	@test -x $(PY) || (echo "先 make env"; exit 1)
-	@cd $(DATA_MODEL) && $(PY) -m seeds.make_seed --source $${SRC:-seed_s3_apac}
+	@$(WITH_MODEL_ENV) cd $(DATA_MODEL) && $(PY) -m seeds.make_seed --source $${SRC:-seed_s3_apac}
 
-seed-corpus:     ## 上传 seeds/corpus/ 的真实运维文档（make seed-corpus [ONLY=09]）
+seed-corpus: $(STACK_PREREQS)  ## 上传 seeds/corpus/ 的真实运维文档（make seed-corpus [ONLY=09]）
 	@test -x $(PY) || (echo "先 make env"; exit 1)
-	@cd $(DATA_MODEL) && $(PY) -m seeds.make_seed --source $(or $(SRC),seed_s3_apac) \
+	@$(WITH_MODEL_ENV) cd $(DATA_MODEL) && $(PY) -m seeds.make_seed --source $(or $(SRC),seed_s3_apac) \
 		--corpus $(if $(ONLY),--only $(ONLY),)
 
-ingest:          ## 跑一次接入：make ingest SRC=seed_s3_apac [BATCH=batch_...] [FULL=1]
+ingest: $(STACK_PREREQS)  ## 跑一次接入：make ingest SRC=seed_s3_apac [BATCH=batch_...] [FULL=1]
 	@test -x $(PY) || (echo "先 make env"; exit 1)
-	@cd $(DATA_MODEL) && $(PY) -m ingest.run --source $(or $(SRC),seed_s3_apac) \
+	@$(WITH_MODEL_ENV) cd $(DATA_MODEL) && $(PY) -m ingest.run --source $(or $(SRC),seed_s3_apac) \
 		$(if $(BATCH),--batch-id $(BATCH),) $(if $(FULL),--ignore-cursor,)
 
-sources:         ## 列出注册表里的源
+sources:         ## 列出注册表里的源（纯 YAML，不连任何东西）
 	@cd $(DATA_MODEL) && $(PY) -m ingest.registry list
 
 verify-ingest:   ## DoD：接入作业六条（门禁/幂等/锚点/提交式推进/失败可见/跨引擎）
-	@cd $(DATA_MODEL) && $(PY) verify/m2_ingest.py
+	@$(WITH_MODEL_ENV) cd $(DATA_MODEL) && $(PY) verify/m2_ingest.py
 
-plan:            ## SQLMesh 只出计划不落库：看它打算做什么
-	@test -x $(SQLMESH) || (echo "先 make env"; exit 1)
-	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) plan prod --no-prompts --skip-backfill
+env-check: $(STACK_PREREQS)  ## 校验栈/环境/地址组合（k8s 模式禁止 localhost）
+	@set -e; \
+	echo "STACK=$(STACK)  SQLMESH_ENV=$(or $(SQLMESH_ENV),prod)"; \
+	case "$(or $(SQLMESH_ENV),prod)" in prod|dev) ;; *) echo "[FATAL] SQLMESH_ENV 只能是 prod 或 dev" >&2; exit 2;; esac; \
+	set -a; . $(ENV_FILE); set +a; \
+	if [ "$(STACK)" = test ]; then \
+	  [ "$${PG_PORT:-5432}" != "5432" ] || { echo "[FATAL] STACK=test 的 PG_PORT 不能是 5432" >&2; exit 2; }; \
+	  [ "$${NESSIE_PORT:-19120}" != "19120" ] || { echo "[FATAL] STACK=test 的 NESSIE_PORT 不能是 19120" >&2; exit 2; }; \
+	  [ "$${TRINO_PORT:-8080}" != "8080" ] || { echo "[FATAL] STACK=test 的 TRINO_PORT 不能是 8080" >&2; exit 2; }; \
+	  [ "$${MINIO_PORT:-9000}" != "9000" ] || { echo "[FATAL] STACK=test 的 MINIO_PORT 不能是 9000" >&2; exit 2; }; \
+	fi; \
+	case "$${CONTEXTA_SPARK_MASTER:-}" in \
+	  k8s://*) \
+	    [ -n "$${CONTEXTA_SPARK_IMAGE:-}" ] || { echo "[FATAL] k8s 模式必须设 CONTEXTA_SPARK_IMAGE" >&2; exit 2; }; \
+	    case "$${CONTEXTA_CATALOG_URI:-}" in *localhost*|*host.docker.internal*) echo "[FATAL] k8s 模式 CONTEXTA_CATALOG_URI 不能用 localhost/host.docker.internal" >&2; exit 2;; esac; \
+	    case "$${S3_ENDPOINT:-}" in *localhost*|*host.docker.internal*) echo "[FATAL] k8s 模式 S3_ENDPOINT 不能用 localhost/host.docker.internal" >&2; exit 2;; esac; \
+	    ;; \
+	esac; \
+	echo "env-check OK"
 
-transform:       ## 重算 bronze（FULL 模型 + 外部表变了必须显式触发）；会连带重算下游
-	@test -x $(SQLMESH) || (echo "先 make env"; exit 1)
+plan: $(STACK_PREREQS)  ## SQLMesh 只出计划不落库：看它打算做什么
+	@test -x $(SQLMESH_BIN) || (echo "先 make env"; exit 1)
+	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) plan prod --no-prompts --skip-backfill --log-file-dir /tmp/sqlmesh-logs
+
+## 在 **dev 环境**试跑：视图落 `<schema>__dev`，prod 读者（`silver.doc_chunk`）看不见它。
+## 用来验「这段 SQL 语义对不对」，两个栈都能用，效果一样。
+##
+## ⚠️ dev 环境**不要** `--restate-model`：dev 和 prod 在同一个栈内共享物理表
+## （fingerprint 相同就复用），restate 会真的重写那张物理表，生产视图跟着变。
+## restate 只属于 prod 环境（`make transform` / `make parse`）。
+plan-dev: $(STACK_PREREQS)  ## 在 dev 环境试跑（不落 prod 视图、不 apply）：改完 SQL 先看这个
+	@case " $(EXTRA) " in *"--restate-model"*) echo "[FATAL] dev 与 prod 共享物理表，plan-dev 禁止 --restate-model" >&2; exit 2;; esac
+	@test -x $(SQLMESH_BIN) || (echo "先 make env"; exit 1)
+	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) plan dev --no-prompts --skip-backfill --log-file-dir /tmp/sqlmesh-logs $(EXTRA)
+
+transform: $(STACK_PREREQS)  ## 重算 bronze（FULL 模型 + 外部表变了必须显式触发）；会连带重算下游
+	@test -x $(SQLMESH_BIN) || (echo "先 make env"; exit 1)
 	@# 第 1 步：应用模型定义变更（改过 .sql 才需要，没改就是一句 No changes）
-	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) plan prod --auto-apply --no-prompts
+	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) plan prod --auto-apply --no-prompts --log-file-dir /tmp/sqlmesh-logs
 	@# 第 2 步：强制重算。EXTERNAL 表的内容变化 SQLMesh 看不见，只能显式 restate。
 	@# 两步缺一不可 —— 实测：带 --restate-model 的 plan **不做模型 diff**，
 	@# 所以改完 SQL 直接 restate 会静默沿用旧 snapshot，看起来跑了其实没生效。
 	@# 两张表都 restate：这是「手工兜底」入口，不该有「哦忘了它还有一张表」的余地。
-	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) plan prod --auto-apply --no-prompts \
+	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) plan prod --auto-apply --no-prompts --log-file-dir /tmp/sqlmesh-logs \
 		--restate-model bronze.doc_asset --restate-model bronze.ticket_event
 
+deploy: $(STACK_PREREQS)  ## 生产发布：plan → schedule-off → transform → schedule-on → verify；DRY=1 只打印
+	@set -e; \
+	if [ "$(STACK)" != "prod" ]; then echo "[FATAL] deploy 只允许 STACK=prod（现在是 $(STACK)）" >&2; exit 2; fi; \
+	if [ -n "$(DRY)" ]; then \
+	  echo "DRY=1，将执行："; \
+	  echo "  make env-check STACK=$(STACK)"; \
+	  echo "  make plan STACK=$(STACK)"; \
+	  echo "  make schedule-off STACK=$(STACK)"; \
+	  echo "  make transform STACK=$(STACK)"; \
+	  echo "  make schedule-on STACK=$(STACK)"; \
+	  echo "  make $(or $(VERIFY),verify) STACK=$(STACK)"; \
+	  exit 0; \
+	fi; \
+	if [ "$(YES)" != "1" ]; then \
+	  printf '即将发布到 STACK=%s。输入 prod 确认：' "$(STACK)"; \
+	  read ans; [ "$$ans" = "prod" ] || { echo "已取消"; exit 1; }; \
+	fi; \
+	$(MAKE) --no-print-directory env-check STACK=$(STACK); \
+	$(MAKE) --no-print-directory plan STACK=$(STACK); \
+	$(MAKE) --no-print-directory schedule-off STACK=$(STACK); \
+	trap '$(MAKE) --no-print-directory schedule-on STACK=$(STACK) || true' EXIT INT TERM; \
+	$(MAKE) --no-print-directory transform STACK=$(STACK); \
+	$(MAKE) --no-print-directory schedule-on STACK=$(STACK); \
+	trap - EXIT INT TERM; \
+	$(MAKE) --no-print-directory $(or $(VERIFY),verify) STACK=$(STACK)
+
 verify-bronze:   ## DoD：薄切下游（稳定名字/口径对/去重真生效/无改动不重刷）
-	@$(PY) $(DATA_MODEL)/verify/m3_bronze.py
+	@$(WITH_MODEL_ENV) $(PY) $(DATA_MODEL)/verify/m3_bronze.py
 
 verify-silver:   ## DoD：silver 当前态（口径/一对象一行/upsert 不追加/重建不丢）
-	@$(PY) $(DATA_MODEL)/verify/m5_silver.py
+	@$(WITH_MODEL_ENV) $(PY) $(DATA_MODEL)/verify/m5_silver.py
 
 verify-mig:      ## DoD：mig 层（Spark 作业）产出与独立对照物一致 —— 含空壳判据（0 snapshot/0 file）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m34_mig.py
 
-parse:           ## 解析正文并重切：字节 → bronze.doc_text → silver.doc_chunk
-	@test -x $(SQLMESH) || (echo "先 make env"; exit 1)
+verify-mig-flex:  ## DoD：flex 当前态（Spark）vs raw 镜像最新态（双向 EXCEPT + 判别力自检）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/mig_flex_order.py
+
+mig-flex:        ## flex 业务线：增量镜像 → SQLMesh Spark gateway 当前态
+	@$(WITH_ENV) cd $(DATA_MODEL) && $(PY) -m ingest.mirror --source flex_order
+	@$(WITH_ENV) cd $(DATA_MODEL) && $(PY) -m ingest.mirror --source flex_order_renew
+	@# 第 1 步：把新模型加进 prod state（首次/模型定义变更时）。
+	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) plan prod --auto-apply --no-prompts --log-file-dir /tmp/sqlmesh-logs
+	@# 第 2 步：EXTERNAL 内容变化 SQLMesh 看不见，显式 restate flex 两张表。
+	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) plan prod --auto-apply --no-prompts --log-file-dir /tmp/sqlmesh-logs \
+		--restate-model mig.flex_order_current --restate-model mig.flex_order_renew_current
+
+parse: $(STACK_PREREQS)  ## 解析正文并重切：字节 → bronze.doc_text → silver.doc_chunk
+	@test -x $(SQLMESH_BIN) || (echo "先 make env"; exit 1)
 	@# 第 1 步：解析（按内容指纹幂等，没有新文档时就是 0 行）
-	@$(WITH_ENV) cd $(DATA_MODEL) && $(PY) -m parse.run
+	@# 用 WITH_MODEL_ENV：parse/run.py 读的是 CONTEXTA_TRINO_* 和 CONTEXTA_CATALOG_URI，
+	@# 都不在平台侧的 .env 里。套错了就是「测试栈的解析往生产 Trino 写」。
+	@$(WITH_MODEL_ENV) cd $(DATA_MODEL) && $(PY) -m parse.run
 	@# 第 2 步：重切。**必须显式 restate** —— bronze.doc_text 是 EXTERNAL 表，
 	@# SQLMesh 看不见它的内容变化，不 restate 就一直停在旧切法上（和 raw → bronze 同一个问题）。
 	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) plan prod --auto-apply --no-prompts \
 		--restate-model silver.doc_chunk
 
 verify-parse:    ## DoD：解析与切片（失败可见/块数同口径/锚点逐字回指/id 稳定）
-	@$(WITH_ENV) $(PY) $(DATA_MODEL)/verify/m9_parse_chunk.py
+	@$(WITH_MODEL_ENV) $(PY) $(DATA_MODEL)/verify/m9_parse_chunk.py
 
 verify-anchor:   ## DoD：证据锚点（双向覆盖 / resolved 有判别力 / locator 结构受控 / 跨实现取证）
-	@$(WITH_ENV) $(PY) $(DATA_MODEL)/verify/m10_evidence_anchor.py
+	@$(WITH_MODEL_ENV) $(PY) $(DATA_MODEL)/verify/m10_evidence_anchor.py
 
-index:           ## 建两路索引：silver.doc_chunk → idx.chunk_lexical + idx.chunk_embedding（语料没变就空转）
+index: $(STACK_PREREQS)  ## 建两路索引：silver.doc_chunk → idx.chunk_lexical + idx.chunk_embedding（语料没变就空转）
 	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.lexical_index
 
-index-force:     ## 强制重建索引（改了抽取/规范化逻辑 / 换了编码器之后用）
+index-force: $(STACK_PREREQS)  ## 强制重建索引（改了抽取/规范化逻辑 / 换了编码器之后用）
 	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m serve.lexical_index --force
 
 index-stats:     ## 看索引批次账：哪批 ready、从哪版数据建的、多少块、用的哪个编码器
@@ -545,17 +686,21 @@ orchestrate: dagster-home  ## 跑一次编排链（raw → bronze → silver）�
 	@$(WITH_ENV) DAGSTER_HOME=$(DAGSTER_HOME) $(PY) $(ORCHESTRATION)/run.py \
 		--source $(or $(SRC),seed_s3_apac) $(if $(FULL),--ignore-cursor,)
 
+orchestrate-flex: dagster-home  ## 跑一次 flex 业务线（镜像 → Spark 当前态）
+	@test -x $(PY) || (echo "先 make env"; exit 1)
+	@$(WITH_ENV) DAGSTER_HOME=$(DAGSTER_HOME) $(PY) $(ORCHESTRATION)/run.py --flex
+
 verify-orchestration:  ## DoD：依赖真 / 落库即触发 / 失败不下传 / 空转被拦住 / 传播不重算
 	@$(PY) $(PLATFORM)/verify/m4_orchestration.py
 
 verify-multi:    ## DoD：多源（共存不覆盖/水位隔离/缺省按源/跨源同内容不互吃/下游不改 SQL）
-	@$(PY) $(DATA_MODEL)/verify/m6_multi_source.py
+	@$(WITH_MODEL_ENV) $(PY) $(DATA_MODEL)/verify/m6_multi_source.py
 
 verify-ticket:   ## DoD：加一张表（结构/门禁/业务键幂等/bronze 对齐/旧表不动）
-	@$(PY) $(DATA_MODEL)/verify/m7_ticket.py
+	@$(WITH_MODEL_ENV) $(PY) $(DATA_MODEL)/verify/m7_ticket.py
 
 verify-ticket-silver:  ## DoD：工单事实表（生命周期/迟到事件/重开/跨租户不合并/重建安全）
-	@$(WITH_ENV) $(PY) $(DATA_MODEL)/verify/m8_ticket_silver.py
+	@$(WITH_MODEL_ENV) $(PY) $(DATA_MODEL)/verify/m8_ticket_silver.py
 
 verify-state:    ## DoD：state 介质（在 PG 的独立库/跨进程记得住/双向权限边界/不混库）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m8_state_backend.py
@@ -611,20 +756,20 @@ verify-quick:    ## 日常回归：服务层十几项（跳过 dagster 四兄弟
 
 tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
 	@test -n "$(NAME)" || { echo "用法：make tag NAME=release_2026_12_03"; exit 1; }
-	@cd $(DATA_MODEL) && $(PY) -m lakehouse.refs tag $(NAME)
+	@$(WITH_MODEL_ENV) cd $(DATA_MODEL) && $(PY) -m lakehouse.refs tag $(NAME)
 
 refs:            ## 列出所有 branch / tag
-	@cd $(DATA_MODEL) && $(PY) -m lakehouse.refs list
+	@$(WITH_MODEL_ENV) cd $(DATA_MODEL) && $(PY) -m lakehouse.refs list
 
 refs-log:        ## 看 commit log：make refs-log 或 make refs-log N=20
-	@cd $(DATA_MODEL) && $(PY) -m lakehouse.refs log -n $(or $(N),10)
+	@$(WITH_MODEL_ENV) cd $(DATA_MODEL) && $(PY) -m lakehouse.refs log -n $(or $(N),10)
 
 rollback:        ## ⚠️ 分支级回退（该分支全表生效）：make rollback HASH=<hash> YES=1
 	@test -n "$(HASH)" || { echo "用法：make rollback HASH=<commit hash> [BRANCH=main] YES=1"; exit 1; }
-	@cd $(DATA_MODEL) && $(PY) -m lakehouse.refs rollback $(or $(BRANCH),main) $(HASH) $(if $(YES),-y,)
+	@$(WITH_MODEL_ENV) cd $(DATA_MODEL) && $(PY) -m lakehouse.refs rollback $(or $(BRANCH),main) $(HASH) $(if $(YES),-y,)
 
 refs-delete:     ## 删引用：make refs-delete KIND=tag NAME=old_tag
-	@cd $(DATA_MODEL) && $(PY) -m lakehouse.refs delete $(KIND) $(NAME)
+	@$(WITH_MODEL_ENV) cd $(DATA_MODEL) && $(PY) -m lakehouse.refs delete $(KIND) $(NAME)
 
 logs:            ## 跟一个服务的日志：make logs s=nessie
 	docker compose -f $(COMPOSE) --env-file $(ENV_FILE) logs -f --tail=100 $(s)

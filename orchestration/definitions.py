@@ -85,6 +85,7 @@ apac 物化留下的 rows_landed=2，于是 bronze 白跑一次全量重算 —�
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -140,7 +141,7 @@ for _name in ("dagster.yaml", "workspace.yaml"):
 if str(DATA_MODEL) not in sys.path:
     sys.path.insert(0, str(DATA_MODEL))
 
-from ingest import db, registry, run as ingest_run  # noqa: E402
+from ingest import db, mirror as mirror_run, registry, run as ingest_run  # noqa: E402
 from parse import run as parse_run  # noqa: E402
 
 # orchestration/ 自己也得在 sys.path 上。Dagster 用 `python_file` 方式加载本文件时，
@@ -238,6 +239,23 @@ def _run_plan(context: AssetExecutionContext, extra: list[str]) -> tuple[int, st
         if line.strip():
             context.log.info(line)
     return proc.returncode, out
+
+
+def _in_container() -> bool:
+    """当前进程是否跑在容器里（docker / k8s）。
+
+    Spark 的 hosts 文件补丁只在宿主机上成立：那里 `minio` 要通过 hosts 指到 127.0.0.1
+    才能命中 docker 的端口映射。容器（以及将来 k8s）里 DNS 是正常的，而
+    `-Djdk.net.hosts.file` 会**整体替换**解析表，反而让 `host.docker.internal` /
+    集群内 Service 名解析失败 —— 表现是 Python 侧 curl 通、JVM 侧 RESTException。
+    """
+    if Path("/.dockerenv").exists():
+        return True
+    try:
+        cgroup = Path("/proc/self/cgroup").read_text()
+    except OSError:
+        return False
+    return any(tag in cgroup for tag in ("docker", "kubepods", "containerd"))
 
 
 def _upstream_facts(context: AssetExecutionContext, keys: list[AssetKey]) -> dict[str, dict]:
@@ -801,6 +819,120 @@ def _make_mig_asset(contract: str, job_module: str, upstream_asset_name: str):
     return _mig
 
 
+# ------------------------------------------------------- flex 业务线（镜像 → 当前态）
+
+# 业务库镜像在 sources/mirror/ 下，不在 sources/*.yaml 顶层，也不走契约门禁：
+# 源表 DDL 就是结构契约。所以这里显式建两个镜像 asset + 一个 Spark 当前态 asset。
+#
+# 和 seed 源的区别：
+#   · raw_mirror_* 是「增量镜像」，保留 modify_time 版本；
+#   · mig_flex_order_current 是 Spark 取的当前态（每个 id 最新、is_delete=0）；
+#   · 不参与 CONTRACTS/bronze，因为业务库表没有 doc_asset/ticket_event 契约。
+def _make_flex_mirror_asset(source_id: str):
+    @asset(name=f"raw_mirror_{source_id}", group_name="raw", compute_kind="python",
+           retry_policy=RETRY_POLICY)
+    def _mirror(context: AssetExecutionContext) -> dict:
+        try:
+            result = mirror_run.sync(source_id)
+        except Exception as e:  # noqa: BLE001 - 源库/湖仓/PG 任何失败都必须红
+            raise Failure(description=f"镜像同步失败（{source_id}）：{type(e).__name__}: {e}") from e
+        context.add_output_metadata(
+            {
+                "rows_read": result.get("rows", 0),
+                "rows_landed": result.get("rows_landed", 0),
+                "rows_duplicated": result.get("rows_duplicated", 0),
+                "nessie_commit_hash": (result.get("commit") or "")[:16],
+                "tag": result.get("tag") or "",
+                "cursor": result.get("cursor") or "",
+            }
+        )
+        context.log.info(
+            f"镜像完成：{source_id} 读 {result.get('rows', 0)} 行，"
+            f"落 {result.get('rows_landed', 0)} 行，重复 {result.get('rows_duplicated', 0)} 行"
+        )
+        return result
+
+    return _mirror
+
+
+FLEX_MIRROR_ASSETS = {
+    sid: _make_flex_mirror_asset(sid) for sid in ("flex_order", "flex_order_renew")
+}
+
+
+@asset(
+    name="mig_flex_order_current",
+    group_name="mig",
+    compute_kind="spark",
+    deps=[AssetKey("raw_mirror_flex_order"), AssetKey("raw_mirror_flex_order_renew")],
+    retry_policy=RETRY_POLICY,
+)
+def flex_order_current(context: AssetExecutionContext) -> dict:
+    """SQLMesh Spark gateway：raw 镜像 → mig 当前态（两张表一次跑完）。
+
+    flex 已从独立 Spark 作业迁到 SQLMesh 模型；这里只负责在 raw 镜像落完后
+    触发 prod plan + restate，实际计算由 spark gateway 执行。
+    """
+    env = os.environ.copy()
+    spark_cache = Path(
+        env.get("CONTEXTA_SPARK_CACHE", str(Path.home() / ".cache" / "contexta-spark"))
+    )
+    hosts = spark_cache / "hosts"
+    if hosts.exists() and not _in_container():
+        # -Djdk.net.hosts.file 会**替换**整个解析表，JVM 自己的 getLocalHost() 也要查它。
+        # /spark-cache 只读、且里面没有容器主机名，直接指过去会让 JVM 一启动就退出
+        # （JAVA_GATEWAY_EXITED）。所以合并本机主机名后写到可写的临时文件再传。
+        entries = hosts.read_text()
+        me = socket.gethostname()
+        if me and me not in entries.split():
+            entries = f"127.0.0.1 {me}\n" + entries
+        merged_hosts = Path(tempfile.gettempdir()) / "contexta-hosts"
+        merged_hosts.write_text(entries)
+        env["JAVA_TOOL_OPTIONS"] = (
+            f"-Djdk.net.hosts.file={merged_hosts} " + env.get("JAVA_TOOL_OPTIONS", "")
+        ).strip()
+    base = [
+        sys.executable,
+        str(TRANSFORMS / "sqlmesh_patched.py"),
+        "-p",
+        str(TRANSFORMS),
+        "--log-file-dir",
+        os.environ.get("CONTEXTA_SQLMESH_LOG_DIR", "/tmp/sqlmesh-logs"),
+        "plan",
+        "prod",
+        "--auto-apply",
+        "--no-prompts",
+    ]
+    commands = [
+        base,
+        base
+        + [
+            "--restate-model",
+            "mig.flex_order_current",
+            "--restate-model",
+            "mig.flex_order_renew_current",
+        ],
+    ]
+    for cmd in commands:
+        context.log.info(f"触发 SQLMesh flex：{' '.join(cmd)}")
+        proc = subprocess.run(
+            cmd, cwd=str(TRANSFORMS), capture_output=True, text=True, env=env
+        )
+        if proc.returncode != 0:
+            raise Failure(
+                description=(
+                    f"SQLMesh flex 失败（退出码 {proc.returncode}）："
+                    f"stdout={(proc.stdout or '')[-1200:]} "
+                    f"stderr={(proc.stderr or '')[-1200:]}"
+                )
+            )
+    context.add_output_metadata({"ok": True, "mode": "sqlmesh-spark"})
+    return {"ok": True}
+
+
+FLEX_ASSETS = [*FLEX_MIRROR_ASSETS.values(), flex_order_current]
+
+
 # ------------------------------------------------------------------------ 装配
 
 _SOURCES_BY_CONTRACT = _contract_sources()
@@ -958,6 +1090,7 @@ _ALL = [
     *PARSE_ASSETS.values(),
     *CHUNK_ASSETS.values(),
     *MIG_ASSETS.values(),
+    *FLEX_ASSETS,
     *([INDEX_ASSET] if INDEX_ASSET else []),
 ]
 

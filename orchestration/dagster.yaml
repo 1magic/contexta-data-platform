@@ -20,7 +20,10 @@ storage:
       password: {env: DAGSTER_DB_PASSWORD}
       hostname: {env: DAGSTER_PG_HOST}
       db_name: dagster
-      port: 5432
+      # 端口也走 {env:}：单栈 5432，测试栈（infra/.env.test）是 5433。
+      # 写死 5432 的后果不是报错，是**测试栈的 daemon 把 run 历史写进生产 PG** ——
+      # 而且它会连上（生产 PG 就在那里），所以没有任何一处会红。
+      port: {env: DAGSTER_PG_PORT}
 
 # 队列：同一时刻只允许一个 run 在跑，多的排队等着。
 #

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -34,7 +35,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 COMPOSE = ROOT / "data-platform" / "infra" / "docker-compose.yml"
-NESSIE_URL = "http://localhost:19120"
+# 端口跟栈走（测试栈是 19121）。写死 19120 的后果：`make probe STACK=test` 探的是**生产**
+# 的 catalog，然后报绿 —— 而它一点也没验到测试栈能不能建 view。
+NESSIE_URL = f"http://localhost:{os.environ.get('NESSIE_PORT', '19120')}"
 
 SCHEMA = "omni_probe"
 TABLE = f"{SCHEMA}.probe_table"

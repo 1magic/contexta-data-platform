@@ -4,6 +4,7 @@
     python orchestration/run.py --source seed_s3_apac
     python orchestration/run.py --source seed_verify --ignore-cursor
     python orchestration/run.py --source seed_ticket_apac --batch-id batch_20261203T0730Z
+    python orchestration/run.py --flex        # flex 业务线：镜像 → Spark 当前态
 
 `--source` 现在**真的决定跑哪个 asset**（`raw_seed_s3_apac` 这个节点），
 不是塞进一个配置项里。所以这里的 run_config 键是资产名 —— 换源就换节点，
@@ -33,19 +34,35 @@ from dagster import DagsterInstance, FilesystemIOManager, materialize  # noqa: E
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="跑一次 raw → bronze → silver 编排链")
     ap.add_argument("--source", default="seed_s3_apac", help="源 id（见 data-model/sources/*.yaml）")
+    ap.add_argument("--flex", action="store_true", help="跑 flex 业务线（镜像 → Spark 当前态）")
     ap.add_argument("--batch-id", default="", help="留空则按当前分钟生成，格式由契约钉死")
     ap.add_argument("--ignore-cursor", action="store_true", help="忽略游标全量重扫（验证幂等时用）")
     ap.add_argument("--inject-failure", default="", help="仅验证用：让某个阶段人为失败")
     args = ap.parse_args(argv)
 
-    try:
-        chain = orc.chain_for(args.source)
-    except KeyError as e:
-        print(f"[FATAL] {e}")
-        return 4
-
-    raw_node = orc.raw_asset_name(args.source)
-    print(f"源 {args.source} → 链上 {len(chain)} 个 asset：{[a.key.to_user_string() for a in chain]}")
+    if args.flex:
+        assets = orc.FLEX_ASSETS
+        run_config = {}
+        print(f"flex 业务线 → {len(assets)} 个 asset：{[a.key.to_user_string() for a in assets]}")
+    else:
+        try:
+            assets = orc.chain_for(args.source)
+        except KeyError as e:
+            print(f"[FATAL] {e}")
+            return 4
+        raw_node = orc.raw_asset_name(args.source)
+        print(f"源 {args.source} → 链上 {len(assets)} 个 asset：{[a.key.to_user_string() for a in assets]}")
+        run_config = {
+            "ops": {
+                raw_node: {
+                    "config": {
+                        "batch_id": args.batch_id,
+                        "ignore_cursor": args.ignore_cursor,
+                        "inject_failure": args.inject_failure,
+                    }
+                }
+            }
+        }
 
     # instance 必须显式传：不传的话 materialize() 自己造一个**临时实例**（临时目录），
     # 跑完就没了 —— 这条命令跑了半年，UI 里一次都看不到。实测才发现：日志里写的是
@@ -59,26 +76,16 @@ def main(argv: list[str]) -> int:
 
     try:
         result = materialize(
-            chain,
+            assets,
             instance=instance,
             resources={"io_manager": FilesystemIOManager()},
-            run_config={
-                "ops": {
-                    raw_node: {
-                        "config": {
-                            "batch_id": args.batch_id,
-                            "ignore_cursor": args.ignore_cursor,
-                            "inject_failure": args.inject_failure,
-                        }
-                    }
-                }
-            },
+            run_config=run_config,
             # 默认 True 会直接抛异常，看不到「哪一步成的、哪一步没跑」。这里要的是完整报告。
             raise_on_error=False,
         )
 
         print("=" * 62)
-        for asset_def in chain:
+        for asset_def in assets:
             node = asset_def.key.to_user_string()
             mats = result.asset_materializations_for_node(node)
             if not mats:
