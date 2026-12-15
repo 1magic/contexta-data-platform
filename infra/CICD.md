@@ -17,9 +17,9 @@
 | 项 | 现状 |
 |---|---|
 | CI 平台 | **GitHub Actions**。官方 bot 只支持 GitHub（`cicd_bot.type` 只有 `github`） |
-| SQLMesh 项目 | `data-model/transforms` |
-| 项目配置 | `data-model/transforms/config.py` 的 `cicd_bot`（不是 `config.yaml`，两者不能共存） |
-| 工作流 | `data-model/.github/workflows/model-ci.yml` |
+| SQLMesh 项目 | 模型仓 `sqlmesh/`（由平台 `ctx model compose` 合成运行时工程） |
+| 项目配置 | 平台生成 `runtime/sqlmesh/config_template.py` → 合成工程的 `config.py`（模型仓不保存） |
+| 工作流 | 模型仓 `.github/workflows/ci.yml` 薄调用平台可复用 `model-check.yml`；平台 PR 由 `model-main-check.yml` 反向检查模型 main |
 | 守卫脚本 | `data-platform/verify/plan_guard.py` |
 
 > **GitLab 不支持这个 bot。** 迁到 GitLab 只能跑普通 `sqlmesh` 命令 + `plan_guard.py`，
@@ -31,14 +31,14 @@
 
 | 仓 | 负责 | 在这次 CI/CD 里的角色 |
 |---|---|---|
-| `data-model` | SQLMesh 模型、契约、源注册、Iceberg 表结构声明、评测集 | **触发 CI**；PR 上由 bot 创建 PR 环境。运行时不持凭据 |
-| `data-platform` | 基础设施（compose/PG 迁移）、Dagster 编排、服务层、守卫脚本 | 提供 CI 用的测试栈和 `plan_guard.py`；**唯一持密方** |
+| `data-model` | 模型包（manifest / `sqlmesh` 模型 / schemas / spark 作业 / 模型测试） | **触发 CI**（薄调用平台可复用 workflow）；零 secrets、无生产凭据 |
+| `data-platform` | 接入、解析、目录、运行时、编排、服务层、守卫与发布流水线 | 提供可复用 workflow、测试栈、`plan_guard`、`ctx` CLI；**唯一持密方** |
 
-关键约定：
+关键约定（ADR 0014）：
 
-- 模型/契约/表结构的改动**只发生在 data-model**，PR 也只开在那里。
-- 连接地址、账号密码**只出现在 data-platform 的 `.env` / GitHub Secrets**。
-- 两仓当前仍有少量跨仓 import（迁移未完成），但 CI 的边界按"声明 vs 执行"来走。
+- 模型包改动只发生在 data-model；PR 上的检查由平台可复用 workflow 执行，平台 PR 反向检查模型 main。
+- 连接地址、账号密码只出现在 data-platform 的 `.env` / GitHub Secrets / Environment。
+- 测试合并后自动 promote 到共享 `test`；生产只能由平台部署流水线（受保护 Environment + 审批 + SHA 门禁）执行。
 
 ---
 
@@ -285,6 +285,7 @@ make refgc REFGC=plan          # 回收旧 tag
 - 不在 CI 里跑 `ingest` / `seed`（PR 环境 plan 不需要数据）；
 - 没有 SQLMesh 模型单测（`run-tests` 在 0 测试下视为通过）；
 - bot 的自动 linter 关闭；显式 `sqlmesh lint` 放在 bot job（需要测试栈）；
+- GitHub bot 不跑 SQLMesh audits（`skip_pr_backfill`）；audits 由 `make audit` / `make verify` 在部署机执行；
 - CI 只跑测试栈，生产 plan 永远在部署机上人工出；
 - Breaking 由 `plan_guard --plan` 阻断；`allow-breaking` label 是显式放行口；
 - `sqlmesh-bot` 需要在分支保护里设为 required check，否则门不生效。

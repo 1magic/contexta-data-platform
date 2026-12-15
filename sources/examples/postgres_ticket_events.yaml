@@ -1,0 +1,38 @@
+# 示例：从业务库拉工单事件。
+# **不会被加载**：registry.list_sources() 只 glob sources/*.yaml，不递归 examples/。
+# 复制到 sources/<source_id>.yaml 并改 query 才会生效。
+
+source_id: example_pg_ticket_events
+display_name: 业务库工单事件（示例）
+
+contract: ticket_event@1.0.0
+
+serving: false
+
+connector:
+  type: postgres
+  # 只有引用名。真值从环境变量来：
+  #   CONTEXTA_CRED_BIZ_PG_DSN=postgresql://reader:...@db:5432/support
+  # 或逐字段：_HOST / _PORT / _DATABASE / _USERNAME / _PASSWORD
+  credential_ref: biz_pg
+  # 游标是 updated_at（源侧最后修改时间），不是 occurred_at（业务时间）。
+  # %(since)s 由连接器按 ingest_state 的水位传入；第一次跑是 1970-01-01。
+  query: |
+    select event_id, ticket_id, event_type, tenant_id, priority,
+           payload, occurred_at, updated_at
+      from support.events
+     where updated_at > %(since)s
+     order by updated_at
+  fields:
+    id: event_id
+    updated_at: updated_at
+  content_type: application/json
+
+defaults:
+  pii: low
+  owner: support-platform@contexta
+
+notes: |
+  一行 = 一条事件；整行序列化成 JSON 交给 gate 的 ticket_event 翻译器。
+  event_id 仍由 (ticket_id, event_type, occurred_at) 重算 —— 不采信库里那一列，
+  否则「上游重新导出一遍」时同一事件会落两行。

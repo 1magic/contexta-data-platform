@@ -1,0 +1,5 @@
+- name: iceberg.p0.source
+  description: P0 fixture source table (created by run_p0.py)
+  columns:
+    id: INTEGER
+    v: VARCHAR

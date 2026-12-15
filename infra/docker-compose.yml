@@ -259,7 +259,7 @@ services:
       # 上面那两条 `SQLMESH__GATEWAYS__...` 只覆盖**走 SQLMesh 网关**的连接
       # （bronze / silver 的 plan+apply 就是）。而直连 Trino 的调用方读的是另外的名字，
       # 且**两个仓不一样** —— 这就是它藏了这么久的原因：
-      #   data-model/parse/run.py    → CONTEXTA_TRINO_HOST
+      #   ingest/parse（已迁到 data-platform）→ CONTEXTA_TRINO_HOST
       #   data-platform/serve/*.py   → TRINO_HOST   （citations / retire / lexical_index / datafiles）
       #
       # 漏了它们的症状：宿主机 `make orchestrate` 全绿，容器里的整点 run 在

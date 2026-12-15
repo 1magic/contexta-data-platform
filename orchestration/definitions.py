@@ -114,7 +114,7 @@ HERE = Path(__file__).resolve()
 PLATFORM = HERE.parents[1]          # data-platform
 CTX = PLATFORM.parent               # 工作区根
 DATA_MODEL = CTX / "data-model"
-TRANSFORMS = DATA_MODEL / "transforms"
+TRANSFORMS = DATA_MODEL / "sqlmesh"
 
 # Dagster 的 run history / IO manager 要一个落地目录。不设的话它每次用临时目录，
 # UI 关掉再开就看不到历史 run —— 「编排层自己也没记忆」比没有编排更糟。
@@ -136,11 +136,15 @@ for _name in ("dagster.yaml", "workspace.yaml"):
     if _src.exists() and not _link.exists():
         _link.symlink_to(_src)
 
-# data-model 不是可安装的包（也没必要是）。把它的根塞进 sys.path 才能 import ingest。
-# 路径从本文件推，不依赖 pwd —— 跟 Makefile 用 MAKEFILE_LIST 而不是 CURDIR 是同一个道理。
+# 平台模块（ingest/parse/lakehouse）随 ADR 0014 迁到了 data-platform 根下。
+# 迁移期仍需 data-model：SQLMesh 工程与 mig 作业还在那边（见 docs/plans/ 阶段 1/3）。
 if str(DATA_MODEL) not in sys.path:
     sys.path.insert(0, str(DATA_MODEL))
+if str(PLATFORM) not in sys.path:
+    sys.path.insert(0, str(PLATFORM))
 
+from runtime.sqlmesh.compose import ensure_project  # noqa: E402
+from runtime.spark import submit as spark_submit  # noqa: E402
 from ingest import db, mirror as mirror_run, registry, run as ingest_run  # noqa: E402
 from parse import run as parse_run  # noqa: E402
 
@@ -219,19 +223,20 @@ def _backfilled_rows(output: str, model: str) -> int | None:
 def _run_plan(context: AssetExecutionContext, extra: list[str]) -> tuple[int, str]:
     """跑一次 SQLMesh plan，返回 (退出码, 完整输出)。失败由调用方决定要不要 raise。"""
     # --log-file-dir 不是可有可无的：SQLMesh 默认往**当前目录**写 logs/sqlmesh_<ts>.log，
-    # 而当前目录是 data-model/transforms —— 在容器里那是只读挂载（代码不该被容器写），
+    # 而当前目录是 data-model/sqlmesh —— 在容器里那是只读挂载（代码不该被容器写），
     # 于是每次 plan 都会在最后一步炸在「日志写不进去」上，而错误看起来像数据问题。
     # 默认放 DAGSTER_HOME 下：和 compute log、alert 文件同一个「运行态」区域。
     # 顺带解决一个老问题：日志文件名只精确到秒，两进程同秒启动会撞同一个文件
     # （并发取证时踩过，见 infra/README 的「并发」那节）。
     log_dir = Path(os.environ.get("CONTEXTA_SQLMESH_LOG_DIR") or (DAGSTER_HOME / "sqlmesh-logs"))
     log_dir.mkdir(parents=True, exist_ok=True)
+    project = ensure_project(DATA_MODEL)
     cmd = [
         str(SQLMESH_BIN), "--log-file-dir", str(log_dir),
         "plan", "prod", "--auto-apply", "--no-prompts", *extra,
     ]
     context.log.info("SQLMesh: " + " ".join(cmd))
-    proc = subprocess.run(cmd, cwd=str(TRANSFORMS), capture_output=True, text=True)
+    proc = subprocess.run(cmd, cwd=str(project), capture_output=True, text=True)
     out = (proc.stdout or "") + (proc.stderr or "")
     # 只把尾部打进日志：数据量大时输出能到几百行，全打会把关键信息淹掉。
     # 但**解析要用完整 out** —— 教训是 tail 会截断掉后半段的模型行。
@@ -372,7 +377,7 @@ def _make_raw_asset(source_id: str, contract: str):
         if code != 0:
             raise Failure(
                 description=f"接入失败（源 {source_id}，批次 {bid}），退出码 {code}。"
-                f"退出码含义见 data-model/ingest/run.py 头部。"
+                f"退出码含义见 ingest/run.py 头部。"
             )
 
         # 回查证据 —— 这是本 asset 唯一的输出来源，也是下游判断依据。
@@ -713,15 +718,15 @@ def _make_chunk_asset(contract: str, parse_asset_name: str, chunk_model: str):
 # ------------------------------------------------------- Spark 清洗（mig 层，C 方案）
 
 # 契约 → 负责它的 Spark 作业模块。**加一个清洗作业 = 这里加一行
-# + lakehouse/mig_tables.py 加一张表 + transforms/external_models.yaml 加一段**，
+# + lakehouse/mig_tables.py 加一张表 + sqlmesh/external_models.yaml 加一段**，
 # 编排逻辑本身不用动。三处都得改，少一处不会报错、只会让下游读到一张看不见的表。
 MIG_JOBS: dict[str, str] = {
-    "doc_asset": "mig.clean_doc_asset",
+    "doc_asset": "spark.clean_doc_asset",
     # 第二个：事件流 LEFT JOIN 工单当前态。产出表是 `mig.ticket_activity` 而不是
     # `mig.ticket_event` —— 键是**输入契约**，表名是**产出物**，两者本来就不必同名。
     # 「这条清洗吃的是 ticket_event」比「这条清洗产出的表叫什么」更稳定：
     # 产出表可能会拆、会改名，输入契约不会。
-    "ticket_event": "mig.clean_ticket_activity",
+    "ticket_event": "spark.clean_ticket_activity",
 }
 
 
@@ -769,12 +774,19 @@ def _make_mig_asset(contract: str, job_module: str, upstream_asset_name: str):
 
         with tempfile.TemporaryDirectory(prefix="mig-") as tmp:
             out = Path(tmp) / "mig.json"
-            cmd = [sys.executable, "-m", job_module, "--json-out", str(out)]
-            context.log.info(f"提交 Spark 清洗：{' '.join(cmd)}（cwd={DATA_MODEL}）")
+            cmd, env = spark_submit.build_command(
+                job_module,
+                ["--json-out", str(out)],
+                repo_root=DATA_MODEL,
+                app_name=f"contexta-mig-{contract}",
+            )
+            context.log.info(f"提交 Spark 清洗：{' '.join(cmd)}")
 
             # 不设 timeout：真实清洗作业能跑很久，掐断它只会留下半张表。
             # 要限时应该在集群侧做（spark.task.maxFailures / k8s 的 activeDeadlineSeconds）。
-            proc = subprocess.run(cmd, cwd=str(DATA_MODEL), capture_output=True, text=True)
+            proc = subprocess.run(
+                cmd, cwd=str(DATA_MODEL), env=env, capture_output=True, text=True
+            )
 
             payload: dict = {}
             if out.exists():
@@ -891,11 +903,12 @@ def flex_order_current(context: AssetExecutionContext) -> dict:
         env["JAVA_TOOL_OPTIONS"] = (
             f"-Djdk.net.hosts.file={merged_hosts} " + env.get("JAVA_TOOL_OPTIONS", "")
         ).strip()
+    project = ensure_project(DATA_MODEL)
     base = [
         sys.executable,
-        str(TRANSFORMS / "sqlmesh_patched.py"),
+        str(PLATFORM / "runtime" / "sqlmesh" / "sqlmesh_patched.py"),
         "-p",
-        str(TRANSFORMS),
+        str(project),
         "--log-file-dir",
         os.environ.get("CONTEXTA_SQLMESH_LOG_DIR", "/tmp/sqlmesh-logs"),
         "plan",
@@ -916,7 +929,7 @@ def flex_order_current(context: AssetExecutionContext) -> dict:
     for cmd in commands:
         context.log.info(f"触发 SQLMesh flex：{' '.join(cmd)}")
         proc = subprocess.run(
-            cmd, cwd=str(TRANSFORMS), capture_output=True, text=True, env=env
+            cmd, cwd=str(project), capture_output=True, text=True, env=env
         )
         if proc.returncode != 0:
             raise Failure(

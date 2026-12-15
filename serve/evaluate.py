@@ -90,7 +90,7 @@ from serve.embedding import get_embedder  # noqa: E402
 # 真实语料（seeds/corpus/ 的 15 篇手册）落地后，v0 里的 question/evidence_ids
 # 已经对不上任何一段正文 —— 继续把它当默认，跑出来的报告会全是 unlabeled，
 # 而 unlabeled 不进分母，于是「指标是 null」看起来像「还没评」，实际是「评了一份错的尺子」。
-DEFAULT_GOLDEN = DATA_MODEL / "evals" / "golden_v1.yaml"
+DEFAULT_GOLDEN = PLATFORM / "evals" / "golden_v1.yaml"
 
 # `policy` 是后加的第四类（规则条文），和 `procedure`（有先后顺序的步骤）分开。
 # 分开的理由落在判分之外：这两类的失败方式不同 —— 步骤类漏一步是「答不全」，

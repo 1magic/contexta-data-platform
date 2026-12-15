@@ -7,6 +7,8 @@
 >
 > **开发到发布的流程契约**（环境、生命周期、并发/回滚、P2/P3/P4 接口）见
 > [`WORKFLOW.md`](WORKFLOW.md)；本文只讲“怎么用”。
+>
+> **ADR 0014 起模型边界已改**：`data-model` 只放模型包；SQLMesh 运行时工程由 `ctx model compose` 合成（见 `docs/plans/model-platform-boundary-migration.md`）。
 
 ---
 
@@ -1100,6 +1102,22 @@ make refgc REFGC=audit     # 欠账：证据指着但没有引用 = 32 条
 
 `apply` 必须先有范围（`--before` 或显式 `--all`）。保护集五类：main / `release_*` /
 被证据指着的 / 每个源最近 20 个 / 名字不认识。
+
+### 10.5 空壳物理表清理与模型 audits
+
+```bash
+make tablegc          # 只读：列出 0/0 空壳与当前视图保护集
+make tablegc APPLY=1  # 删除未被当前视图引用的 0/0 表
+make verify-shell     # DoD：视图不得指向空壳；未引用空壳数应为 0
+make audit            # 关键模型 SQLMesh audits（prod）
+```
+
+`tablegc` 只删 `$snapshots=0` **且** `$files=0` 且未被任何当前视图引用的 SQLMesh 物理表；
+保护集由视图定义现解析（`serve.datafiles.resolve`）。历史 `release_*` / `pre_rollback_*`
+tag 的旧视图可能指向被删表，这是已知 caveat。
+
+`make audit` 不在 GitHub CI 里跑（bot 的 PR 环境不跑 audits），在部署机执行；
+`make verify` 包含 `verify-audit` 与 `verify-shell`。
 
 ---
 

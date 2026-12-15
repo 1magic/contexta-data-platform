@@ -132,7 +132,7 @@ def _ident(name: str) -> str:
     return name
 
 
-def trino_conn():
+def trino_conn(request_timeout: float = 30.0, max_attempts: int = 3):
     from trino.dbapi import connect
 
     return connect(
@@ -141,6 +141,8 @@ def trino_conn():
         user="contexta",
         catalog="iceberg",
         schema=SCHEMA,
+        request_timeout=request_timeout,
+        max_attempts=max_attempts,
     )
 
 

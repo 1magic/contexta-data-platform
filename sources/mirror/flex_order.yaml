@@ -1,0 +1,47 @@
+# 业务库镜像源：灵活短租订单（cm_flex_order）。
+#
+# 和 sources/*.yaml 的区别：
+#   · 不参与契约门禁——源表 DDL 就是结构契约；
+#   · 不进 daemon 的 asset 图（list_sources() 只看顶层，这个在 mirror/ 子目录）；
+#   · 由 `python -m ingest.mirror` 增量同步，下一步由 Spark 作业做当前态转换。
+#
+# 只取旧 change 目标的 54 个业务列（不含 binlog 的 timestamp / transaction_id /
+# gtid / dml_opt，也不含 phone/phone_hash/phone_md5/sex/birth_date 等 PII 列）。
+
+source_id: flex_order
+display_name: 灵活短租订单（业务库镜像）
+
+contract: cm_flex_order@1.0.0
+
+serving: false
+
+connector:
+  type: mysql
+  credential_ref: biz_test
+  query: |
+    select
+      id, project_id, project_name, order_no, order_team_id, order_team_no,
+      customer_id, agreement_id, resource_id, company_id, company_name,
+      stock_id, stock_name, begin_time, end_time, occupant_time, terraces_time,
+      occupant_out_time, sys_begin_date, sys_end_date, signed_method, signed_time,
+      signed_by, closed_time, closed_by, closed_reason, status, check_status,
+      type, is_terraces, pay_type, pay_mode, order_source, previous_order_id,
+      customer_type, added_tax_rate, service_fee_rate, channel, channel_order_id,
+      market_channel_text, market_child_channel_text, market, guarantee_rule,
+      is_work_account, is_relation, remark, create_time, modify_time, is_delete,
+      create_user_id, create_user_name, responsible_user_id, responsible_user_name,
+      latest_checkout_time
+    from cm_flex_order
+    where modify_time > %(since)s
+    order by modify_time
+  fields:
+    id: id
+    updated_at: modify_time
+
+defaults:
+  owner: data-platform@contexta
+  pii: low
+
+notes: |
+  测试库 6080 行（2026-12-11 实测），MySQL 5.6.16。
+  增量键 modify_time（datetime，有索引）；幂等键 (source_id, id, modify_time)。

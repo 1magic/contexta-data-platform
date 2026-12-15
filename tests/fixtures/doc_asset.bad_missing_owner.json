@@ -1,0 +1,16 @@
+{
+  "schema_version": "1.0.0",
+  "asset_id": "doc_75d1f170a473a785",
+  "source_id": "seed_s3_apac",
+  "ingest_batch_id": "batch_20261203T0120Z",
+  "object": {
+    "uri": "s3://contexta/seed_s3_apac/2026-12-03/75d1f170a473a785d77f4368f67f215f4dbfb481f14f1825e37ab886366e1311",
+    "sha256": "75d1f170a473a785d77f4368f67f215f4dbfb481f14f1825e37ab886366e1311",
+    "size_bytes": 184320,
+    "content_type": "application/pdf"
+  },
+  "title": "E-1042 网关超时排查手册",
+  "lang": "zh",
+  "pii": "low",
+  "ingested_at": "2026-12-03T01:20:11Z"
+}

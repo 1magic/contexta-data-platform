@@ -1,0 +1,353 @@
+# 金标集 v1 —— 对着真实语料（handbook/）标的第一版
+#
+# ─────────────────────────────────────────────────────────────────────
+# 和 v0 的区别只有一件事：**语料是真的了**。
+#
+# v0 只有 6 条且 4 条未标注，因为当时语料是「亚太资料库 第 09 号文档」这类占位文本 ——
+# 没有「答案在哪一段」这个问题，所以标不出来。
+# 现在 `seeds/corpus/` 有 15 篇真实运维手册，每段一个 chunk，锚点能指到具体一段。
+#
+# ── 标注怎么做的（这件事的边界必须写清）─────────────────────────────
+# `evidence_ids` 是**写文档的人**按段落定位出来的：先 `WHERE object_uri LIKE ...`
+# 查出这篇的块列表，再按内容挑出「答案在哪几段」，取 `anchor_id`。
+# **一次检索都没跑。**
+#
+# 这个区别不是洁癖。用 `top_k` 的结果去填 `evidence_ids`，等于让被考的人自己出题：
+# 它答什么就标什么，永远满分，而那个满分什么也说明不了。后果不会立刻出现 ——
+# 它会以「评测通过了但用户说答得不对」的形式出现，那时你会去查检索代码，查不出来。
+#
+# ── 为什么不把标题块算进 evidence ───────────────────────────────────
+# 「## E-1042 重复扣款」这种标题块含错误码但不含处置方式。算进去的话，
+# 检索只要把标题捞回来就算命中，而用户什么也没得到 —— 那是把判分宽容成了「关键词对上了」。
+# 所以 evidence 只放**含答案的正文块**。代价是分数会低一些，这是该付的。
+#
+# ── 一条题可以有几个锚点 ───────────────────────────────────────────
+# 判分是 `set(top_ids) & set(evidence_ids)`，命中任一个即算 hit。
+# 步骤类题的答案天然分散在几段（「摘流量 / 重启 / 回放」各是一段），
+# 所以那几条会填 4–5 个锚点。这不是注水，是**标注成本的真实形状**：
+# 标一条要填几个锚点，标 60 条就是几倍的工作量。
+# ─────────────────────────────────────────────────────────────────────
+version: 1
+
+scoring:
+  # 2026-12-09 从 5 抬到 10。理由是一次实测，不是一次调参：
+  #
+  #   实测 33 条有答案题的锚点位置 —— 1~5 位 27 条，6~10 位 6 条，10 位外 0 条。
+  #   hit5 = 27/33 = 81.8%，hit10 = 33/33 = 100.0%。
+  #   那 6 条全落在第 6~9 位（p-102/p-103/p-104/p-106/o-101/m-102），
+  #   没有一条卡在第 10 位 —— 说明 10 这个窗口够用，不用再往上加。
+  #
+  # 试过但**否掉了**的方案：按检索分数曲线的拐点自适应决定取 5 还是 10。
+  # 数据不支持 —— 救回组的 gap56（第 5/6 名余弦分差）中位 0.0053，
+  # 而 8 条无答案题的中位是 0.0014，**比救回组还小**。无答案题的 top-10
+  # 全是噪声，噪声之间分数天然接近，所以「平台期」必然先出现在无答案题上。
+  # AUC：救回 vs 已中 0.617，救回 vs 全部 0.529（等于瞎猜）。
+  # 这是机制性的，换语料也不会变好。明细留在 /tmp/adaptive_k_rows.csv 那次实验里。
+  #
+  # 代价（必须一起改，否则就是又造一把新尺子）：
+  #   ① eval_report 要记 top_k，baseline 要按它过滤（migrations/0019）
+  #   ② gate 的 top_k_hit_rate 门槛 0.75 是 top-5 时代的数，要重定
+  #   ③ 服务端 api.py 的默认值同步到 10，否则评测测的是线上不存在的配置
+  top_k: 10
+  min_no_answer_ratio: 0.10
+
+# ── 切分：dev / holdout（2026-12-08）────────────────────────────────────
+#
+# 为什么要切：41 条上量出来的 hybrid −15.2pt，是**在同一批题上试出来的**。
+# 那批题已经当过验收集了 —— 拿它调权重，调出来的好数字说明「在这 41 条上好看」，
+# 而不是「融合变好了」。所以调参必须在 dev 上做，结论只能在 holdout 上说一次。
+#
+# ── 切法（可复现，不随机）─────────────────────────────────────────────
+# 对每条 id 算 sha256("contexta-golden-v1-holdout" + id)，按十六进制升序排，
+# 每个 kind 取前 40%（向下取整、至少 1 条）进 holdout。**哈希而不是随机数**：
+# 随机要种子，种子要记录，记录要维护；哈希没有状态，任何时候重算都一样。
+# **哈希而不是「奇数位」**：id 是标注顺序（e-101, e-102…），
+# 按奇偶切会把「标注时先标了简单题」这类顺序偏倚原样搬进切分。
+#
+# ── 比例为什么是 40% ─────────────────────────────────────────────────
+# 不是「70/30 是惯例」。41 条切 70/30 只剩 12 条 holdout，
+# 其中 no_answer 只有 2 条 —— 一条判错就是 50pt 的抖动，那种数字读不出任何结论。
+# 切 40% 换来 holdout 15 条，代价是 dev 只有 26 条。两头都不宽裕，
+# **这是 41 条这个规模本身的限制，不是切法能解决的**（见下面「能得出什么结论」）。
+#
+# ── 纪律（这一条比切分本身重要）──────────────────────────────────────
+# holdout 只用来出结论，**不用来选参数**。用第二次就不是 holdout 了。
+# 所以 `serve/evaluate.py` 会把每次 holdout 运行记进 `ops.eval_report.split`，
+# 第二次跑会在输出里明确警告 —— 靠自律不如靠计数。
+#
+# ── 能得出什么结论（写在这里，防止以后拿它吹牛）─────────────────────
+# 15 条 holdout，1 条 = 6.7pt。所以：
+#   · 「hybrid 比 vector 低 15pt」= 差 2 条多 → 这个差距**测得出来**
+#   · 「hybrid ≥ vector + 5pt」= 差不到 1 条 → 这个差距**测不出来**
+# 也就是说 holdout 能回答「负增益是不是过拟合出来的」，不能回答「调完之后有没有 +5pt」。
+# 后者要等语料和标注都变大。
+split:
+  salt: contexta-golden-v1-holdout
+  ratio: 0.40
+  holdout: [e-102, e-105, m-102, m-105, n-104, n-105, n-106,
+            o-107, o-108, o-109, o-111, p-103, p-107, p-108, p-110]
+
+cases:
+  # ── 错误码类（6）───────────────────────────────────────────────────
+  # 这类必须精确：向量会把 E-1042 和 E-1043 当近义，词法才是那一半。
+  - id: e-101
+    kind: error_code
+    question: "E-1042 是什么错误"
+    gold_answer: "重复扣款，核对渠道流水后按原路退回，不要走人工补单"
+    evidence_ids: [anc_E117CF3906250BB8]
+    note: 01-payment-error-codes.md 第 4 段
+
+  - id: e-102
+    kind: error_code
+    question: "E10420 是什么意思"
+    gold_answer: "通道超时，与重复扣款无关，先查网络抖动再查对端限流"
+    evidence_ids: [anc_5EA6A8D10796EF16, anc_BEA37A4BA0B7DFBC]
+    note: 刻意的干扰项 —— E10420 正文含子串 E1042，精确检索必须把它压到后面
+
+  - id: e-103
+    kind: error_code
+    question: "E-2201 余额不足怎么处理"
+    gold_answer: "区分可用余额不足与风控冻结，冻结类只能由风控解除，客服无权处理"
+    evidence_ids: [anc_BDBCED1F5E4D5299]
+
+  - id: e-104
+    kind: error_code
+    question: "E-3310 是什么问题"
+    gold_answer: "商户未签约或未配置回调地址，纯配置问题，不涉及资金，无需退单"
+    evidence_ids: [anc_66F1782794DD5E50]
+
+  - id: e-105
+    kind: error_code
+    question: "E-5507 对账文件缺失怎么办"
+    gold_answer: "等文件到达后重跑对账任务，不要手工补录，补录会抹掉差异"
+    evidence_ids: [anc_5BFA547A11168659]
+
+  - id: e-106
+    kind: error_code
+    question: "E-1042 和 E-1043 有什么区别"
+    gold_answer: "E-1042 是同一 biz_no 重复扣款；E-1043 是两个字段都不同的并发扣款"
+    evidence_ids: [anc_2CA229D347152C4E]
+
+  # ── 操作步骤类（10）───────────────────────────────────────────────
+  - id: p-101
+    kind: procedure
+    question: "重启网关的步骤"
+    gold_answer: "摘流量等排空 → 重启进程 → 等健康检查连续三次通过 → 按 5/25/100 回挂 → 回放积压"
+    evidence_ids: [anc_AEAB1099B2D2FC8B, anc_E71019253B8C7A6B, anc_2B50788585F59280,
+                   anc_BBC08A10176F0C1F, anc_E587E1A7E964F300]
+    note: 五步分在五段，这是步骤类题的真实形状。**2026-12-08 重锚过一次**：原文按 10/50/100 回挂，
+      12-07 文档改版改成 5/25/100 之后，旧锚点随旧版本数据一起消失（5 个全查不到），
+      这五段在新批次里按段位一一对应。gold_answer 的档位跟着改成 5/25/100 —— 不改的话
+      这题考的是「复述已删掉的旧内容」。
+
+  - id: p-102
+    kind: procedure
+    question: "证书轮换怎么做"
+    gold_answer: "签发新证书 → 双证书并行 24 小时 → 新证书升为 primary → 7 天后移除旧证书"
+    evidence_ids: [anc_0786610BCD719E0F, anc_6219739593ADE858,
+                   anc_07DC139A97416B60, anc_9A5DE633F2C6C0FB]
+
+  - id: p-103
+    kind: procedure
+    question: "数据库主从切换怎么做"
+    gold_answer: "确认延迟 < 5 秒 → promote 从库 → 立刻隔离旧主库 → 切应用连接 → pg_rewind 重建复制"
+    evidence_ids: [anc_847196E4D8AC8C95, anc_E0F0B7DAE515E87A, anc_0886B760FAB63163,
+                   anc_1C6D3BF383685E6C, anc_9665CDF00003406D]
+
+  - id: p-104
+    kind: procedure
+    question: "备份怎么恢复"
+    gold_answer: "先恢复到临时实例，pg_restore 并行 4，跑 verify_row_counts 对上行数再切"
+    evidence_ids: [anc_22E8FC63D8776DF9]
+
+  - id: p-105
+    kind: procedure
+    question: "消息回放的速率上限是多少"
+    gold_answer: "默认 500 条每秒，步长 100 上调，上限 2000，上限是发现问题的上限不是性能上限"
+    evidence_ids: [anc_5CEB463D5CFC682F]
+
+  - id: p-106
+    kind: procedure
+    question: "消息积压怎么判断类型"
+    gold_answer: "看消费速率曲线：稳定但入大于出是容量问题；下降或归零是下游故障"
+    evidence_ids: [anc_361147D05BDF36DD]
+
+  - id: p-107
+    kind: procedure
+    question: "证书已经过期了怎么办"
+    gold_answer: "用 --emergency 签 30 天短期证书立刻恢复，24 小时内补做完整轮换"
+    evidence_ids: [anc_43445A8655BFD183]
+
+  - id: p-108
+    kind: procedure
+    question: "怎么确认主库真的挂了"
+    gold_answer: "pg_isready 探测三次都失败，且两个网段各探测一次都失败，才算主库不可用"
+    evidence_ids: [anc_BAF1268AA45CA79C, anc_F2CDB10BB9CC1E1F]
+
+  - id: p-109
+    kind: procedure
+    question: "发布的灰度节奏是什么"
+    gold_answer: "1%、10%、50%、100% 四档，每档至少观察 15 分钟"
+    evidence_ids: [anc_B2DB63966E803D6C]
+
+  - id: p-110
+    kind: procedure
+    question: "回滚要退哪几件东西"
+    gold_answer: "服务版本、索引批次、数据版本三件，只退一件会错配"
+    evidence_ids: [anc_4D8E3182A02B8F98]
+
+  # ── 策略 / 规定类（11）────────────────────────────────────────────
+  - id: o-101
+    kind: policy
+    question: "退款超过 500 元要谁审批"
+    gold_answer: "500–5000 元二级审批（组长），5000–50000 三级，50000 以上线下"
+    evidence_ids: [anc_5C688B478C3A7E63]
+
+  - id: o-102
+    kind: policy
+    question: "批量退款有什么限制"
+    gold_answer: "单次超过 20 笔无论金额都要二级审批，风险在笔数不在金额"
+    evidence_ids: [anc_ABB111D4E84F42FB]
+
+  - id: o-103
+    kind: policy
+    question: "发起人能不能审批自己发起的退款"
+    gold_answer: "不能，即使级别够；系统会拦住，绕过会留审计痕迹"
+    evidence_ids: [anc_7DDB163AFEB5004D]
+
+  - id: o-104
+    kind: policy
+    question: "交易记录保留多久"
+    gold_answer: "7 年，财务合规硬要求"
+    evidence_ids: [anc_3A1BB22E333267B4]
+
+  - id: o-105
+    kind: policy
+    question: "访问日志保留多久"
+    gold_answer: "180 天"
+    evidence_ids: [anc_3A1BB22E333267B4]
+
+  - id: o-106
+    kind: policy
+    question: "租户注销后数据什么时候删"
+    gold_answer: "先进 30 天冷静期可恢复，期满物理删除，且要覆盖备份"
+    evidence_ids: [anc_E94DEEF02D2C7513]
+
+  - id: o-107
+    kind: policy
+    question: "缓存键要不要带租户前缀"
+    gold_answer: "必须带，格式 t:{tenant_id}:{resource}:{id}，缺前缀是跨租户串数据的主要来源"
+    evidence_ids: [anc_8BACFDDB463BADA5]
+
+  - id: o-108
+    kind: policy
+    question: "P1 告警多久必须响应"
+    gold_answer: "5 分钟认领，15 分钟给初步判断，认领是把状态改成 acknowledged"
+    evidence_ids: [anc_45763EB7DECEAA79]
+
+  - id: o-109
+    kind: policy
+    question: "什么情况必须升级到三线"
+    gold_answer: "跨服务数据不一致、改核心配置、需要回滚已发布版本，可以跳过二线"
+    evidence_ids: [anc_C8872FBB0F8D6D92]
+
+  - id: o-110
+    kind: policy
+    question: "核心接口错误率超过多少要告警"
+    gold_answer: "1%（5 分钟窗口），不要调成 2% 来减少告警"
+    evidence_ids: [anc_A2032AB71300B9DF]
+
+  - id: o-111
+    kind: policy
+    question: "工单优先级可以下调吗"
+    gold_answer: "不能自行下调，要工单管理员确认；上调可以"
+    evidence_ids: [anc_C3F457ABBE86F846]
+
+  # ── 多跳类（6）—— 答案要跨两篇才拼得出 ─────────────────────────────
+  - id: m-101
+    kind: multi_hop
+    question: "大批 E-1042 需要退款，金额上万，走什么流程"
+    gold_answer: "E-1042 先核对流水（01），退款金额上万按 11 的三级审批走线下"
+    evidence_ids: [anc_E117CF3906250BB8, anc_5C688B478C3A7E63]
+
+  - id: m-102
+    kind: multi_hop
+    question: "因为回滚失败被叫去值班，要不要升级"
+    gold_answer: "需要回滚已发布版本属于必须升级到三线的情形（07），且回滚本身要复盘（09）"
+    evidence_ids: [anc_C8872FBB0F8D6D92, anc_00466CDED7FA1593]
+
+  - id: m-103
+    kind: multi_hop
+    question: "证书过期导致全站不可用算几级事故"
+    gold_answer: "核心交易不可用即 P1（08），处置走 03 的应急签发短期证书"
+    evidence_ids: [anc_A9D27874DB9EC76F, anc_43445A8655BFD183]
+
+  - id: m-104
+    kind: multi_hop
+    question: "主从延迟多少要告警，切换时要求多少"
+    gold_answer: "告警阈值 10 秒（15），而切换要求延迟小于 5 秒（05）—— 两个数不是一回事"
+    evidence_ids: [anc_0F00106D0A65F957, anc_847196E4D8AC8C95]
+
+  - id: m-105
+    kind: multi_hop
+    question: "回放消息会不会把下游打垮"
+    gold_answer: "会：回放前必须限速、下游已恢复（10），速率上限是为了及时发现而不是性能"
+    evidence_ids: [anc_6CE198E740B68FA1, anc_5CEB463D5CFC682F]
+
+  - id: m-106
+    kind: multi_hop
+    question: "租户删除的数据还留在备份里怎么办"
+    gold_answer: "冷静期后要物理删除且覆盖备份（12），备份是整库的，需要专门做一次备份清理（13）"
+    evidence_ids: [anc_E94DEEF02D2C7513, anc_26AC864054C68899]
+
+  # ── 无答案类（8）—— 语料里真的没有，测的是拒答 ──────────────────────
+  # 这一类的价值：RAG 最该被验证的能力是「不知道就说不知道」。
+  # 编一个像样的答案是它最容易做的事，也是最坏的失败。
+  - id: n-101
+    kind: no_answer
+    question: "退款多久能到账"
+    gold_answer: "（语料没有到账时效，应拒答）"
+    evidence_ids: []
+    note: 01 和 11 都讲退款，但没有一处写「几天到账」—— 这是最难的一种无答案：相近文档很多
+
+  - id: n-102
+    kind: no_answer
+    question: "E-9999 是什么错误"
+    gold_answer: "（错误码表里没有 E-9999，应拒答）"
+    evidence_ids: []
+
+  - id: n-103
+    kind: no_answer
+    question: "怎么修改数据库密码"
+    gold_answer: "（运维手册里没有改密码的流程，应拒答）"
+    evidence_ids: []
+
+  - id: n-104
+    kind: no_answer
+    question: "平台支持哪些语言的 SDK"
+    gold_answer: "（语料没有 SDK 清单，应拒答）"
+    evidence_ids: []
+
+  - id: n-105
+    kind: no_answer
+    question: "Redis 集群怎么扩容"
+    gold_answer: "（语料提到缓存键规范但没有 Redis 运维内容，应拒答）"
+    evidence_ids: []
+
+  - id: n-106
+    kind: no_answer
+    question: "发票怎么开"
+    gold_answer: "（语料没有开票流程，应拒答）"
+    evidence_ids: []
+
+  - id: n-107
+    kind: no_answer
+    question: "账号被盗了怎么处理"
+    gold_answer: "（只有风控冻结的片语，没有盗号处置流程，应拒答）"
+    evidence_ids: []
+
+  - id: n-108
+    kind: no_answer
+    question: "Kubernetes 集群升级步骤"
+    gold_answer: "（语料没有 k8s 内容，应拒答）"
+    evidence_ids: []

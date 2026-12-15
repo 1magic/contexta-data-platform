@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contexta.dev/contracts/data/ticket_event.schema.json",
+  "title": "ticket_event",
+  "description": "客服工单事件契约（append-only 事件流）。生产者=接入作业(data-model)，消费者=bronze/工单事实表/KPI。八件套照旧，但业务本体是「事件」不是「文件」：幂等键必须是业务键 event_id，不是文件内容指纹 —— 同一事件被上游重新导出一次，字节会变、事件没变。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "event_id",
+    "source_id",
+    "ingest_batch_id",
+    "ticket_id",
+    "event_type",
+    "tenant_id",
+    "occurred_at",
+    "ingested_at",
+    "pii",
+    "owner"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+$",
+      "description": "契约版本。破坏性变更升 major，消费者要能据此拒绝。"
+    },
+    "event_id": {
+      "type": "string",
+      "pattern": "^evt_[0-9a-f]{16}$",
+      "description": "事件唯一ID。由 (ticket_id, event_type, occurred_at) 派生 —— 是**事件身份**，不是文件字节的指纹。上游重新导出同一批事件（换缩进、加字段）时字节变了，event_id 必须不变，否则幂等失效、事件被算两遍。"
+    },
+    "source_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{2,39}$",
+      "description": "溯源：来自哪个数据源。必须能在 sources/*.yaml 里找到同名条目。"
+    },
+    "ingest_batch_id": {
+      "type": "string",
+      "pattern": "^batch_\\d{8}T\\d{4}Z$",
+      "description": "溯源：哪一批接入的（UTC）。出问题时要能按批回滚。"
+    },
+    "ticket_id": {
+      "type": "string",
+      "pattern": "^TCK-\\d{6}$",
+      "description": "业务键：工单号。事件流里同一工单会有多行（created / updated / closed），这是正常的。"
+    },
+    "event_type": {
+      "type": "string",
+      "enum": ["ticket_created", "ticket_updated", "ticket_closed", "comment_added"],
+      "description": "事件类型。白名单而不是自由文本：下游按它分流（事实表只吃 upsert 类事件），多一个新枚举值就要显式改契约。"
+    },
+    "tenant_id": {
+      "type": "string",
+      "pattern": "^[a-z]{2,8}$",
+      "description": "租户。跨租户串数是最贵的一类事故，所以必填、且有格式约束。"
+    },
+    "priority": {
+      "type": "string",
+      "enum": ["p1", "p2", "p3", "p4"],
+      "description": "优先级。可以缺（有些事件类型本来就不带），但一旦给了就必须是这四个之一。"
+    },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "事件自带的半结构化附加信息。刻意不做成「随便塞」：字段要显式扩，否则下游拿不到稳定口径。",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["new", "open", "pending", "resolved", "closed"]
+        },
+        "assignee": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "处理人标识。个人姓名属于 PII，这里只放工号/账号。"
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 2000
+        }
+      }
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "事件发生时间（UTC，带 Z）。**事件表按它分区** —— 迟到事件必须落进它本来属于的那一天，这样按天对账才对得上。"
+    },
+    "ingested_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "接入时间（UTC，带 Z）。迟到数据的证据：occurred_at 与它相差很大 = 上游补录。"
+    },
+    "pii": {
+      "type": "string",
+      "enum": ["none", "low", "high"],
+      "description": "必填且不许有默认值 —— 漏标就按 high 处理。工单正文经常带客户信息，所以这条在这张表上比在文档表上更容易踩。"
+    },
+    "owner": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]*@[a-z0-9][a-z0-9-]*$",
+      "description": "团队标识（不是个人），出问题找得到人。"
+    }
+  }
+}

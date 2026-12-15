@@ -47,6 +47,7 @@ for p in (str(PLATFORM), str(DATA_MODEL)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+from runtime.sqlmesh.compose import ensure_project  # noqa: E402
 from serve import lexical_index as lx  # noqa: E402
 
 TEXT_INDEX = "chunk_lexical_text_bigm"
@@ -82,7 +83,7 @@ def apply_sqlmesh(*args: str) -> tuple[int, str]:
         [str(SQLMESH), "plan", "prod", "--auto-apply", "--no-prompts", *args],
         capture_output=True,
         text=True,
-        cwd=str(DATA_MODEL / "transforms"),
+        cwd=str(ensure_project(DATA_MODEL)),
         timeout=900,
     )
     return p.returncode, (p.stdout + p.stderr)

@@ -1,0 +1,63 @@
+name: model-promote
+
+on:
+  workflow_call:
+    inputs:
+      model_ref:
+        type: string
+        required: true
+
+jobs:
+  promote-test:
+    name: 模型合入 main 后 promote 到共享 test 环境
+    runs-on: ubuntu-latest
+    environment: test
+    permissions:
+      contents: read
+    steps:
+      - name: checkout platform
+        uses: actions/checkout@v4
+        with:
+          repository: 1magic/contexta-data-platform
+          ref: main
+          path: data-platform
+
+      - name: checkout model repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ inputs.model_ref }}
+          path: data-model
+
+      - name: setup python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyyaml jsonschema pyiceberg pyarrow "sqlmesh[trino]" \
+            psycopg2-binary "psycopg[binary]" pymysql
+
+      - name: promote test
+        working-directory: data-platform
+        env:
+          # 共享测试湖仓的连接由仓库/Environment secrets 注入（名称可按实际环境调整）
+          PG_HOST: ${{ secrets.CONTEXTA_TEST_PG_HOST }}
+          PG_PORT: ${{ secrets.CONTEXTA_TEST_PG_PORT }}
+          PG_USER: ${{ secrets.CONTEXTA_TEST_PG_USER }}
+          PG_PASSWORD: ${{ secrets.CONTEXTA_TEST_PG_PASSWORD }}
+          PG_DATABASE: ${{ secrets.CONTEXTA_TEST_PG_DATABASE }}
+          SQLMESH_DB_PASSWORD: ${{ secrets.CONTEXTA_TEST_SQLMESH_DB_PASSWORD }}
+          TRINO_HOST: ${{ secrets.CONTEXTA_TEST_TRINO_HOST }}
+          TRINO_PORT: ${{ secrets.CONTEXTA_TEST_TRINO_PORT }}
+          CONTEXTA_CATALOG_URI: ${{ secrets.CONTEXTA_TEST_CATALOG_URI }}
+          CONTEXTA_WAREHOUSE: ${{ secrets.CONTEXTA_TEST_WAREHOUSE }}
+          S3_ENDPOINT: ${{ secrets.CONTEXTA_TEST_S3_ENDPOINT }}
+          S3_ACCESS_KEY: ${{ secrets.CONTEXTA_TEST_S3_ACCESS_KEY }}
+          S3_SECRET_KEY: ${{ secrets.CONTEXTA_TEST_S3_SECRET_KEY }}
+          CONTEXTA_RUNTIME_IMAGE_DIGEST: ${{ github.sha }}
+          CONTEXTA_DEPLOY_OPERATOR: ${{ github.actor }}
+        run: |
+          python -m cli deploy test --repo ../data-model --model-ref "${{ inputs.model_ref }}"

@@ -1,0 +1,43 @@
+# 第三个源 —— **换的是契约，不是源**。存在的意义是把「加一张表」和「加一个源」分开验。
+#
+# 前两个源（apac / emea）共用 doc_asset@1.0.0，改的只有 prefix 和 defaults：
+# 那是「加一个源」，只改 YAML 就够。
+# 这个源指向**另一个契约** ticket_event@1.0.0：
+# 报文形状变了（JSON 事件，不是 PDF/HTML 文件）、幂等键变了（业务键，不是内容指纹）、
+# 分区轴变了（事件时间，不是接入时间）。这三样没有一件能靠改 YAML 解决 ——
+# 它们要动契约、raw 表、报文翻译器和 SQLMesh 模型。这就是两件事的分界线。
+#
+# 顺带：这条 YAML 本身仍然只写「源属性」，一行代码都不用带 —— 这一点和加源是一样的。
+
+source_id: seed_ticket_apac
+display_name: 亚太工单事件流（假数据源，用来验证「加一张表」）
+
+contract: ticket_event@1.0.0
+
+serving: true    # 工单事件的正文同样进检索（事件本身就是运维知识）
+
+connector:
+  type: s3
+  bucket: contexta-landing
+  prefix: seed_ticket_apac/
+
+# 事件源的缺省策略。
+# pii / owner 走缺省是合理的：整个源是同一套处理口径，且工单系统只有一个归属团队。
+# 但 tenant **不放这儿当记录值** —— 它只用来指导造数，真实租户必须由事件正文声明，
+# 因为跨租户串数是最贵的一类事故，不能靠源级缺省默默填。
+defaults:
+  pii: low
+  owner: support-platform@contexta
+  tenant: apac
+
+notes: |
+  假的亚太工单事件流。对象键 = seed_ticket_apac/evt_<序号>.json，
+  每个对象是**一条事件**的 JSON（ticket_id / event_type / tenant_id / occurred_at / payload）。
+
+  与文档源的三处根本差别（这才是「加一张表」的考点）：
+    1. gate 必须读正文 —— 文档表靠 S3 元数据就能拼报文，事件表不行
+    2. 幂等键是 (source_id, event_id)，event_id 由 (ticket_id, event_type, occurred_at) 派生
+       —— 上游重新导出同一批事件（字节变、事件没变）时不能重复入库
+    3. raw 表按 occurred_at 分区 —— 迟到事件要落进它本来属于的那一天
+
+  3 份坏样本：缺 tenant_id / event_type 不在白名单 / 正文根本不是 JSON。

@@ -43,7 +43,11 @@ import yaml
 PLATFORM = Path(__file__).resolve().parents[1]
 CTX = PLATFORM.parent
 DATA_MODEL = CTX / "data-model"
-TRANSFORMS = DATA_MODEL / "transforms"
+if str(PLATFORM) not in sys.path:
+    sys.path.insert(0, str(PLATFORM))
+
+from runtime.sqlmesh.compose import ensure_project  # noqa: E402
+TRANSFORMS = ensure_project(DATA_MODEL)
 SQLMESH = CTX / ".venv" / "bin" / "sqlmesh"
 
 # 期望的 state 位置。这几项写死在 DoD 里而不是从 config 里读回来再比 ——
@@ -131,27 +135,25 @@ def run_plan() -> tuple[int, str]:
 def main() -> int:
     # ---------- ① 介质：配置指向 PG ----------
     print("① 介质：state 不在本地文件里")
-    cfg_path = TRANSFORMS / "config.yaml"
+    cfg_path = TRANSFORMS / "config.py"
     if not cfg_path.exists():
         print(f"  [FATAL] 找不到 {cfg_path}")
         return 4
-    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-    gateway = (cfg.get("gateways") or {}).get(cfg.get("default_gateway", ""), {})
-    sc = gateway.get("state_connection") or {}
+    cfg_text = cfg_path.read_text(encoding="utf-8")
     check(
         "state_connection.type = postgres（不是 duckdb 文件）",
-        sc.get("type") == "postgres",
-        f"实际 {sc.get('type')!r}",
+        "PostgresConnectionConfig(" in cfg_text,
+        "生成配置里缺少 PostgresConnectionConfig",
     )
     check(
         "连的是 state 自己的库 / 自己的角色",
-        (sc.get("database"), sc.get("user")) == (WANT_DB, WANT_ROLE),
-        f"实际 db={sc.get('database')!r} user={sc.get('user')!r}",
+        f'"{WANT_DB}"' in cfg_text and f'"{WANT_ROLE}"' in cfg_text,
+        f"未找到 {WANT_DB} / {WANT_ROLE} 默认值",
     )
     check(
         f"state schema = {WANT_SCHEMA}（不是默认的 sqlmesh，避免 sqlmesh.sqlmesh._versions）",
-        (gateway.get("state_schema") or "sqlmesh") == WANT_SCHEMA,
-        f"实际 {gateway.get('state_schema')!r}",
+        f'state_schema="{WANT_SCHEMA}"' in cfg_text,
+        "生成配置里缺少 state_schema",
     )
     print()
 

@@ -11,11 +11,11 @@
 
 静态校验的四条，都是「改一处忘另一处、且不报错」的地方：
 
-  1. transforms/external_models.yaml 的列 ←→ lakehouse/{raw,parsed,mig,mirror}_tables.py
+  1. sqlmesh/external_models.yaml 的列 ←→ lakehouse/{raw,parsed,mig,mirror}_tables.py
      同一份 schema 有多个副本，漂移不会当场报错，只会在 plan 阶段露出一份对不上的列清单。
   2. source → contract → raw_tables → contracts/data/*.schema.json
      源指向一个没建表的契约时，数据会落空，而表本身还在、行数还是 0。
-  3. transforms/models/**/*.sql 的 MODEL name ←→ 文件路径推导出的名字。
+  3. sqlmesh/models/**/*.sql 的 MODEL name ←→ 文件路径推导出的名字。
   4. 模型 SQL 里 FROM / JOIN 的 iceberg.<schema>.<table> 必须解析到
      「项目内模型」或「external_models 声明」，否则是拼错的表名。
 
@@ -43,7 +43,7 @@ CTX = PLATFORM.parent                                   # 工作区根
 DATA_MODEL = Path(
     os.environ.get("CONTEXTA_DATA_MODEL") or (CTX / "data-model")
 ).resolve()
-TRANSFORMS = DATA_MODEL / "transforms"
+TRANSFORMS = DATA_MODEL / "sqlmesh"
 
 OWNED_SCHEMAS = {"raw", "bronze", "silver", "mig"}
 
@@ -118,14 +118,14 @@ def _check(label: str, before: int, errors: list[str]) -> None:
 
 
 def run_static() -> int:
-    print(f"[static] data-model = {DATA_MODEL}")
+    print(f"[static] data-model = {DATA_MODEL} / platform = {PLATFORM}")
     if not TRANSFORMS.is_dir():
         print(f"  ✗ 找不到 {TRANSFORMS}（data-model 没 checkout？）", file=sys.stderr)
         return EXIT_USAGE
 
     try:
-        if str(DATA_MODEL) not in sys.path:
-            sys.path.insert(0, str(DATA_MODEL))
+        if str(PLATFORM) not in sys.path:
+            sys.path.insert(0, str(PLATFORM))
         from lakehouse.mig_tables import MIG_TABLES
         from lakehouse.mirror_tables import MIRROR_TABLES
         from lakehouse.parsed_tables import doc_text_schema
@@ -161,40 +161,23 @@ def run_static() -> int:
     errors: list[str] = []
     warnings: list[str] = []
 
-    # ── 1. external_models.yaml ←→ lakehouse 表定义 ────────────────────────
+    # ── 1. manifest.inputs ↔ catalog 表定义 ────────────────────────────────
     before = len(errors)
-    externals = _load_yaml(TRANSFORMS / "external_models.yaml") or []
+    externals = []
     compared = 0
-    for ext in externals:
-        ident = ext.get("name", "")
-        bare = ident.removeprefix("iceberg.")
-        schema, problem = schema_for(bare)
-        if problem:
-            errors.append(f"external_models: {problem}")
-            continue
-        if schema is None:
-            warnings.append(f"external_models: {ident} 不归 lakehouse 表定义管，跳过列比对")
-            continue
-
-        declared = list((ext.get("columns") or {}).items())
-        actual = [(f.name, _trino_type(f)) for f in schema.fields]
-        if [n for n, _ in declared] != [n for n, _ in actual]:
-            errors.append(
-                f"列名漂移：{ident}\n"
-                f"      external_models.yaml : {[n for n, _ in declared]}\n"
-                f"      lakehouse 表定义      : {[n for n, _ in actual]}"
-            )
-            continue
-        for (name, dtype), (_, atype) in zip(declared, actual):
-            if _norm_type(dtype) != _norm_type(atype):
-                errors.append(f"列类型不一致：{ident}.{name} 声明={dtype} 定义={atype}")
-        compared += 1
-    _check(f"external_models ↔ 表定义（{compared} 张一致）", before, errors)
+    try:
+        manifest = _load_yaml(DATA_MODEL / "manifest.yaml") or {}
+        from runtime.sqlmesh.external_models import generate_external_models
+        externals = generate_external_models(list(manifest.get("inputs") or []))
+        compared = len(externals)
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"manifest.inputs 解析/生成外部表声明失败：{type(exc).__name__}: {exc}")
+    _check(f"manifest.inputs ↔ 表定义（{compared} 张）", before, errors)
 
     # ── 2. source → contract → raw_tables → contracts/*.schema.json ────────
     before = len(errors)
     raw_contracts = {t.contract for t in RAW_TABLES.values()}
-    sources_dir = DATA_MODEL / "sources"
+    sources_dir = PLATFORM / "sources"
     for source in sorted(sources_dir.glob("*.yaml")):
         spec = _load_yaml(source) or {}
         contract = spec.get("contract")
@@ -207,9 +190,9 @@ def run_static() -> int:
             )
     for contract in sorted(raw_contracts):
         name = contract.split("@", 1)[0]
-        schema_path = DATA_MODEL / "contracts" / "data" / f"{name}.schema.json"
+        schema_path = PLATFORM / "contracts" / "data" / f"{name}.schema.json"
         if not schema_path.exists():
-            errors.append(f"契约 {contract} 缺文件 {schema_path.relative_to(DATA_MODEL)}")
+            errors.append(f"契约 {contract} 缺文件 {schema_path.relative_to(PLATFORM)}")
     _check("sources ↔ contracts ↔ raw_tables", before, errors)
 
     # ── 3. 模型文件路径 ←→ MODEL name ─────────────────────────────────────

@@ -61,8 +61,8 @@
 | 2 | 门槛作用域 | `query` | `fusion.fuse(cutoff_scope=)` / `rag._gate_by_top1` | 用 top1 的分布定的门槛，只能用 top1 判。这条**不用重量，别动**（坑 88 ①） |
 | 3 | `m15 ⑥` 判据 | 放宽成「top-5 里有一条相关」 | `verify/m15_vector_index.py` → `group_search()` | 现编码器下正解 0.175 < 噪声上界 0.182，top-1 没有判别力。换模型后**收回 top-1 相关** |
 | 4 | `m16 ⑧` 间隔 | 放宽成 `gap > 0` | `verify/m16_hybrid_rrf.py` → `group_cutoff_evidence()` | 实测 0.0335 < 0.05。换模型后**回到 `gap ≥ 0.05`** |
-| 5 | `refusal_accuracy` 下限 | `0.0` | `data-model/evals/gate.yaml:75` | 编码器没有「语义不相关」这个概念，8 条 no_answer 里 5 条假命中。换模型后**回到 0.80**，并且**重标那 8 条**（要人对着语料确认「真的没有」） |
-| 6 | `top_k_hit_rate` 下限 | `0.65` | `data-model/evals/gate.yaml:51` | 量出来的（hybrid 70% 擦线过）。换模型后指标会动，这个数要重定 —— 大概率可以**收紧** |
+| 5 | `refusal_accuracy` 下限 | `0.0` | `evals/gate.yaml` | 编码器没有「语义不相关」这个概念，8 条 no_answer 里 5 条假命中。换模型后**回到 0.80**，并且**重标那 8 条**（要人对着语料确认「真的没有」） |
+| 6 | `top_k_hit_rate` 下限 | `0.65` | `evals/gate.yaml` | 量出来的（hybrid 70% 擦线过）。换模型后指标会动，这个数要重定 —— 大概率可以**收紧** |
 | 7 | 调参网格的 cutoff 取值 | `[0.0, 0.05, 0.10, 0.15, 0.20]` | `serve/tune.py` `GRIDS` | 围着 0.20 排的。换门槛后网格要围新值重排，否则「最优解不在网格里」会重演 |
 | 8 | 维度 | `1024` | `serve/embedding.py` + `migrations/0009`（`vector(1024)` + HNSW） | 不等就要改常量、加迁移、重建 HNSW 索引 |
 | 9 | 容量基线 | 1 万条耗时 | `m15 ⑨`（`SLOW=1`） | 真模型编码成本比特征哈希高一到两个数量级，这个基线要重测 |

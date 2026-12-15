@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contexta.dev/contracts/model-manifest.schema.json",
+  "title": "Contexta 模型包契约（MPC v1）",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "project", "owner", "inputs", "outputs", "models"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "project": { "type": "string", "minLength": 1 },
+    "owner": { "type": "string", "minLength": 1 },
+    "inputs": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^[a-z][a-z0-9_]*\\.[a-z][a-z0-9_]*$" }
+    },
+    "outputs": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "layer", "schema", "materialization"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]*\\.[a-z][a-z0-9_]*$" },
+          "layer": { "type": "string", "minLength": 1 },
+          "schema": { "type": "string", "minLength": 1 },
+          "materialization": {
+            "type": "string",
+            "enum": ["FULL", "INCREMENTAL_BY_UNIQUE_KEY", "VIEW"]
+          },
+          "primary_key": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    },
+    "models": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "engine"],
+        "properties": {
+          "path": { "type": "string", "minLength": 1 },
+          "engine": { "type": "string", "enum": ["trino", "spark"] }
+        }
+      }
+    },
+    "spark_jobs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "output", "engine"],
+        "properties": {
+          "path": { "type": "string", "minLength": 1 },
+          "output": { "type": "string", "minLength": 1 },
+          "engine": { "type": "string", "enum": ["spark"] }
+        }
+      }
+    },
+    "tests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path"],
+        "properties": { "path": { "type": "string", "minLength": 1 } }
+      }
+    }
+  }
+}

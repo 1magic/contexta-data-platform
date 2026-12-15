@@ -631,7 +631,7 @@ def _run() -> int:
     # 报 `TrinoConnectionError: Connection refused` —— 报错长得像数据问题。
     #
     # 根因不是「忘了一个变量」，是**两个仓用了两个名字**：
-    #   data-model/parse/run.py   → CONTEXTA_TRINO_HOST
+    #   parse/run.py（已迁到 data-platform）→ CONTEXTA_TRINO_HOST
     #   data-platform/serve/*.py  → TRINO_HOST
     # 而网关只管 SQLMesh 自己那条通道，一条直连都不覆盖。清单式检查记不住这件事，
     # 扫代码能：**将来谁再新增一个直连点，这里会自动把它算进来**。
@@ -641,7 +641,7 @@ def _run() -> int:
     )
     scan_roots = [
         PLATFORM / "serve", PLATFORM / "orchestration",
-        DATA_MODEL / "parse", DATA_MODEL / "ingest", DATA_MODEL / "lakehouse",
+        PLATFORM / "parse", PLATFORM / "ingest", PLATFORM / "lakehouse",
     ]
     need: dict[str, list[str]] = {}
     for root in scan_roots:

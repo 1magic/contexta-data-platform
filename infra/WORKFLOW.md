@@ -20,12 +20,17 @@
 
 ## 1. 职责边界
 
+> **ADR 0014（2026-12-15）起职责边界改为按角色划分**：
+> `data-model` 收缩为模型包（manifest / `sqlmesh/models` / `schemas` / `spark` 作业 / 模型测试）；
+> `data-platform` 拥有接入、解析提取、目录建表、SQLMesh/Spark 运行时、Dagster 编排、服务层、CI/CD 与发布。
+> 平台读取模型仓 `main`（部署时钉 SHA）并生成运行时配置；模型仓不持凭据、不 import 平台内部代码。
+
 | 仓 | 负责 | 不负责 |
 |---|---|---|
-| `data-model` | SQLMesh 模型、契约、源注册、Iceberg 表结构声明、接入/解析/迁移作业 | 运行时凭据、基础设施、调度 |
-| `data-platform` | 基础设施（compose/PG 迁移）、Dagster 编排、服务层、守卫脚本、CI 测试栈 | 模型 SQL、表结构声明 |
+| `data-model` | 模型包：`manifest.yaml`、`sqlmesh/` 模型与 audits/tests、`schemas/`、`spark/` 转换作业 | 运行时配置、凭据、接入/解析/调度/CI |
+| `data-platform` | 接入、解析提取、目录与建表、运行时、编排、服务层、基础设施、验证与发布 | 模型 SQL 内容 |
 
-跨仓只穿过两样东西：**catalog 里的表** + **Dagster asset key**。
+跨仓接口：**模型包契约（manifest）+ 平台运行时可执行工程**；catalog 表与 Dagster asset key 仍是运行时边界。
 
 ---
 
@@ -167,7 +172,9 @@ P3 锁契约（本文只定义，不实现）：
 | 环境组合合法 | `make env-check` | Phase 1 |
 | 部署不漏步 | `make deploy`（人工确认 / `DRY=1`） | Phase 1 |
 | 运行时 DoD | `make verify-quick` / `make verify`（guard 回滚） | 现状 |
-| 数据质量 | 关键模型补 `audits:`（唯一键/非空/枚举） | Phase 2（模型侧） |
+| 数据质量 | 关键模型 `audits:`（`make audit` / `verify-audit`） | 现状 |
+| 空壳物理表 | `make verify-shell`（视图不得指向空壳；未引用空壳=0） | 现状 |
+| 空壳清理 | `make tablegc`（默认只读；`APPLY=1` 才删） | 手动 |
 | 生产 state 并发 | P3 advisory lock | Phase 3 |
 | 发布可回滚 | state 快照 + Nessie tag | Phase 3 |
 | 失败可见 | Dagster 告警 | 现状 |

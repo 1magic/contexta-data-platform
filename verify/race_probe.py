@@ -59,7 +59,12 @@ import psycopg
 
 PLATFORM = Path(__file__).resolve().parents[1]
 CTX = PLATFORM.parent
-TRANSFORMS = CTX / "data-model" / "transforms"
+DATA_MODEL = CTX / "data-model"
+if str(PLATFORM) not in sys.path:
+    sys.path.insert(0, str(PLATFORM))
+
+from runtime.sqlmesh.compose import ensure_project  # noqa: E402
+TRANSFORMS = ensure_project(DATA_MODEL)
 SQLMESH = Path(sys.executable).parent / "sqlmesh"
 
 RACE_DB = "sqlmesh_race"
@@ -213,7 +218,7 @@ def main() -> int:
         # 指纹不变，plan 会报 No changes，等于什么都没测（第一次就是这么空跑的）。
         for item in ("models",):
             shutil.copytree(TRANSFORMS / item, tmp / item)
-        for f in ("config.yaml", "external_models.yaml"):
+        for f in ("config.py", "external_models.yaml"):
             # 用读+写而不是 shutil.copy：复制走的是另一套文件操作路径，
             # 在受限环境里可能被拦（这次就被拦了），而读写正文一直是可以的。
             (tmp / f).write_text((TRANSFORMS / f).read_text())

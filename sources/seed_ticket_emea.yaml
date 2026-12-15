@@ -1,0 +1,37 @@
+# 第四个源 —— 和 seed_s3_emea 同一个道理，但换成了事件契约：
+# **同一个契约下的第二个源，只改 YAML**。
+#
+# 它存在的理由比 ce 版更具体：契约里写着「跨租户串数是最贵的一类事故」，
+# 而 seed_ticket_apac 只有一个租户，那条约束永远测不到。
+# 这个源的 defaults.tenant = emea，跟 apac 用同一批 ticket_id（造数是固定的 TCK-10427x），
+# 于是 silver.ticket_current 里必须出现「同号工单、两个租户、两行」——
+# 谁要是把 tenant_id 从 unique_key 里拿掉，m8 的第 ⑦ 组会立刻红。
+#
+# 顺带它还是 m8 的探针源：root 是独享的（seed_ticket_emea/），
+# 往里面写生命周期事件不会污染正常数据，和 m5 用 seed_verify 是同一个思路。
+
+source_id: seed_ticket_emea
+display_name: 欧非工单事件流（假数据源，用来验「同号工单跨租户不合并」）
+
+contract: ticket_event@1.0.0
+
+serving: true    # 同上
+
+connector:
+  type: s3
+  bucket: contexta-landing
+  prefix: seed_ticket_emea/
+
+defaults:
+  pii: low
+  owner: support-platform@contexta
+  tenant: emea
+
+notes: |
+  假的欧非工单事件流。对象键 = seed_ticket_emea/evt_<序号>.json。
+  造数用的 ticket_id 和 apac 源完全一样（TCK-104271 ~ TCK-104275），
+  但 tenant_id 是 emea —— 这正是「同号工单不许合并」的检验条件。
+
+  m8 还会往本源的 seed_ticket_emea/probe/ 下写一组固定的生命周期事件
+  （TCK-999901）：created → updated → comment_added → updated → closed。
+  时间戳写死，所以每次跑 DoD 都是同一批 event_id，只会落 0 行 —— 幂等。

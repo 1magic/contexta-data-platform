@@ -43,10 +43,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 PLATFORM = Path(__file__).resolve().parents[1]
-CTX = PLATFORM.parent
-DATA_MODEL = CTX / "data-model"
-if str(DATA_MODEL) not in sys.path:
-    sys.path.insert(0, str(DATA_MODEL))
+if str(PLATFORM) not in sys.path:
+    sys.path.insert(0, str(PLATFORM))
 
 from lakehouse import catalog as _cat  # noqa: E402
 

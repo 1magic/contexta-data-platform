@@ -1,0 +1,29 @@
+# 验证专用源。**跟 seed_s3_apac 分开是为了能互不干扰地造数据**：
+# verify 每跑一次都往 _verify/<时间戳>/ 塞一批内容唯一的对象，
+# 这样断言始终有「本次新落盘」的东西可看，不依赖桶里历史残留。
+#
+# 结论：这个源只服务 `make verify-ingest`，不要接进任何真实消费链路。
+
+source_id: seed_verify
+display_name: 接入作业 DoD 专用源
+
+contract: doc_asset@1.0.0
+
+# serving: false —— 这个源进**数据链路**（ingest → raw → silver），
+# 但**不进生产检索**（index 那一层按 serving 白名单取数）。
+# 这两个决定必须分开写：它需要走完整条链才能验接入作业，
+# 但它造的东西是探针，如果进了索引，用户搜到的就会是「第 01 号文档」。
+serving: false
+
+connector:
+  type: s3
+  bucket: contexta-landing
+  prefix: _verify/
+
+defaults:
+  lang: zh
+  pii: low
+
+notes: |
+  每次 verify 造 3 份好对象 + 1 份坏对象（content_type = application/zip），
+  跑完把对象删掉，raw 里的行按 source_id=seed_verify 隔离，不参与业务。

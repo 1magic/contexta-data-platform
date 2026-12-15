@@ -1,0 +1,37 @@
+# 第二个真实源 —— 存在的意义就是**验证「加源只改 YAML」这句话是不是真的**。
+#
+# 验证方法：写这个文件 → 造数据 → make ingest SRC=seed_s3_emea → make transform。
+# 全程不碰任何 .py、不改任何 .sql。如果跑不通，说明「只改 YAML」是吹的，
+# 该改的是代码，不是这份 YAML。
+#
+# 选「同契约、不同源」而不是「新契约」是有意的：
+#   · 同契约 → 考的是「多源共存」这件事（水位隔离、溯源不串、下游自动包含）
+#   · 新契约 → 考的是「加一张表」，那是另一件事（要写 schema + raw_tables 记录），
+#     混在一起就分不清是哪一半在起作用了。
+#
+# 跟 seed_s3_apac 的差别只有三处，全都是源属性，全都写在这里：
+#   1. prefix 不同 → 两批对象物理隔离，互不覆盖
+#   2. defaults.lang = en → 验证「缺省策略按源生效」而不是全局写死 zh
+#   3. defaults.pii = none → 亚太源是 low，欧非源是 none，各源自己声明
+
+source_id: seed_s3_emea
+display_name: 欧非资料库（假数据源，用来验证多源接入）
+
+contract: doc_asset@1.0.0
+
+serving: true    # 欧非区的真实语料
+
+connector:
+  type: s3
+  bucket: contexta-landing
+  prefix: seed_s3_emea/
+
+defaults:
+  lang: en
+  pii: none
+
+notes: |
+  假的欧非资料库。对象键 = seed_s3_emea/<序号>.<ext>。
+  与 seed_s3_apac 共用 doc_asset@1.0.0 契约，但缺省语言是 en、敏感级别是 none。
+  用途：证明「第二个源只需要一个 YAML」，以及 raw / bronze / silver 三层都能
+  在不改 SQL 的前提下自动容纳新源（silver 的主键本来就是 (source_id, object_uri)）。

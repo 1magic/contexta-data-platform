@@ -1,0 +1,12 @@
+{
+  "schema_version": "1.0.0",
+  "event_id": "evt_3f2a91c4d5e60718",
+  "source_id": "seed_ticket_apac",
+  "ingest_batch_id": "batch_20261203T0730Z",
+  "ticket_id": "TCK-104273",
+  "event_type": "ticket_updated",
+  "occurred_at": "2026-12-03T06:58:00Z",
+  "ingested_at": "2026-12-03T07:30:12Z",
+  "pii": "low",
+  "owner": "support-platform@contexta"
+}

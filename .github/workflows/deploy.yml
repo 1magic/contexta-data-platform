@@ -1,0 +1,78 @@
+name: deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 目标环境
+        type: choice
+        options: [prod]
+        default: prod
+      model_ref:
+        description: 模型仓 git 引用（默认 main；回滚时给历史 SHA）
+        type: string
+        default: main
+      override_reason:
+        description: 紧急跳过 test 成功记录的理由（需要 prod 审批）
+        type: string
+        default: ""
+
+jobs:
+  deploy:
+    name: 模型发布（prod，人工审批 Environment）
+    runs-on: ubuntu-latest
+    environment: prod
+    permissions:
+      contents: read
+    steps:
+      - name: checkout platform
+        uses: actions/checkout@v4
+        with:
+          repository: 1magic/contexta-data-platform
+          ref: main
+          path: data-platform
+
+      - name: checkout model repo
+        uses: actions/checkout@v4
+        with:
+          repository: 1magic/contexta-data-model
+          ref: ${{ inputs.model_ref }}
+          path: data-model
+
+      - name: setup python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyyaml jsonschema pyiceberg pyarrow "sqlmesh[trino]" \
+            psycopg2-binary "psycopg[binary]" pymysql
+
+      - name: deploy prod
+        working-directory: data-platform
+        env:
+          PG_HOST: ${{ secrets.CONTEXTA_PROD_PG_HOST }}
+          PG_PORT: ${{ secrets.CONTEXTA_PROD_PG_PORT }}
+          PG_USER: ${{ secrets.CONTEXTA_PROD_PG_USER }}
+          PG_PASSWORD: ${{ secrets.CONTEXTA_PROD_PG_PASSWORD }}
+          PG_DATABASE: ${{ secrets.CONTEXTA_PROD_PG_DATABASE }}
+          SQLMESH_DB_PASSWORD: ${{ secrets.CONTEXTA_PROD_SQLMESH_DB_PASSWORD }}
+          TRINO_HOST: ${{ secrets.CONTEXTA_PROD_TRINO_HOST }}
+          TRINO_PORT: ${{ secrets.CONTEXTA_PROD_TRINO_PORT }}
+          CONTEXTA_CATALOG_URI: ${{ secrets.CONTEXTA_PROD_CATALOG_URI }}
+          CONTEXTA_WAREHOUSE: ${{ secrets.CONTEXTA_PROD_WAREHOUSE }}
+          S3_ENDPOINT: ${{ secrets.CONTEXTA_PROD_S3_ENDPOINT }}
+          S3_ACCESS_KEY: ${{ secrets.CONTEXTA_PROD_S3_ACCESS_KEY }}
+          S3_SECRET_KEY: ${{ secrets.CONTEXTA_PROD_S3_SECRET_KEY }}
+          CONTEXTA_RUNTIME_IMAGE_DIGEST: ${{ github.sha }}
+          CONTEXTA_DEPLOY_OPERATOR: ${{ github.actor }}
+          CONTEXTA_DEPLOY_APPROVED: "1"
+        run: |
+          extra=""
+          if [ -n "${{ inputs.override_reason }}" ]; then
+            extra="--override-reason ${{ inputs.override_reason }}"
+          fi
+          python -m cli deploy prod --repo ../data-model --model-ref "${{ inputs.model_ref }}" \
+            --approved $extra

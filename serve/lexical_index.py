@@ -607,7 +607,7 @@ def search(conn: psycopg.Connection, query: str, limit: int = 10) -> list[dict]:
     return [dict(zip(cols, row)) for row in cur.fetchall()]
 
 
-# 和 `transforms/models/silver/doc_chunk.sql` 里算 heading_level 的正则完全相同。
+# 和 `sqlmesh/models/silver/doc_chunk.sql` 里算 heading_level 的正则完全相同。
 _HEADING = re.compile(r"^#{1,6} ")
 
 

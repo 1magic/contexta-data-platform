@@ -136,9 +136,10 @@ secret 不出现在 data-model 的任何文件里。
 ### B-06 部署稳态与备份恢复
 
 **现状**：单机 compose；daemon 单实例；state 可重建但没有例行演练；14 张 0 行空壳物理表。
+空壳表已有 `make tablegc`（plan/apply）与 `make verify-shell`；清理待本地栈可用时执行。
 **目标**：先把部署机跑稳（重启自恢复、`pg_dump` + Nessie 元数据备份），
-再提供空壳表的 list / 清理入口。
-**判据**：部署机重启后 daemon 自动恢复；一次备份能恢复到新环境；空壳表可枚举、可安全删除。
+并执行空壳表清理。
+**判据**：部署机重启后 daemon 自动恢复；一次备份能恢复到新环境；空壳表可枚举、可安全删除（`verify-shell` 通过）。
 **触发**：单节点真跑不动时才上 k8s / 异步 worker（O-07 的触发条件不变）。
 
 ### B 组不做
@@ -450,7 +451,8 @@ silver.doc_object 950 / doc_chunk 925 / evidence_anchor 925 / ticket_current 58�
 `sqlmesh__bronze` + `sqlmesh__silver` 共 34 张物理表，其中 **14 张是 0 行空壳**
 （每个模型至少一张，`silver__doc_object` 有 7 张）。6 张与本次事件对得上，
 其余 8 张来源待查（可能是调试期反复 plan 留下）。不占数据盘（0 file），但会积累元数据，
-且**下次谁看到它们都会以为是数据**。清理策略另议。
+且**下次谁看到它们都会以为是数据**。清理入口已提供：`make tablegc`（默认只读，
+`APPLY=1` 才删）；清理后 `make verify-shell` 断言未引用空壳=0、视图不指向空壳。
 
 **补丁方案为什么没走（记录在案，别重复评估）**
 

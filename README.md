@@ -1,6 +1,8 @@
 # data-platform
 
-服务态的生产者：PG 全部表（`idx` / `ops` / `gov`）+ 对外 API。
+平台运行时与治理：接入、解析提取、目录/建表、SQLMesh/Spark 运行时、Dagster 编排、服务层（PG `idx`/`ops`/`gov` + API）、验证与发布。
+
+> ADR 0014 起：`data-model` 收缩为纯模型包，平台读取模型仓 `main`（部署钉 SHA）并生成运行时配置；流程见 `docs/adr/0014-model-platform-boundary.md` 与 `docs/plans/model-platform-boundary-migration.md`。
 
 **工作区手册在 [`infra/README.md`](infra/README.md)** —— 它讲的是整个 Contexta 工作区
 （两个仓怎么配合跑起来），不只是这个仓，所以放在 `infra/` 而不是这里。

@@ -41,13 +41,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 PLATFORM = Path(__file__).resolve().parents[1]
-CTX = PLATFORM.parent
-DATA_MODEL = CTX / "data-model"
 
 # 顺序有讲究：orchestration 目录在前，才能 import definitions；
-# data-model 在后，让 definitions 内部的 `from ingest import ...` 也能解析。
+# 平台根随后，供 definitions 内部的 ingest / lakehouse / seeds 解析。
 sys.path.insert(0, str(PLATFORM / "orchestration"))
-sys.path.insert(0, str(DATA_MODEL))
+sys.path.insert(0, str(PLATFORM))
 
 logging.getLogger("dagster").setLevel(logging.WARNING)
 

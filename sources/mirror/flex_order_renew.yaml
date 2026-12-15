@@ -1,0 +1,32 @@
+# 业务库镜像源：灵活短租续租单（cm_flex_order_renew）。
+# 只取旧 change 目标的 15 个业务列（不含 binlog timestamp）。
+
+source_id: flex_order_renew
+display_name: 灵活短租续租单（业务库镜像）
+
+contract: cm_flex_order_renew@1.0.0
+
+serving: false
+
+connector:
+  type: mysql
+  credential_ref: biz_test
+  query: |
+    select
+      id, order_renew_id, order_id, project_id, project_name, order_team_id,
+      customer_id, type, remark, create_user_id, create_user_name, status,
+      is_finish, create_time, modify_time, is_delete
+    from cm_flex_order_renew
+    where modify_time > %(since)s
+    order by modify_time
+  fields:
+    id: id
+    updated_at: modify_time
+
+defaults:
+  owner: data-platform@contexta
+  pii: low
+
+notes: |
+  测试库 310 行（2026-12-11 实测），MySQL 5.6.16。
+  增量键 modify_time（datetime，有索引）；幂等键 (source_id, id, modify_time)。

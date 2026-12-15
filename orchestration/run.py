@@ -33,7 +33,7 @@ from dagster import DagsterInstance, FilesystemIOManager, materialize  # noqa: E
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="跑一次 raw → bronze → silver 编排链")
-    ap.add_argument("--source", default="seed_s3_apac", help="源 id（见 data-model/sources/*.yaml）")
+    ap.add_argument("--source", default="seed_s3_apac", help="源 id（见 sources/*.yaml）")
     ap.add_argument("--flex", action="store_true", help="跑 flex 业务线（镜像 → Spark 当前态）")
     ap.add_argument("--batch-id", default="", help="留空则按当前分钟生成，格式由契约钉死")
     ap.add_argument("--ignore-cursor", action="store_true", help="忽略游标全量重扫（验证幂等时用）")

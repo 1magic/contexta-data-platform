@@ -1,0 +1,28 @@
+# 示例：MySQL 业务库。**不会被加载**（见 postgres_ticket_events.yaml 的说明）。
+
+source_id: example_mysql_ticket_events
+display_name: MySQL 工单事件（示例）
+
+contract: ticket_event@1.0.0
+
+serving: false
+
+connector:
+  type: mysql
+  #   CONTEXTA_CRED_BIZ_MYSQL_DSN=mysql://reader:...@db:3306/support
+  #   或逐字段：_HOST / _PORT / _DATABASE / _USERNAME / _PASSWORD
+  credential_ref: biz_mysql
+  query: |
+    select event_id, ticket_id, event_type, tenant_id, priority,
+           payload, occurred_at, updated_at
+      from support.events
+     where updated_at > %(since)s
+     order by updated_at
+  fields:
+    id: event_id
+    updated_at: updated_at
+  content_type: application/json
+
+defaults:
+  pii: low
+  owner: support-platform@contexta

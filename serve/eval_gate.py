@@ -31,7 +31,7 @@
 写进代码的实际后果是：没人改它。然后它就一直是一个不合适的数，
 而每个不合适的门禁都会教人一个习惯 —— 忽略门禁。
 
-配置文件：`data-model/evals/gate.yaml`（和金标集放在一起，它们是同一件事的两半：
+配置文件：`evals/gate.yaml`（和金标集放在一起，它们是同一件事的两半：
 一把尺子和它的容差）。
 """
 
@@ -54,7 +54,7 @@ from serve import lexical_index as lx  # noqa: E402
 from serve import llm  # noqa: E402
 from serve.embedding import get_embedder  # noqa: E402
 
-DEFAULT_GATE = DATA_MODEL / "evals" / "gate.yaml"
+DEFAULT_GATE = PLATFORM / "evals" / "gate.yaml"
 
 # 四个现在算得出来的指标。另外三个（p95 / 成本 / 覆盖率）等真模型和真流量 ——
 # 它们**不在门禁里**：一个分母都不稳定的指标进不了门禁，进去只会变成随机红绿灯。
