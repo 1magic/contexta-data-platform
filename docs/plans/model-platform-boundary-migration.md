@@ -14,6 +14,8 @@
 - 阶段 3 第一批（运行时与本地闭环骨架）：SQLMesh 兼容层/包装入口/`SPARK_COMPAT.md` 迁到 `data-platform/runtime/sqlmesh/`；新增 `runtime/sqlmesh/{spark_env,config_template,external_models,compose}.py` 与 `catalog/model-manifest.schema.json`；新增 `cli/ctx.py`（`ctx model check / compose / plan`）；模型仓 config.py / external_models.yaml / p0 / mig / .env* 仍为过渡期残留（`ctx model check` 会提示）；
 - 阶段 3 第二批（切换到合成工程）：Makefile（`compose-sqlmesh` + 运行时路径）、`orchestration/definitions.py`、`verify/{m13_lexical_index,m8_state_backend,race_probe,plan_guard,data/*}.py`、模型测试 harness 与 `model-ci.yml` 均切到 `ctx model compose` 生成的运行时工程；`sqlmesh/p0/` 迁到 `data-platform/runtime/sqlmesh/p0/`；模型仓删除 `sqlmesh/config.py`、`sqlmesh/external_models.yaml`、`sqlmesh/p0/`；
 - 阶段 3 第三批（Spark / env / CLI / 模型仓收口）：`mig/{spark,submit}.py` → `runtime/spark/`，清洗作业改为 `data-model/spark/` 纯 `run(sess, dry_run)`，新增 `runtime/spark/job_runner.py`；Makefile 的 `WITH_MODEL_ENV` 改为从平台 `.env` 派生模型侧变量，删除 `data-model/.env*`；`cli` 增加 `profile / model test / model plan / dev ingest|parse / deploy`（部署锁 + 审批 + test SHA 门禁 + JSONL 审计）；模型布局校验改为默认强制；新增 `data-model/README.md`；
+- T0/T1（实跑）：三仓已推送到 main；`data-model` PR #3 经新 `model-check`（static + 测试栈 plan）通过并合入 main；`model-main-check` 反向检查通过；`data-platform` 创建 `test` / `prod` Environment（prod 需人工审批）；`data-model` ruleset required checks 已更新为新 workflow 名称；
+- T3（CLI 打包）：新增 `pyproject.toml`（`contexta-runtime`，console script `ctx`），`uv build --wheel` 产出 wheel 并在隔离目录安装验证 `ctx model check/compose` 通过；未构建容器镜像；
 - 阶段 4：新增平台可复用 `model-check.yml`、平台反向检查 `model-main-check.yml`、模型仓薄 `ci.yml`（删除旧 `model-ci.yml`）；
 - 阶段 5：新增 `model-promote.yml`（模型 main 合并后 Test promotion）与 `deploy.yml`（prod Environment 手动审批）；更新 `WORKFLOW.md` / `CICD.md` / `README.md` / `USAGE.md` 边界说明；
 - 阶段 6：`contexta-docs` 同步路径已切换并在前序批次完成；概览架构图与关键概念页按 ADR 0014 更新；
@@ -176,7 +178,7 @@ m3 的同内容去重造数搬到模型测试，使模型仓不再依赖平台 f
 ## 5. 完成判据
 
 - [x] `data-model` 只包含模型包内容，无平台配置/凭据/基础设施文件（`ctx model check` 默认强制布局）；
-- [ ] `data-platform` 能吸收模型仓并在沙箱/测试/生产三环境运行同一份模型代码（本地静态链路已通；真实栈未跑）
+- [ ] `data-platform` 能吸收模型仓并在沙箱/测试/生产三环境运行同一份模型代码（GH 测试栈上 plan/lint/plan_guard 已跑通；本地 Docker / 沙箱/生产未跑）
 - [x] 本地 `ctx model check/plan` 与 CI 同源；PR check 由平台可复用 workflow 提供（workflow 文件已落，需仓库设置启用）；
 - [ ] 共享测试湖仓 `test` 稳定层由平台自动 promote，业务下游可读（workflow 已建，需 Environment / secrets 与 P0 沙箱隔离验证）；
 - [x] 生产发布有审批、SHA 记录、审计证据与回滚演练（`ctx deploy` + prod workflow + JSONL 账本；真实环境演练待做）；

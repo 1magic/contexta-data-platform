@@ -48,7 +48,13 @@ FORBIDDEN_SQLMESH = {
 
 
 def _default_repo() -> Path:
-    return Path(os.environ.get("CONTEXTA_MODEL_REPO", CTX / "data-model")).resolve()
+    env = os.environ.get("CONTEXTA_MODEL_REPO")
+    if env:
+        return Path(env).resolve()
+    cwd = Path.cwd()
+    if (cwd / "manifest.yaml").exists():
+        return cwd.resolve()
+    return (CTX / "data-model").resolve()
 
 
 def _model_name_from_path(rel: Path) -> str:
@@ -248,8 +254,18 @@ def dev_parse(args: argparse.Namespace) -> int:
     return subprocess.call(cmd, cwd=str(PLATFORM))
 
 
+def _state_dir() -> Path:
+    env = os.environ.get("CONTEXTA_STATE_DIR")
+    if env:
+        return Path(env)
+    if (PLATFORM / "infra").is_dir():
+        return PLATFORM / ".dagster"
+    return Path.home() / ".local" / "state" / "contexta"
+
+
 def _deployments_file() -> Path:
-    path = Path(os.environ.get("CONTEXTA_DEPLOY_LOG", PLATFORM / "logs" / "deployments.jsonl"))
+    default = _state_dir() / "deployments.jsonl"
+    path = Path(os.environ.get("CONTEXTA_DEPLOY_LOG", default))
     path.parent.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -277,7 +293,7 @@ def _git_value(repo: Path, *args: str) -> str | None:
 
 @contextmanager
 def _deploy_lock():
-    lock_dir = PLATFORM / ".dagster"
+    lock_dir = _state_dir()
     lock_dir.mkdir(parents=True, exist_ok=True)
     lock_path = lock_dir / "deploy.lock"
     timeout = float(os.environ.get("CONTEXTA_DEPLOY_LOCK_TIMEOUT", "120"))

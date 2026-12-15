@@ -16,3 +16,8 @@ __pycache__/
 # 本地缓存的 pyspark sdist（pip 直连源会停滞），只给镜像构建用
 infra/.cache/*
 !infra/.cache/.gitkeep
+
+# Python wheel build artifacts
+build/
+dist/
+*.egg-info/
