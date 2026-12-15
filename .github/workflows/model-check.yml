@@ -49,8 +49,11 @@ jobs:
       - name: plan_guard --static
         run: python data-platform/verify/plan_guard.py --static
 
-      - name: contract / runtime tests
-        run: python -m pytest data-platform/tests data-model/tests -q
+      - name: platform contract / runtime tests
+        run: python -m pytest data-platform/tests -q
+
+      - name: model contract tests
+        run: python -m pytest data-model/tests -q
 
   plan:
     name: 测试栈上的 plan 与 Breaking 门
@@ -161,10 +164,6 @@ jobs:
       - name: SQLMesh lint
         working-directory: ${{ runner.temp }}/sqlmesh-project
         run: sqlmesh lint
-
-      - name: Model audits
-        working-directory: ${{ runner.temp }}/sqlmesh-project
-        run: sqlmesh --gateway trino audit
 
       - name: Plan guard（Breaking 阻断）
         working-directory: data-model

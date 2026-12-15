@@ -42,5 +42,8 @@ jobs:
       - name: plan_guard --static（模型 main）
         run: python data-platform/verify/plan_guard.py --static
 
-      - name: tests
-        run: python -m pytest data-platform/tests data-model/tests -q
+      - name: platform tests
+        run: python -m pytest data-platform/tests -q
+
+      - name: model contract tests
+        run: python -m pytest data-model/tests -q
