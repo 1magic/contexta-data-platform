@@ -1,4 +1,7 @@
 .env
+# 本地生成的测试栈 env 与镜像构建缓存（.env.test.example 要进库）
+.env.test
+infra/.cache/
 __pycache__/
 *.pyc
 .venv/
