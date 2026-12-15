@@ -1,0 +1,9 @@
+{
+  "input_head": "只依据下面标注编号的材料回答问题。\n每句结论后面必须跟 [编号]；材料里没有的内容，回答「材料中没有」。\n\n[1] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n## 回滚要退几件\n[2] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n回滚不是只退代码。一个完整的回滚要退三件：**服务版本**、**索引批次**、**数据版本**。只退服务版本而索引还在用新批次，会出现「代码是旧的、检索结果来自新索引」的错配；只退索引不退数据，则索引指向的文档在数据层已经不存在。\n[3] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n## 回滚前必须留退路\n[4] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n回滚之前要先给当前位置打一个不可变的标记（tag），因为标记名才能当引用用，裸的 hash 不能。没有这个标记，回滚就没有回程票——你可以退回去，但退不回来。\n[5] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n## 回滚之后要不要复盘\n[6] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n要。回滚本身是失败信号，不是常规操作。同一个月内同一服务回滚两次，要暂停该服务的发布权限直到复盘完成。\n[7] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n## 回滚后的验证\n[8] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n验证三件事：检索返回的内容来自旧批次、数据版本指针指向旧提交、体检状态显示一致。三者缺一，说明回滚只退了一部分，而「退了一部分」比「没退」更难排查，因为它看起来是成功的。\n[9] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n看到以下任一情况立即回滚，不讨论：核心接口错误率翻倍、P95 延迟超过基线 50%、出现数据写入错误。不要先尝试热修复再回滚，热修复需要新的发布，中途多一次变更就多一次风险。\n[10] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n## 回滚的判定\n\n问题：回滚要退哪几件东西\n回答：",
+  "key": "d1a515214ec50f7a822746706b6125159c71e408b8a947af5f5dfc3e1483d28f",
+  "kind": "generate",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "text": "回滚要退三件：服务版本、索引批次、数据版本 [2]。"
+  }
+}

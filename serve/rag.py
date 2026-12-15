@@ -35,6 +35,7 @@ from pathlib import Path
 
 from serve import citations as ct
 from serve import fusion
+from serve import judge as jg
 from serve import lexical_index as lx
 from serve import tracing
 from serve import vector_index as vx
@@ -69,6 +70,13 @@ class AnswerResult:
     provider: str = ""
     unknown_citation_numbers: list[int] = field(default_factory=list)
     elapsed_ms: int = 0
+    # ── 生成侧判定（serve/judge.py）────────────────────────────────────
+    # `judge` 为空 = 没判（关着 / 灰区之外 / 服务不可用 / 预算用完）。
+    # **不要用 `judge_answerable` 判断「判定有没有工作」**：没判的时候它也是 True，
+    # 因为「没判」的默认动作是放行。要看 `judge` 是否为空。
+    judge: str = ""
+    judge_answerable: bool | None = None
+    judge_reason: str = ""
 
     def as_dict(self) -> dict:
         d = asdict(self)
@@ -249,6 +257,93 @@ def _gate_by_top1(rows: list[dict], source: str,
     return rows if top >= cutoff else []
 
 
+# 词法档位里，哪些算「足以单独证明语料里有答案」。
+#
+# `_lexical_hits` 有两档：精确档（`ident` 标识符 / `whole` 整句照抄）和宽档（`term` 词袋）。
+# 两档的**证据强度完全不同**，而这一点在拒答判断上是决定性的：
+#
+#   · 精确档 = 「这个词在语料里出现过，而且是作为标识符/整句」→ 强证据。
+#     `E-1042` 命中就是命中了，没有「碰巧」这回事。
+#   · 宽档 = 「切出来的词里有一个撞上了」→ 弱证据。
+#     「退款多久能到账」命中「退款失败的处置」，两段文本共享一个词，
+#     但它们回答的不是同一个问题。
+#
+# 2026-12-08 实测（41 条金标，bge-m3-siliconflow）：**宽档单独命中在 33 条有答案题里
+# 一条都没有**（13 条 term 档有答案题，向量路全部同时过线）。也就是说
+# 「不认宽档」这个决定，代价是零误伤；而它挡掉的是 n-102 / n-103 / n-105 / n-106 / n-107
+# 这五条无答案题里的词法兜底。
+STRONG_LEXICAL_LABELS = ("ident", "whole")
+
+
+def _hybrid_verdict(
+    lex_label: str, vec_rows: list[dict], cutoffs: dict[str, float] | None = None
+) -> tuple[bool, str]:
+    """融合模式下的统一表态：这个问句在语料里**有没有答案**。
+
+    ── 为什么需要这一层（2026-12-08，m19 的那条红）──────────────────────
+    `fusion.fuse()` 的查询级门槛是 **OR 语义**：任一路过线就保留。
+    而它的 `continue` 是「这一路不参与融合」，不是「这次查询没答案」。
+    于是拒答变成「两路同时不表态」才发生 —— 门槛再准也没用，
+    只要有一路愿意说话，系统就答。
+
+    实测后果：8 条无答案题里 **7 条仍被作答**（只有 n-104「平台支持哪些语言的 SDK」
+    两路都没表态）。融合的拒答准确率 12.5%，**低于词法单路的 37.5%**。
+
+    这个数低于词法不是「融合更差」，是融合**把词法的拒绝能力弄丢了**：
+    词法单路对「退款多久能到账」返回空（查不到就是查不到），
+    而融合里向量路总有话说（0.7359），于是答了。
+
+    ── 判据：向量过线 OR 词法精确档 ──────────────────────────────────
+    两者都代表「这一路真的认为语料里有答案」，取并集。实测代价：
+
+        判据                        无答案仍作答   有答案被误拒
+        任一路过线（现状）                7/8          0/33
+        两路都过线（AND）                3/8         14/33   ← 不可行
+        只认向量过线                      5/8          2/33
+        向量过线 OR 词法精确档            5/8          0/33   ← 选它
+
+    **AND 不可行**：12 条政策类（o-101「退款超过 500 元要谁审批」这类）词法档是 none
+    —— 它们的问法和手册措辞没有共同词。AND 会把它们全部误拒，命中率直接崩。
+
+    **只认向量不行**：误拒的 2 条正是 `e-102`（E10420，0.5757）和 `e-106`
+    （E-1042 vs E-1043 的对比，0.4994）。标识符是向量的已知弱项（ADR 0012），
+    这也正是「词法不是补充，是另一半」的原因。
+
+    ── 5/8 是这套机制的天花板，不是没调好 ────────────────────────────
+    剩下 5 条无答案题的向量分是 0.6063~0.7359，而真实有答案题最低是 0.4994
+    （e-106，靠词法精确档救回）/ 0.6305（m-105）。**两段区间重叠**，
+    不存在任何门槛能同时满足两边。根因是「语义相关 ≠ 有答案」：
+    「退款多久能到账」和「退款失败的处置」在语义空间里确实很近，
+    但前者问的是到账时间，后者讲的是失败后怎么办。
+    要再往下压只能靠生成侧判定（B 组待办），不是调参数。
+
+    ── 为什么这道判据不放在 `fusion.fuse()` 里 ───────────────────────
+    它需要**词法档位**这个信息，而 `fuse()` 只看得到「行 + 分数」——
+    从行里反推档位要么改行结构，要么重新切一次词。放在 `retrieve` 里
+    是「在唯一知道档位的地方做唯一需要档位的判断」。
+    """
+    cuts = {**fusion.DEFAULT_CUTOFFS, **(cutoffs or {})}
+    cutoff = cuts.get("vector", float("-inf"))
+
+    lex_ok = lex_label in STRONG_LEXICAL_LABELS
+    if not vec_rows:
+        return lex_ok, f"向量路无候选；词法 {lex_label}" + ("" if lex_ok else "（宽档不算证据）")
+
+    top = vec_rows[0].get("score")
+    if top is None:
+        # 和 `_gate_by_top1` 同一条：缺分数是契约坏了，放行/挡掉都不报错，所以炸。
+        raise ValueError("向量路 top1 缺 score 列，无法判断相关度")
+    vec_ok = top >= cutoff
+
+    if vec_ok and lex_ok:
+        return True, f"向量 {top:.4f}≥{cutoff} 且词法 {lex_label}"
+    if vec_ok:
+        return True, f"向量 {top:.4f}≥{cutoff}"
+    if lex_ok:
+        return True, f"词法精确档 {lex_label}（向量 {top:.4f} 未过 {cutoff}）"
+    return False, f"向量 {top:.4f}<{cutoff} 且词法是 {lex_label}（宽档/未命中不算有答案的证据）"
+
+
 def retrieve(
     question: str, limit: int, mode: str | None = None,
     fusion_kwargs: dict | None = None,
@@ -291,7 +386,18 @@ def retrieve(
             strategy = "vector"
         elif mode == "hybrid":
             vec_hits = _vector_hits(conn, question, PER_ROUTE)
-            strategy = f"hybrid:{strategy}"
+            # 两路都表态之后才能答。见 `_hybrid_verdict`：
+            # 单靠 `fusion.fuse()` 的 OR 语义，只要一路愿意说话就答，
+            # 于是「向量路永远有话说」把词法路的拒绝能力整个吃掉了。
+            can_answer, why = _hybrid_verdict(
+                label, vec_hits, (fusion_kwargs or {}).get("cutoffs")
+            )
+            strategy = f"hybrid:{label}" + ("" if can_answer else ":gated")
+            if not can_answer:
+                # **两路都清空**，不是只清一路。只清一路的话另一路照样进 fuse、
+                # 照样拿到 rrf_score，等于什么都没做（而日志上看起来「门槛生效了」）。
+                lex_hits = vec_hits = []
+                print(f"      [retrieve] 融合拒答：{why}", file=sys.stderr)
 
         # 三个分支各自赋值，然后在这里统一挑一个 —— 而不是在每个分支里直接写 `hits`。
         # 这么写的理由是刚踩过：`mode == "vector"` 那个分支最初只顾着设 strategy，
@@ -319,6 +425,11 @@ def retrieve(
         hits = lx.neighbors(conn, hits)[:limit]
 
     release = {}
+    # 向量 top1 单独带出去：生成侧判定用它划灰区（见 serve/judge.py）。
+    # **不放进 hits，也不放进 AnswerResult** —— 检索快照里的分数是融合分，
+    # 两套分数混在一处会诱使人当概率用，而它们都不是概率。
+    # 词法单路时没有向量分 → None，判定按「没有置信信号」处理（照判）。
+    vec_top1 = max((float(h.get("score", 0.0)) for h in vec_hits), default=None)
     if hits:
         # 命中行自带批次号，直接用（理由见模块 docstring）。
         rid = hits[0]["index_release_id"]
@@ -335,6 +446,7 @@ def retrieve(
         # 没命中时仍然要报「查的是哪一批」：拒答的日志里如果没有批次号，
         # 「是不是索引还没建」这件事就得去翻 PG 才能回答。
         release = current_release()
+    release["vector_top1"] = vec_top1
     return hits, release, strategy
 
 
@@ -395,6 +507,9 @@ def _refuse(trace_id: str, reason: str, release: dict, strategy: str = "none", *
         "no_hits": "没有检索到与该问题相关的资料。",
         "unanchorable": "检索到了候选资料，但无法定位到原文，因此不作答。",
         "anchor_check_unavailable": "暂时无法校验引用来源，为避免给出无法核实的答案，本次不作答。",
+        # 和上面三条的理由不同：证据齐了、引用也能定位，**是材料里没有答案**。
+        # 这一条只有生成侧判定能给，检索层的分数给不了（区间重叠，见 serve/judge.py）。
+        "judge_unanswerable": "检索到的资料没有涵盖该问题的答案，因此不作答。",
     }
     return AnswerResult(
         answer=messages.get(reason, "本次不作答。"),
@@ -412,7 +527,7 @@ def _refuse(trace_id: str, reason: str, release: dict, strategy: str = "none", *
 
 def answer(
     question: str,
-    top_k: int = 5,
+    top_k: int = 10,
     provider_name: str | None = None,
     trace_id: str | None = None,
     mode: str | None = None,
@@ -493,6 +608,35 @@ def answer(
             for c in validated.citations
         ]
 
+        # ④ 生成侧判定：这批材料到底有没有回答问题（见 serve/judge.py）。
+        #    放在引用校验之后，是因为**判的是能拿给人看的那些材料**，
+        #    不是原始命中 —— 让模型对着一段指不回原文的文本判「够不够」，
+        #    判出来的结论没有对应的证据可复核。
+        #
+        #    它失败时**放行**（answerable=True + skipped 记原因），不拒答：
+        #    判定是额外的保险，保险柜坏了不该把门焊死。
+        with tracing.span("judge") as sp_j:
+            verdict = jg.judge_answerable(question, evidence, release.get("vector_top1"))
+            tracing.annotate(sp_j, **{
+                "judge.name": verdict.judge or "none",
+                "judge.ran": verdict.ran,
+                "judge.skipped": verdict.skipped or "",
+                "judge.answerable": verdict.answerable,
+            })
+        if not verdict.answerable:
+            result = _refuse(tid, "judge_unanswerable", release, strategy,
+                             retrieved=snap, judge=verdict.judge,
+                             judge_answerable=False, judge_reason=verdict.reason)
+            result.elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            tracing.annotate(root, **{"answer.refused": True,
+                                      "answer.refusal_reason": "judge_unanswerable",
+                                      "answer.elapsed_ms": result.elapsed_ms})
+            _log({"trace_id": tid, "event": "answer", "refused": True,
+                  "reason": "judge_unanswerable", "judge": verdict.judge,
+                  "judge_reason": verdict.reason, "citations": len(validated.citations),
+                  "q": question[:80], "elapsed_ms": result.elapsed_ms})
+            return result
+
         provider = llm.get_provider(provider_name)
         degraded = False
         degraded_reason = None
@@ -530,6 +674,11 @@ def answer(
             unknown_citation_numbers=unknown,
             query_strategy=strategy,
             retrieved=snap,
+            # 没真判的时候**名字也不留**：这样「judge 非空」就是「判定工作过」
+            # 的充分必要条件。留个名字加 answerable=None，读的人还得两处对着看。
+            judge=verdict.judge if verdict.ran else "",
+            judge_answerable=verdict.answerable if verdict.ran else None,
+            judge_reason=verdict.reason if verdict.ran else "",
         )
         result.elapsed_ms = int((time.perf_counter() - t0) * 1000)
         tracing.annotate(root, **{
@@ -544,6 +693,8 @@ def answer(
             "degraded_reason": degraded_reason, "citations": len(validated.citations),
             "dropped": len(validated.dropped), "unknown_citation_numbers": unknown,
             "release_id": result.release_id, "strategy": strategy, "q": question[:80],
+            # 判定的两种「没工作」要能分开：`skipped` 为空 = 真判了。
+            "judge": verdict.judge, "judge_skipped": verdict.skipped,
             "elapsed_ms": result.elapsed_ms,
             "at": datetime.now(timezone.utc).isoformat(),
         })

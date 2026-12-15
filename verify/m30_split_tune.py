@@ -20,6 +20,8 @@
   ⑥ 门槛作用域：查询级 vs 候选级在同一份输入上结果不同（反事实），
      且查询级在「top1 过线」时**保留整路**（这正是修的那个 bug）
   ⑦ 单路也能说「没有」：一个语料里不存在的概念，`vector` 模式必须返回空
+  ⑧ 评测口径的 k 属于数据集：`scoring.top_k` 与参数冲突时**必须拒**，
+     不许静默采用其中一个（2026-12-09 踩到：`make eval K=10` 安静跑成 K=5）
 
 退出码：0 全过 / 4 有失败
 """
@@ -38,6 +40,13 @@ for p in (str(PLATFORM), str(CTX / "data-model")):
         sys.path.insert(0, p)
 
 import yaml  # noqa: E402
+
+# 默认不碰外网：生成 mock、判定关掉、embedding 走夹具。
+# 这里验的是切分与调参的流程，不测答案质量。
+# 想验真模型路径：`CONTEXTA_VERIFY_REAL_LLM=1 make verify-xxx`。
+from _env import harden  # noqa: E402
+
+harden()
 
 from serve import evaluate as ev  # noqa: E402
 from serve import fusion  # noqa: E402
@@ -191,14 +200,21 @@ def group_tune_dev_only() -> None:
 
 def group_cutoff_scope() -> None:
     print("\n⑥ 门槛作用域：查询级保留整路，候选级逐条砍")
-    # 构造：top1 = 0.30（过门槛 0.20），第 2~5 名 = 0.10（低于门槛）。
+    # 构造：top1 过门槛，第 2~5 名低于门槛。
     # 查询级 → 5 条全进融合；候选级 → 只剩 1 条。
+    #
+    # **分数必须相对门槛构造，不能写死。** 原来写的是 0.30 / 0.10 / 0.09…
+    # （当时门槛 0.20），换 bge-m3 后门槛抬到 0.58，这组数整批变成「全不过线」，
+    # 于是三条断言一起红 —— 而红的原因是**测试数据过期**，不是作用域逻辑坏了。
+    # 这种红最浪费时间：它长得和真回归一模一样。
+    # 改成 `cut ± 偏移` 之后，门槛怎么变这组测试都跟着走。
+    cut = fusion.DEFAULT_CUTOFFS["vector"]
     rows = [
-        {"chunk_id": "c1", "score": 0.30, "anchor_id": "a1"},
-        {"chunk_id": "c2", "score": 0.10, "anchor_id": "a2"},
-        {"chunk_id": "c3", "score": 0.09, "anchor_id": "a3"},
-        {"chunk_id": "c4", "score": 0.08, "anchor_id": "a4"},
-        {"chunk_id": "c5", "score": 0.07, "anchor_id": "a5"},
+        {"chunk_id": "c1", "score": cut + 0.10, "anchor_id": "a1"},
+        {"chunk_id": "c2", "score": cut - 0.10, "anchor_id": "a2"},
+        {"chunk_id": "c3", "score": cut - 0.11, "anchor_id": "a3"},
+        {"chunk_id": "c4", "score": cut - 0.12, "anchor_id": "a4"},
+        {"chunk_id": "c5", "score": cut - 0.13, "anchor_id": "a5"},
     ]
     q = fusion.fuse({"lexical": [], "vector": rows}, limit=10, cutoff_scope="query")
     c = fusion.fuse({"lexical": [], "vector": rows}, limit=10, cutoff_scope="candidate")
@@ -260,6 +276,30 @@ def group_single_route_can_refuse() -> None:
           _raises(lambda: fusion.fuse({"lexical": rows}, weights={"lexical": -1.0})))
 
 
+def group_top_k_declared() -> None:
+    print("\n⑧ 评测口径的 k 属于数据集，参数不许静默覆盖")
+    raw, _cases = ev.load()
+    declared = int((raw.get("scoring") or {}).get("top_k", 0) or 0)
+    check("金标集声明了 scoring.top_k", declared > 0, str(declared))
+
+    # 原写法 `top_k = int(scoring.get("top_k", top_k))` 让声明值**无条件覆盖**参数：
+    # `make eval K=10` 安静地跑成 K=5，报告的 label 还写着 hybrid@10。
+    # 我拿它去验证「加大窗口能不能救回被判掉的多跳题」，两次数字一模一样，
+    # 差点得出「加大窗口没用」的结论。所以这里断的是**它必须响**。
+    try:
+        ev.run(top_k=declared + 5, label="probe")
+        check("传不同的 top_k 会被拒（不许静默忽略）", False, "居然跑完了")
+    except ev.DatasetRejected as e:
+        check("传不同的 top_k 会被拒（不许静默忽略）", "top_k_conflict" in str(e), str(e)[:80])
+
+    # 不传 → 用声明值；传相同的值 → 照常跑。两种都得能用，
+    # 否则这条约束会变成「所有调用方都要改」的破坏性改动。
+    rep = ev.run(label="probe-auto")
+    check("不传 top_k → 用声明值", rep["top_k"] == declared, str(rep["top_k"]))
+    rep = ev.run(top_k=declared, label="probe-same")
+    check("传相同的 top_k → 照常跑", rep["top_k"] == declared, str(rep["top_k"]))
+
+
 def main() -> int:
     print("DoD m30：dev/holdout 切分与融合调优")
     try:
@@ -270,6 +310,7 @@ def main() -> int:
         group_tune_dev_only()
         group_cutoff_scope()
         group_single_route_can_refuse()
+        group_top_k_declared()
     except Exception:
         traceback.print_exc()
         check("执行期间没有异常", False, "见上面的 traceback")

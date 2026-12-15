@@ -1,0 +1,9 @@
+{
+  "input_head": "只依据下面标注编号的材料回答问题。\n每句结论后面必须跟 [编号]；材料里没有的内容，回答「材料中没有」。\n\n[1] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n## 联系不上怎么办\n[2] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n一线联系人 5 分钟无响应，转备用联系人。备用也无响应，5 分钟后直接联系值班经理。值班经理无响应，走 `#ops-escalation` 频道并 @ 全员。这条链路不能跳步，跳过会导致有人被重复通知而不知道前面已经有人处理。\n[3] s3://contexta-landing/seed_s3_apac/handbook/03-certificate-rotation.md\n## 应急：证书已过期\n[4] s3://contexta-landing/seed_s3_apac/handbook/03-certificate-rotation.md\n若发生证书已过期，不要执行完整轮换流程。直接用 `certctl issue --service <name> --days 30 --emergency` 签发短期证书，替换后立即恢复服务，然后在 24 小时内补做完整流程。过期状态下每多停一分钟都是全站不可用。\n[5] s3://contexta-landing/seed_s3_apac/handbook/03-certificate-rotation.md\n## 验证方式\n[6] s3://contexta-landing/seed_s3_apac/handbook/03-certificate-rotation.md\n## 步骤四：移除旧证书\n[7] s3://contexta-landing/seed_s3_apac/handbook/03-certificate-rotation.md\n旧证书在新证书成为 `primary` 之后还要保留 7 天，因为部分长连接客户端会缓存证书链。7 天后从 `additional` 中移除，旧证书进入吊销列表但不是立刻吊销，吊销本身有 24 小时的传播延迟。\n[8] s3://contexta-landing/seed_s3_apac/handbook/03-certificate-rotation.md\n## 步骤一：签发新证书\n[9] s3://contexta-landing/seed_s3_apac/handbook/03-certificate-rotation.md\n用 `certctl issue --service <name> --days 365` 签发。签发后不要立刻替换，新证书必须先进入 `staged` 状态并保留旧证书，两份证书同时挂在网关上是允许的。\n[10] s3://contexta-landing/seed_s3_apac/handbook/03-certificate-rotation.md\n## 步骤二：双证书并行\n\n问题：证书已经过期了怎么办\n回答：",
+  "key": "0acbec9f74f3dc2fcd56bf0558211faa40a885ce4f5213d90c68eaa9a825213f",
+  "kind": "generate",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "text": "证书已经过期时，不要执行完整轮换流程，直接用 `certctl issue --service <name> --days 30 --emergency` 签发短期证书，替换后立即恢复服务，然后在 24 小时内补做完整流程 [4]。过期状态下每多停一分钟都是全站不可用 [4]。"
+  }
+}

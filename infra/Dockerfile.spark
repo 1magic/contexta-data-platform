@@ -1,0 +1,18 @@
+# Spark executor image for `CONTEXTA_SPARK_SUBMIT_MODE=k8s` (client mode).
+#
+# The driver runs in the Dagster pod, so this image only needs Spark + Scala 2.12.
+# Iceberg runtime jars are shipped by the driver via spark.jars; do not bake them
+# here unless you switch to cluster mode.
+#
+# Build (from the workspace root):
+#   docker build -f data-platform/infra/Dockerfile.spark \
+#     --build-arg SPARK_IMAGE=apache/spark:3.5.10-scala2.12-java17-python3-ubuntu \
+#     -t registry.example.com/contexta/spark:3.5.10 .
+#
+# 3.5.10 + Scala 2.12 + Java 17 must match the driver's pyspark
+# (data-platform/infra/requirements-dev.txt pins 3.5.10, <3.6).
+ARG SPARK_IMAGE=apache/spark:3.5.10-scala2.12-java17-python3-ubuntu
+FROM ${SPARK_IMAGE}
+
+# Keep the official entrypoint. Spark creates executor pods with
+# org.apache.spark.executor.CoarseGrainedExecutorBackend.

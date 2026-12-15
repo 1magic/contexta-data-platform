@@ -19,8 +19,11 @@
   ② 重灌后**批次号必须与清空前完全相同**。批次号 = hash(数据版本 : 语料指纹 : 编码器名)，
      它不变量说明「索引的标识只由数据决定」，没有时间戳、uuid 或任何外部状态混进去。
   ③ 重灌后**检索结果逐条同序**（不只是条数相同）。
-  ④ 重灌后**向量逐字节相同**（抽样比对）。这一条抓住的是「用了不同的 embedder 版本」——
-     批次号不含模型版本时它会红，而向量变了、批次号没变是最难查的一种。
+  ④ 重灌后**向量等价**（逐条余弦 ≥ `VEC_COS_FLOOR`，抽样 20 条）。
+     这一条抓住的是「用了不同的 embedder 版本」—— 批次号不含模型版本时它会红。
+     它**不**要求逐字节相同：云编码器做不到（服务端多副本混合精度，实测
+     69.5% 的条目两次编码 md5 不同），而那种抖动不影响检索。
+     判据的取舍见 `VEC_COS_FLOOR` 的注释。
 
 关于「清空」的边界：TRUNCATE 的是**全部批次**，不只是当前 ready 那一批。
 只清当前批次的测法证明不了「从零可重建」—— 旧批次里可能藏着只有它才有的东西。
@@ -75,6 +78,15 @@ for p in (str(PLATFORM), str(CTX / "data-model")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+# **这两个脚本的 embedding 必须 live，不能走夹具。**
+# 本脚本 ⑤ 测「清空重建之后向量还对得上」。
+# 走夹具的话两次读到同一个文件，余弦恒等于 1.0 —— 断言必然过，
+# 但它什么都没验证，只是把恒真式写成了绿灯。
+# 生成侧仍然 mock（这些脚本不验答案）。
+from _env import harden  # noqa: E402
+
+harden(embedding="live")
+
 from serve import index_keep as kp  # noqa: E402
 from serve import lexical_index as lx  # noqa: E402
 from serve import rag  # noqa: E402
@@ -94,6 +106,38 @@ PROBES = [
 
 results: list[tuple[str, bool, str]] = []
 
+# 向量比对的容差。**不是「差不多就行」，是量出来的。**
+#
+# 2026-12-08 接硅基流动 bge-m3 时实测（EMBEDDING_SWITCH.md 第五节）：
+#   · 同一段文本编 20 次 → 8 个不同版本
+#   · 200 条编两遍 → 69.5% 的 md5 不同
+#   · 但两两余弦最小 0.9999323，且 top-10 检索结果完全重合
+# 根因是服务端多副本 + 混合精度（分量差 2.48e-03 ≈ fp16 的精度），不可消除。
+#
+# 所以这条断言的语义从「逐字节相同」改成「向量等价」：
+# 0.9999 比实测最差值（0.9999323）低一个量级，留出余量，
+# 但仍然能抓住「换了个模型 / 换了后端 / 换了维度」这类真正的问题
+# —— 那些的余弦会掉到 0.9 以下，而不是 0.9999 附近。
+VEC_COS_FLOOR = 0.9999
+
+# 融合分数容差。原来 1e-9 是为了抓「真的变了」，但那要求向量逐字节稳定。
+# RRF 分数只由排名决定，排名稳定它就稳定；而 `score` 字段（余弦）会跟着抖动
+# 变在 1e-5 量级，所以放到 1e-4 —— 仍然远小于「排序真的变了」带来的跳变。
+SCORE_TOL = 4
+
+
+def _parse_vec(text: str) -> list[float]:
+    """把 pgvector 的 `[0.1,0.2,...]` 文本解析成 float 列表。"""
+    return [float(x) for x in text.strip().strip("[]").split(",")]
+
+
+def _cos(a: list[float], b: list[float]) -> float:
+    """真余弦。不假设模长 = 1 —— 抖动后模长也会差最后几位，点积会骗人。"""
+    dot = sum(x * y for x, y in zip(a, b))
+    na = sum(x * x for x in a) ** 0.5
+    nb = sum(y * y for y in b) ** 0.5
+    return dot / (na * nb) if na and nb else 0.0
+
 
 def check(label: str, ok: bool, detail: str = "") -> bool:
     results.append((label, ok, detail))
@@ -104,9 +148,13 @@ def check(label: str, ok: bool, detail: str = "") -> bool:
 def snapshot() -> dict:
     """把「当前索引能回答什么」拍成一张快照。
 
-    记的是 chunk_id 序列而不是分数：分数里可能有浮点末位差异（向量归一化在不同
-    CPU 指令集下可能差最后一位），而序列才是「检索结果一致」的语义。
-    分数另外单独比一次，容差放宽到 1e-9 —— 见 ③。
+    记的是 chunk_id 序列而不是分数：分数里可能有浮点末位差异，而序列才是
+    「检索结果一致」的语义。分数另外单独比一次，容差见 `SCORE_TOL`。
+
+    **向量抽样存原始文本，不存 md5。** 原来存 md5 是为了「逐字节相同」那条断言，
+    但云编码器做不到（见模块顶部 `VEC_COS_FLOOR` 的注释）：md5 算不出余弦，
+    而余弦才是能区分「抖动」和「真的换了个模型」的那个量。
+    抽样从 3 条加到 20 条 —— 余弦比对很便宜，而 3 条抓不住 69.5% 的抖动率。
     """
     with lx.pg_conn() as conn:
         rid = conn.execute(
@@ -118,8 +166,21 @@ def snapshot() -> dict:
             rows[q] = {
                 "ids": [h["chunk_id"] for h in hits],
                 "strategy": strategy,
-                # 融合分的精度只到 1e-5 就够了；这里留 1e-9 是为了抓「真的变了」
-                "scores": [round(h.get("rrf_score", h.get("score", 0.0)), 9) for h in hits],
+                # **只比融合分（rrf_score），邻居行记 None。**
+                #
+                # 2026-12-08 踩到：`rag.retrieve()` 在融合之后会做一次
+                # `lx.neighbors()` 邻居扩展，扩进来的行**没有 rrf_score**，
+                # 只有原始余弦 `score`。原来的写法 `h.get("rrf_score", h.get("score"))`
+                # 于是拿邻居的余弦去比 —— 而余弦在云编码器上必然抖（1-cos ≤ 6.8e-05），
+                # 这一条就红成「重建结果不一致」，实际上排名一个没变。
+                #
+                # 排名一致已经由 `ids` 那条覆盖了。这里比分数是为了抓更隐蔽的漂移：
+                # **排名一样但融合分变了**（RRF_K 被改、两路权重被改）。
+                # 邻居的分数不属于这个范畴，记 None 而不是拿它凑数。
+                "scores": [
+                    round(h["rrf_score"], SCORE_TOL) if "rrf_score" in h else None
+                    for h in hits
+                ],
             }
         # **按当前 ready 批次统计，不是全表。**
         # 全表行数里含所有 superseded 批次（回滚的退路），而它们清空后必然消失 ——
@@ -137,8 +198,8 @@ def snapshot() -> dict:
             "       (SELECT count(*) FROM idx.index_release)"
         ).fetchone()
         sample = conn.execute(
-            "SELECT chunk_id, md5(vec::text) FROM idx.chunk_embedding "
-            "WHERE index_release_id = %s ORDER BY chunk_id LIMIT 3",
+            "SELECT chunk_id, vec::text FROM idx.chunk_embedding "
+            "WHERE index_release_id = %s ORDER BY chunk_id LIMIT 20",
             (rid[0] if rid else "",),
         ).fetchall()
     return {
@@ -149,7 +210,7 @@ def snapshot() -> dict:
         "whole_lexical": whole[0],
         "whole_vector": whole[1],
         "whole_release": whole[2],
-        "vec_sample": {c: h for c, h in sample},
+        "vec_sample": {c: t for c, t in sample},
     }
 
 
@@ -313,7 +374,9 @@ def main() -> int:
         if a["ids"] != b["ids"]:
             bad_ids.append(f"{q[:14]}: {b['ids'][:2]} → {a['ids'][:2]}")
         if a["scores"] != b["scores"]:
-            bad_scores.append(f"{q[:14]}: {b['scores'][:2]} → {a['scores'][:2]}")
+            bad_scores.append(
+                f"{q[:14]}: {b['scores']} → {a['scores']}"
+            )
         if a["strategy"] != b["strategy"]:
             bad_strategy.append(f"{q[:14]}: {b['strategy']} → {a['strategy']}")
     check(
@@ -322,7 +385,7 @@ def main() -> int:
         "; ".join(bad_ids[:3]),
     )
     check(
-        "融合分数逐条相同（1e-9 内）",
+        f"融合分数逐条相同（1e-{SCORE_TOL} 内）",
         not bad_scores,
         "; ".join(bad_scores[:2]),
     )
@@ -332,10 +395,29 @@ def main() -> int:
         "; ".join(bad_strategy[:2]),
     )
 
+    # ── 向量：逐条余弦，不是 md5 ──────────────────────────────────────
+    #
+    # 为什么不再比 md5：云编码器（硅基流动 bge-m3）实测 69.5% 的条目两次编码
+    # md5 不同，但余弦最小 0.9999323、top-10 完全重合。md5 在这里区分不了
+    # 「fp16 抖动」和「换了个模型」，而余弦能 —— 后者会掉到 0.9 以下。
+    # 断言的价值在于它能抓住什么，不在于它有多严格。
+    bad_vec, min_cos, worst_id = [], 1.0, ""
+    for cid, before_t in before["vec_sample"].items():
+        after_t = after["vec_sample"].get(cid)
+        if after_t is None:
+            bad_vec.append(f"{cid[:8]}: 重建后缺失")
+            continue
+        c = _cos(_parse_vec(before_t), _parse_vec(after_t))
+        if c < min_cos:
+            min_cos, worst_id = c, cid[:8]
+        if c < VEC_COS_FLOOR:
+            bad_vec.append(f"{cid[:8]}: cos={c:.6f}")
     check(
-        f"向量逐字节相同（抽样 {len(before['vec_sample'])} 条，按 chunk_id 对齐）",
-        after["vec_sample"] == before["vec_sample"] and bool(before["vec_sample"]),
-        "变了说明编码过程有不确定性 —— 换机器/换进程就会不一样",
+        f"向量逐条余弦 ≥ {VEC_COS_FLOOR}"
+        f"（抽样 {len(before['vec_sample'])} 条，最小 {min_cos:.8f} @ {worst_id}）",
+        not bad_vec and bool(before["vec_sample"]),
+        "; ".join(bad_vec[:3])
+        or "低于阈值说明换的不只是精度 —— 查模型名、维度、后端",
     )
 
     # ── ⑥ 放回之后：发布态与退路都要回到清空前 ─────────────────────────

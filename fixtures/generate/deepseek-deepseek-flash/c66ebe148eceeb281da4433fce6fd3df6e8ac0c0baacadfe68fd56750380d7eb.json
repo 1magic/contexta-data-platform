@@ -1,0 +1,9 @@
+{
+  "input_head": "只依据下面标注编号的材料回答问题。\n每句结论后面必须跟 [编号]；材料里没有的内容，回答「材料中没有」。\n\n[1] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n## 什么情况必须升级到三线\n[2] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n涉及跨服务的数据不一致、需要修改核心配置、或者需要回滚已发布的版本时，直接升级到三线，跳过二线。跳过是允许的：这种场景下二线插不上手，让他们先看一眼只是延迟。\n[3] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n## 什么情况必须升级到二线\n[4] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n一是一线在 15 分钟内无法定位根因。二是判断涉及数据变更（任何 `DELETE`、`UPDATE` 批量操作）。三是同一告警在 1 小时内重复触发 3 次以上。这三条任意一条成立就要升级，不需要请示。\n[5] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n## 联系不上怎么办\n[6] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n## 不该升级的情况\n[7] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n用户侧的操作咨询、已经定位且正在按手册执行的处置、计划内的变更窗口内的已知告警，这三类不需要升级。升级的定义是「需要另一个人的判断」，不是「这事比较麻烦」。\n[8] s3://contexta-landing/seed_s3_apac/handbook/14-ticket-sla.md\n## 升级后要重算 SLA\n[9] s3://contexta-landing/seed_s3_apac/handbook/14-ticket-sla.md\n优先级上调时，SLA 的截止时间按新优先级重算，而不是从原截止时间上打折。这一条容易被漏掉，导致上调了优先级但实际响应时限没变。\n[10] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n## 什么时候不该切换\n\n问题：什么情况必须升级到三线\n回答：",
+  "key": "c66ebe148eceeb281da4433fce6fd3df6e8ac0c0baacadfe68fd56750380d7eb",
+  "kind": "generate",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "text": "涉及跨服务的数据不一致、需要修改核心配置、或者需要回滚已发布的版本时，直接升级到三线，跳过二线 [2]。"
+  }
+}

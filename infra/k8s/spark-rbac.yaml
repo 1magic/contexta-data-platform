@@ -1,0 +1,40 @@
+# Spark client-mode RBAC: the Dagster pod (driver) creates/deletes executor pods.
+# Apply once per namespace, then set the Dagster pod's serviceAccountName to
+# contexta-spark (or bind this Role to its existing ServiceAccount).
+#
+#   kubectl apply -f data-platform/infra/k8s/spark-rbac.yaml
+#
+# Set CONTEXTA_SPARK_NAMESPACE / CONTEXTA_SPARK_SERVICE_ACCOUNT to match.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: contexta-spark
+  namespace: contexta
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: contexta-spark
+  namespace: contexta
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "services", "configmaps"]
+    verbs:
+      ["get", "list", "watch", "create", "delete", "deletecollection", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: contexta-spark
+  namespace: contexta
+subjects:
+  - kind: ServiceAccount
+    name: contexta-spark
+    namespace: contexta
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: contexta-spark

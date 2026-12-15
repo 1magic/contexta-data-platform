@@ -57,6 +57,7 @@ for p in (str(PLATFORM), str(CTX / "data-model")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+from serve import fixture  # noqa: E402
 from serve import lexical_index as lx  # noqa: E402
 from serve.embedding import get_embedder  # noqa: E402
 
@@ -184,14 +185,18 @@ def check_components(components: dict) -> None:
 # ------------------------------------------------------------------ 证据与红线
 
 
-def check_eval_evidence(conn, eval_report_id: str | None) -> dict:
-    """评测证据必须**存在、通过、且真的评过东西**。
+def check_eval_evidence(conn, eval_report_id: str | None, index_release: str | None = None) -> dict:
+    """评测证据必须**存在、通过、真的评过东西、而且评的是这一批**。
 
-    三个条件缺一不可：
+    前三个条件缺一不可：
       · 不存在      → 没评过；
       · passed=false → 评了没过；
       · golden_set_size=0 → 有一张写着「通过」的空报告。这一条最像形式主义，
         而它恰恰是最常见的糊弄方式：建一条记录，指标写 0，passed 写 true。
+
+    后两个条件是 2026-12-09 补的（迁移 0022），它们回答的是前三个回答不了的问题：
+    **这份证据为谁作证。** 前三个都过了，报告也可能完全不能用来发布 ——
+    见下面两段。
 
     返回报告本身，好让 manifest 的调用方把它记进日志。
     """
@@ -202,8 +207,8 @@ def check_eval_evidence(conn, eval_report_id: str | None) -> dict:
             "所以这条校验会一直拒 —— 那是它的职责，不是 bug",
         )
     row = conn.execute(
-        "SELECT eval_report_id, golden_set_size, passed, metrics FROM ops.eval_report "
-        "WHERE eval_report_id = %s",
+        "SELECT eval_report_id, golden_set_size, passed, metrics, llm_name, judge_name, index_release "
+        "FROM ops.eval_report WHERE eval_report_id = %s",
         (eval_report_id,),
     ).fetchone()
     if row is None:
@@ -214,7 +219,81 @@ def check_eval_evidence(conn, eval_report_id: str | None) -> dict:
         raise ManifestRefused(
             "eval_report_empty", f"{eval_report_id} 的 golden_set_size=0（空报告不算证据）"
         )
-    return {"eval_report_id": row[0], "golden_set_size": row[1], "metrics": row[3]}
+
+    # ── ① 只有 live 报告能当发布证据（2026-12-09，17:05 收紧）──────────────
+    #
+    # 三个旧条件（存在 / passed / 规模>0）回答的是「评过吗、过了吗、真评了东西吗」。
+    # 发布需要的是另一个问题：「这份数是不是此刻的系统量出来的」。
+    #
+    # `:replay` 显然不是 —— 它一次网络调用都没发，读的是夹具文件。
+    #
+    # ── 为什么 `:record` 也不行（当天上午我判错了，这里纠正）──────────────
+    #
+    # 上午的理由是「它真调用了模型，只是同时把结果写进了夹具」。这句话对
+    # **空夹具目录下的第一次录制**成立，对**增量补缺**不成立：
+    # `record` 模式下已有的键直接读盘（`embedding.py` 的
+    # `elif not self._refresh and fixture.exists(...)`），只有缺的键才真调。
+    #
+    # 于是第二次 `RECORD=1` 跑出来的报告，数字是**混合来源**：一部分来自夹具、
+    # 一部分来自此刻的模型，而报告里没有任何一列看得出哪条是哪种。
+    # 它带着 `:record` 后缀，看上去像「真跑过」，实际可能九成是复读。
+    #
+    # 「可第一次录制全是真跑啊」—— 对，但「这是不是第一次录制」取决于
+    # **跑之前夹具目录是不是空的**，那是环境状态，不是报告属性。
+    # 用环境状态给报告背书，等于说「这台机器上跑过，所以这份报告可信」。
+    #
+    # 判据收成一句话：**只有 `live` 产出的报告能当证据。** 它不是「更严」，
+    # 是终于问对了问题 —— 名字里有没有后缀，是报告自己带的信息。
+    # 逃生路是现成的：`make eval REAL=1 PUB=1`，一分四十五秒，它不读也不写夹具。
+    llm_name, judge_name = row[4], row[5]
+    modes = {
+        f"{field}={name!r}（{fixture.mode_of(name)}）"
+        for field, name in (("llm_name", llm_name), ("judge_name", judge_name))
+        if fixture.mode_of(name)
+    }
+    if modes:
+        raise ManifestRefused(
+            "eval_report_not_live",
+            f"{eval_report_id} 不是在 live 模式下产出的：{' / '.join(sorted(modes))}。"
+            f"`replay` 读的是夹具；`record` 是增量补缺 —— 已有的键读盘、只有缺的才真调，"
+            f"所以它的数字是混合来源，名字上看不出哪条是哪种。"
+            f"发布前用 `make eval REAL=1 PUB=1` 重跑一份（不读也不写夹具）",
+        )
+
+    # ── ② 证据必须钉在要发布的那个批次上（迁移 0022）────────────────────
+    #
+    # 这一条防的失效方向跟前一条相反：尺子没变，**对象变了**。
+    # 2026-12-09 实际撞上的：手上唯一一份干净报告是在数据 `d4d4dacd` 上跑出来的，
+    # 当天回归让数据前进到 `f8a5b425`，索引重建出新批次，而发布要对齐的是新批次。
+    # 报告里当时没有任何一列能看出这件事，`checklist` 也照样判「评测证据 ✓」。
+    #
+    # `NULL` 一律拒，不给「老报告放行」的例外：
+    # 那一列的值是 `NULL` 时，语义是「不知道它评的是哪一批」，不是「评的是当前这批」。
+    # 把「不知道」当「没问题」，是这个项目里反复出现过的那类错误
+    # （`checklist` 的「待定」不是通过、`gate` 的「没法比」不降级成 pass）。
+    # 逃生路是现成的：重跑一份带值的新报告，`make eval REAL=1 PUB=1` 一分四十五秒。
+    if index_release is not None:
+        evaluated = row[6]
+        if evaluated is None:
+            raise ManifestRefused(
+                "eval_report_unversioned",
+                f"{eval_report_id} 不知道自己评的是哪个索引批次（`index_release` 为 NULL）。"
+                f"「不知道」不能当「没问题」—— 重跑一份即可，`make eval REAL=1 PUB=1`",
+            )
+        if evaluated != index_release:
+            raise ManifestRefused(
+                "eval_report_stale",
+                f"{eval_report_id} 评的是索引批次 {evaluated}，"
+                f"而这次要发布的是 {index_release} —— 证据和对象不是同一个东西。"
+                f"数据前进后请重跑：`make eval REAL=1 PUB=1`",
+            )
+
+    return {
+        "eval_report_id": row[0],
+        "golden_set_size": row[1],
+        "metrics": row[3],
+        "index_release": row[6],
+    }
 
 
 def check_redlines(redlines: dict | None) -> dict:
@@ -262,7 +341,11 @@ def make_manifest(
     check_components(components)
 
     with pg_conn() as conn:
-        evidence = check_eval_evidence(conn, eval_report_id)
+        # 传目标批次，让证据被钉在**要发布的那个**上（迁移 0022）。
+        # 不传的话这个函数只能回答「评过吗」，回答不了「评的是它吗」——
+        # 而 2026-12-09 那次发布需要答案的正是后一个问题：
+        # 手上唯一一份干净报告是在 `d4d4dacd` 上跑的，要发的是 `f8a5b425` 建出来的批次。
+        evidence = check_eval_evidence(conn, eval_report_id, components["index_release"])
         red = check_redlines(redlines)
 
         # ── 跨仓配对（计划 §4.4）──────────────────────────────────────

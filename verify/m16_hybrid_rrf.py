@@ -53,6 +53,13 @@ for p in (str(PLATFORM), str(CTX / "data-model")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+# 默认不碰外网：生成 mock、判定关掉、embedding 走夹具。
+# 这里验的是**融合排序**，跟答案由谁生成无关，真模型只会让断言依赖「模型今天心情」。
+# 想验真模型路径：`CONTEXTA_VERIFY_REAL_LLM=1 make verify-xxx`。
+from _env import harden  # noqa: E402
+
+harden()
+
 from serve import fusion  # noqa: E402
 from serve import lexical_index as lx  # noqa: E402
 from serve import rag  # noqa: E402
@@ -224,7 +231,7 @@ def group_noise_gate() -> bool:
 
 
 def group_cutoff_evidence() -> None:
-    """把「向量门槛为什么是 0.20」变成可复现的测量，而不是代码里一个魔数。
+    """把「向量门槛为什么是这个数」变成可复现的测量，而不是代码里一个魔数。
 
     这一组的真正用处不在今天：**换编码器或语料规模变了之后，它会红。**
     那时正确的反应不是改断言，而是重量一遍分布、改 DEFAULT_CUTOFFS ——
@@ -266,28 +273,24 @@ def group_cutoff_evidence() -> None:
         cutoff < real_min,
         "高了意味着「确实存在的问题」会被挡掉 —— 漏召回比噪声更难发现",
     )
-    # ── 「两类之间要有明确间隔」这条，换真语料之后成了「期望 ≠ 现实」──────────
-    # 原来要求间隔 > 0.05。实测（348 块真实语料，mock-hash-v1）：
-    #     噪声 top1 最高 0.1890 ｜ 门槛 0.20 ｜ 真实 top1 最低 0.2225 → 间隔 **0.0335**
-    # 这不是阈值调得不好，是这套编码器的两类几乎贴在一起（同一件事在 m15 ⑥ 也测到：
-    # 正解 0.175 低于假查询噪声 0.182）。**0.05 这个要求在当前编码器下不可满足**，
-    # 把它留着当断言 = 制造一条永远不会绿、也永远不会被修的红。
+    # ── 「两类之间要有明确间隔」这条：2026-12-08 换真嵌入后**收回来了** ──────
     #
-    # 所以断言退到它必须保证的那一点：**两类仍然分得开**（gap > 0），门槛才谈得上落在中间。
-    # 间隔够不够宽（≥ 0.05）改成一条跟着编码器走的条件 —— 换真嵌入之后必须重新满足，
-    # 记在 ADR 0012 D4。判据：**先把「不可满足的要求」和「还没满足的要求」分开**，
-    # 否则两条看起来一样红，人就不会去修那条能修的。
+    # 当初放宽的依据（348 块真实语料，mock-hash-v1）：
+    #     噪声 top1 最高 0.1890 ｜ 门槛 0.20 ｜ 真实 top1 最低 0.2225 → 间隔 **0.0335**
+    # 0.05 这个要求在那套编码器下不可满足，留着就是一条永远不会绿、也永远不会被修的红。
+    # 所以当时退到「两类仍然分得开」（gap > 0），并把「≥ 0.05」记在 ADR 0012 D4 上。
+    #
+    # 换成 bge-m3-siliconflow 之后（2026-12-08，349 块，门槛重量到 0.58）：
+    #     噪声 top1 最高 0.5415 ｜ 门槛 0.58 ｜ 真实 top1 最低 0.6407 → 间隔 **0.0991**
+    # 间隔扩了近 3 倍，0.05 现在满足了 —— **能收的判据不收，就是留一条抓不住问题的断言**。
+    # 这条间隔是真嵌入买到的东西里最可量化的一件，值得让它变成硬判据而不是注释里的警告。
     gap = real_min - noise_max
     check(
-        f"两类仍然分得开（间隔 {gap:.4f} > 0）—— 门槛才有意义",
-        gap > 0,
-        f"间隔 {gap:.4f}；若这一条红，说明噪声和信号重叠了，任何门槛都救不了",
+        f"两类分得开且间隔 ≥ 0.05（实测 {gap:.4f}）—— 门槛才谈得上落在中间",
+        gap >= 0.05,
+        f"间隔 {gap:.4f}；低于 0.05 说明编码器的两类贴在一起，"
+        f"门槛再调也只能二选一（噪声越线 或 漏召回）",
     )
-    if gap <= 0.05:
-        print(
-            f"        ⚠️ 间隔 {gap:.4f} ≤ 0.05：门槛可用但很脆。这是编码器的上限，不是阈值的错 ——\n"
-            f"           换真嵌入之后这条间隔必须回到 0.05 以上，且门槛要按新分布重量（ADR 0012 D4）"
-        )
 
 
 # ---------------------------------------------------------------- 真语料上的三路对比
@@ -333,12 +336,15 @@ def group_5pt_claim() -> None:
         # rag.answer 每答一题就往 stdout 打一行 JSON 埋点 —— 41 题 × 3 路 = 123 行，
         # 会把这一节的输出冲掉。它测的是指标，不是日志，所以收进缓冲区丢掉了。
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            reports[mode] = ev.run(mode=mode, top_k=5)
+            # 不传 top_k：口径由 golden 的 scoring.top_k 决定（2026-12-09 起是 10）。
+            # 写死 5 会撞上 evaluate.run() 的「冲突即抛」—— 那个抛是故意的，
+            # 因为它防的正是「参数被接受但没生效」（infra/README 坑 95）。
+            reports[mode] = ev.run(mode=mode)
     hit = {m: (r["metrics"].get("top_k_hit_rate")) for m, r in reports.items()}
 
     n = reports["hybrid"]["n_cases"]
     unl = reports["hybrid"]["n_unlabeled"]
-    print(f"        评测集 {n} 条（未标注 {unl}）　top_k_hit_rate（k=5）")
+    print(f"        评测集 {n} 条（未标注 {unl}）　top_k_hit_rate（k={reports['hybrid']['top_k']}）")
     for m in ("lexical", "vector", "hybrid"):
         v = hit[m]
         print(f"          {m:8s} {'—' if v is None else f'{v:.3f}'}")

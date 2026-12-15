@@ -1,0 +1,9 @@
+{
+  "input_head": "只依据下面标注编号的材料回答问题。\n每句结论后面必须跟 [编号]；材料里没有的内容，回答「材料中没有」。\n\n[1] s3://contexta-landing/seed_s3_apac/handbook/02-gateway-restart.md\n# API 网关重启标准操作步骤\n[2] s3://contexta-landing/seed_s3_apac/handbook/02-gateway-restart.md\n网关重启是最高频的高风险操作。顺序错了会造成流量打到无实例的池子上，表现为大面积 502，而不是单实例抖动。\n[3] s3://contexta-landing/seed_s3_apac/handbook/02-gateway-restart.md\n## 步骤二：重启进程\n[4] s3://contexta-landing/seed_s3_apac/handbook/02-gateway-restart.md\n使用 `systemctl restart gateway@$(hostname -s)`，不要用 `kill -9`。进程退出时会 flush 一次访问日志，`kill -9` 会丢掉最后几百条，而这些恰好是排查重启原因最需要的。\n[5] s3://contexta-landing/seed_s3_apac/handbook/06-backup-restore.md\n## 恢复步骤\n[6] s3://contexta-landing/seed_s3_apac/handbook/06-backup-restore.md\n先恢复到临时实例，不要直接覆盖生产库。用 `pg_restore --dbname=restore_tmp --jobs=4` 并行恢复，4 个并发是实测的最优值，超过会让磁盘成为瓶颈。恢复完成后跑一遍 `verify_row_counts` 脚本，行数与备份时的统计对不上就不能切换。\n[7] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n## 步骤四：切换应用连接\n[8] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n改 `db.primary` 配置项并重载连接池。连接池里已有的旧连接会失败，这是预期的，不要为了「平滑」而保留旧连接。\n[9] s3://contexta-landing/seed_s3_apac/handbook/02-gateway-restart.md\n## 步骤四：回挂流量\n[10] s3://contexta-landing/seed_s3_apac/handbook/02-gateway-restart.md\n`lbctl attach --pool gw-a --ramp 5,25,100`，按 5%、25%、100% 三档放量，每档之间观察 120 秒的 5xx 比例。若某一档 5xx 超过 0.5%，立即 `lbctl detach` 回退，不要继续放量。\n\n问题：重启网关的步骤\n回答：",
+  "key": "c5f767430454a1c94c573ab95a9162a5344894722a30deda8e60f1f2ffc14fed",
+  "kind": "generate",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "text": "材料中没有完整列出重启网关的全部步骤，只提到以下内容：\n\n- 网关重启是最高频的高风险操作，顺序错了会造成流量打到无实例的池子上，表现为大面积 502 [2]\n- 步骤二：重启进程 [3]\n- 使用 `systemctl restart gateway@$(hostname -s)`，不要用 `kill -9`；进程退出时会 flush 一次访问日志，`kill -9` 会丢掉最后几百条 [4]\n- 步骤四：回挂流量 [9]\n- `lbctl attach --pool gw-a --ramp 5,25,100`，按 5%、25%、100% 三档放量，每档之间观察 120 秒的 5xx 比例；若某一档 5xx 超过 0.5%，立即 `lbctl detach` 回退，不要继续放量 [10]\n\n步骤一和步骤三的具体内容：材料中没有。"
+  }
+}

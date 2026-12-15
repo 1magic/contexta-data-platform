@@ -93,7 +93,7 @@ def _tid(request) -> str | None:
 
 class SearchRequest(BaseModel):
     q: str = Field(min_length=1, max_length=500)
-    top_k: int = Field(default=5, ge=1, le=50)
+    top_k: int = Field(default=10, ge=1, le=50)
     # 检索模式（hybrid / lexical / vector）。默认 hybrid，三个接口都接受它。
     # 暴露成请求参数不是为了给终端用户用，是为了让「融合到底有没有用」这件事
     # 能在**同一个服务进程、同一份数据**上被对比出来 ——
@@ -103,7 +103,7 @@ class SearchRequest(BaseModel):
 
 class AnswerRequest(BaseModel):
     q: str = Field(min_length=1, max_length=500)
-    top_k: int = Field(default=5, ge=1, le=50)
+    top_k: int = Field(default=10, ge=1, le=50)
     # 检索模式（hybrid / lexical / vector）。默认 hybrid，三个接口都接受它。
     # 暴露成请求参数不是为了给终端用户用，是为了让「融合到底有没有用」这件事
     # 能在**同一个服务进程、同一份数据**上被对比出来 ——
@@ -117,7 +117,7 @@ class AnswerRequest(BaseModel):
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=500)
     conversation_id: str | None = None
-    top_k: int = Field(default=5, ge=1, le=50)
+    top_k: int = Field(default=10, ge=1, le=50)
     # 检索模式（hybrid / lexical / vector）。默认 hybrid，三个接口都接受它。
     # 暴露成请求参数不是为了给终端用户用，是为了让「融合到底有没有用」这件事
     # 能在**同一个服务进程、同一份数据**上被对比出来 ——

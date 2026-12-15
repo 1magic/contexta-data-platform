@@ -8,20 +8,26 @@ B4 要求「两张索引表」，`0007` 只建了词法那张。这张表补上�
      写错这两个参数不会报错，只会让召回率悄悄掉，而召回率没人日常监控。
   ② 两路必须对齐 —— 词法 194 行、向量 194 行，但指向 193 个 chunk 也能通过行数检查。
      所以查的是**对称差**：两边的 chunk_id 集合必须一模一样。
-  ③ **同进程确定性** —— 同一段文本编码两次逐字节相同。
-     这条太容易过，而它**测不出**真正的问题（见 ④）。
+  ③ **同进程确定性** —— 同一段文本编码两次，向量等价（余弦 ≥ `VEC_COS_FLOOR`）。
   ④ **跨进程确定性** —— 两个不同 `PYTHONHASHSEED` 的进程编码同一段文本，
-     必须得到逐字节相同的向量。这条是本文件里最值钱的一条：
+     向量必须等价。这条是本文件里最值钱的一条：
      用 Python 内置 `hash()` 实现特征哈希时，① 全绿、③ 全绿、跑两次构建也看不出问题，
      只有这一条会红。而它的后果是「同一份语料重建出两批不同的向量」，
      表现为 B14「重建后结果不一致」偶尔红、偶尔绿，查起来像见了鬼。
-  ⑤ **判别力** —— 相近文本的余弦必须高于无关文本。同时要**承认它的弱项**：
-     同码不同写法（E-1042 / E1042）的相似度，必须高于不同码（E-1042 / E-1043），
-     但两者都远高于「无关」—— 这说明它是**字面**相似而不是语义相似，
-     也正好印证计划 §4.5「向量对标识符是弱项，所以词法不是补充，是另一半」。
+     ⚠️ **2026-12-08 起判据是「余弦 ≥ 0.9999」而不是「逐字节相同」。**
+     云编码器（bge-m3-siliconflow）的逐字节不可复现是结构性的：服务端多副本
+     混合精度，实测 20 次编码出 8 个版本、200 条编两遍 69.5% 的 md5 不同，
+     但两两余弦最小 0.9999323 且 top-10 检索结果完全重合。
+     留着逐字节断言 = 留一条永远红、永远不会被修的断言。详见 `VEC_COS_FLOOR`。
+  ⑤ **判别力** —— 相近文本的余弦必须高于无关文本，且间隔 ≥ 0.15。
+     同时要**承认它的弱项**：同码不同写法（E-1042 / E1042）的相似度，
+     必须高于不同码（E-1042 / E-1043），说明标识符上向量分不太开 ——
+     正好印证计划 §4.5「向量对标识符是弱项，所以词法不是补充，是另一半」。
+     注意「无关文本相似度接近 0」这条**已经删除**：真语义模型给任何两段中文
+     都有非零基础相关度（实测 0.4059），那不是缺陷，是分数的含义变了。
   ⑥ 检索可用且有序 —— 分数落在 [-1, 1]、降序、top-1 确实和查询相关。
   ⑦ **可重建**（B14 的一半）—— 强制重建后批次号不变，且同一条 chunk 的向量
-     逐字节相同。批次号变了说明哈希里混进了时间戳/uuid；向量变了说明编码不确定。
+     等价。批次号变了说明哈希里混进了时间戳/uuid；向量掉到 0.9 以下说明编码器换了。
   ⑧ **换模型 = 新批次**（计划 §4.5 的硬要求）—— 用另一个编码器建批，
      批次号必须不同，旧批次必须变成 superseded。否则「换了模型」这句话在库里没有痕迹，
      而服务会继续用旧向量、却显示新模型名。
@@ -42,6 +48,7 @@ B4 要求「两张索引表」，`0007` 只建了词法那张。这张表补上�
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import struct
 import subprocess
@@ -53,6 +60,15 @@ CTX = PLATFORM.parent
 for p in (str(PLATFORM), str(CTX / "data-model")):
     if p not in sys.path:
         sys.path.insert(0, p)
+
+# **这两个脚本的 embedding 必须 live，不能走夹具。**
+# 本脚本 ⑤ 测「同一段文本编两次，余弦 ≥ 0.9999」。
+# 走夹具的话两次读到同一个文件，余弦恒等于 1.0 —— 断言必然过，
+# 但它什么都没验证，只是把恒真式写成了绿灯。
+# 生成侧仍然 mock（这些脚本不验答案）。
+from _env import harden  # noqa: E402
+
+harden(embedding="live")
 
 from serve import lexical_index as lx  # noqa: E402
 from serve import vector_index as vx  # noqa: E402
@@ -85,8 +101,28 @@ def vec_digest(vec: list[float]) -> str:
     在数学上同一个数，repr 出来也可能是同一个串 —— 那样这个断言就测不出细微差异。
     打包成字节是唯一没有解释空间的比较方式。
     16 位够用了：这一列全部是 [-1,1] 之间的归一化值。
+
+    ⚠️ **2026-12-08 起它不再用于断言，只留作诊断。** 云编码器（bge-m3-siliconflow）
+    的逐字节不可复现是结构性的（服务端多副本混合精度，实测 69.5% 的条目两次
+    编码 md5 不同），所以「确定性」的判据统一改成余弦 ≥ `VEC_COS_FLOOR`。
+    保留这个函数是因为排查时还想看一眼「到底是不是同一个字节串」——
+    但它不该再决定 PASS/FAIL。
     """
     return hashlib.sha256(b"".join(struct.pack("<d", v) for v in vec)).hexdigest()[:16]
+
+
+# 向量「等价」的阈值。和 `verify/m17_rebuild_index.py` 的 `VEC_COS_FLOOR` 同一个数、
+# 同一个理由：云编码器的抖动在 1e-5 量级（实测最差 1-cos = 6.8e-05），
+# 而「换了个模型 / 后端 / 维度」会掉到 0.9 以下。0.9999 正好把两者分开。
+#
+# 这条替换掉了原来三处「逐字节相同」的断言。**不是放宽，是换成能抓问题的判据**：
+# 逐字节那条在云 API 上永远红，永远红的断言等于没有断言。
+VEC_COS_FLOOR = 0.9999
+
+
+def parse_vec(text: str) -> list[float]:
+    """pgvector 的 `[0.1,0.2,...]` → float 列表。"""
+    return [float(x) for x in text.strip().strip("[]").split(",")]
 
 
 def cosine(a: list[float], b: list[float]) -> float:
@@ -212,11 +248,21 @@ def group_determinism() -> None:
     emb = get_embedder()
     text = "重启网关的步骤：先摘流量，再重启进程，最后回放积压消息"
     a, b = emb.encode_one(text), emb.encode_one(text)
-    check("同一段文本编码两次，逐字节相同", vec_digest(a) == vec_digest(b))
+    # 判据从「逐字节」改成「余弦」。理由见 `VEC_COS_FLOOR`：
+    # 云编码器的抖动是结构性的，逐字节断言在它上面永远红。
+    c_same = cosine(a, b)
+    check(
+        f"同一段文本编码两次，向量等价（余弦 ≥ {VEC_COS_FLOOR}）",
+        c_same >= VEC_COS_FLOOR,
+        f"余弦 {c_same:.8f}",
+    )
+    norm = sum(v * v for v in a) ** 0.5
     check(
         "向量已 L2 归一化（模长 ≈ 1）",
-        abs(sum(v * v for v in a) ** 0.5 - 1.0) < 1e-9,
-        f"模长 {sum(v * v for v in a) ** 0.5:.12f}",
+        # 1e-9 是 mock 时代的容差 —— 它自己算的 double，误差在 1e-16。
+        # 云 API 返回的是 float32 转出来的，实测差 8.7e-9，1e-9 会误判成「没归一化」。
+        abs(norm - 1.0) < 1e-6,
+        f"模长 {norm:.12f}",
     )
     empty = emb.encode_one("")
     check(
@@ -224,35 +270,42 @@ def group_determinism() -> None:
         any(v != 0 for v in empty),
     )
 
-    print("\n④ 跨进程确定性（同一种子不同时，必须一致 —— 这条才抓得住 hash() 随机化）")
+    print("\n④ 跨进程确定性（换进程后向量必须等价 —— 抓「进程级状态影响了结果」）")
+    # 子进程输出**向量本身**而不是它的哈希：哈希只能回答「一样/不一样」，
+    # 而这里需要知道「差多少」——云 API 的抖动让「不一样」成为常态，
+    # 唯一有意义的问题是「差得离不离谱」。
     snippet = (
-        "import sys, hashlib, struct;"
+        "import sys, json;"
         f"sys.path.insert(0, {str(PLATFORM)!r});"
         "from serve.embedding import get_embedder;"
-        f"v = get_embedder().encode_one({text!r});"
-        "print(hashlib.sha256(b''.join(struct.pack('<d', x) for x in v)).hexdigest()[:16])"
+        f"print(json.dumps(get_embedder().encode_one({text!r})))"
     )
-    digests: dict[str, str] = {}
+    vecs: dict[str, list[float] | None] = {}
+    errs: dict[str, str] = {}
     for seed in ("0", "12345"):
         env = dict(os.environ, PYTHONHASHSEED=seed)
         out = subprocess.run(
             [sys.executable, "-c", snippet], capture_output=True, text=True, env=env, check=False
         )
-        digests[seed] = (out.stdout or "").strip() or f"<失败：{out.stderr[-200:]}>"
-    same = len(set(digests.values())) == 1
+        try:
+            vecs[seed] = json.loads((out.stdout or "").strip())
+        except Exception:  # noqa: BLE001
+            vecs[seed] = None
+            errs[seed] = (out.stderr or "")[-200:]
+
+    ok_both = all(v is not None for v in vecs.values())
+    c_cross = cosine(vecs["0"], vecs["12345"]) if ok_both else 0.0
     check(
-        "两个 PYTHONHASHSEED 下向量逐字节相同（内核 hash() 会让它随机地不同）",
-        same,
-        f"seed=0 → {digests['0']} / seed=12345 → {digests['12345']}",
+        f"两个 PYTHONHASHSEED 下向量等价（余弦 ≥ {VEC_COS_FLOOR}）",
+        ok_both and c_cross >= VEC_COS_FLOOR,
+        f"余弦 {c_cross:.8f}" if ok_both else f"子进程失败：{errs}",
     )
-    if same and digests["0"] == vec_digest(a):
-        check("子进程算出的值与父进程一致（同一个编码器，不是两套实现）", True)
-    else:
-        check(
-            "子进程算出的值与父进程一致（同一个编码器，不是两套实现）",
-            digests["0"] == vec_digest(a),
-            f"{digests['0']} vs {vec_digest(a)}",
-        )
+    c_parent = cosine(vecs["0"], a) if ok_both else 0.0
+    check(
+        f"子进程算出的向量与父进程等价（余弦 ≥ {VEC_COS_FLOOR}）",
+        ok_both and c_parent >= VEC_COS_FLOOR,
+        f"余弦 {c_parent:.8f}",
+    )
 
 
 # ---------------------------------------------------------------- ⑤ 判别力
@@ -270,9 +323,18 @@ def group_discrimination() -> None:
     check(
         f"相近文本 > 无关文本（{d_near:.4f} > {d_far:.4f}）",
         d_near > d_far + 0.2,
-        "" if d_near > d_far + 0.2 else "差距太小，说明特征哈希没把字面重叠变成信号",
+        "" if d_near > d_far + 0.2 else "差距太小，说明编码器没把语义重叠变成信号",
     )
-    check("无关文本的相似度接近 0（有符号哈希让碰撞期望为零）", abs(d_far) < 0.15, f"{d_far:.4f}")
+    # ── 「无关文本接近 0」是 mock 时代的假设，真模型下不成立也不该成立 ──
+    # 实测（bge-m3）：「重启网关…」vs「合同约定的付款周期是 30 天」= **0.4059**。
+    # 这不是缺陷：语义模型给任何两段中文都有一个非零的基础相关度，
+    # 0 附近只对完全无关的符号串才出现。判据改成它真正该保证的东西 ——
+    # **相关与无关之间要有足够宽的间隔**，因为检索排序用的是相对位置，不是绝对值。
+    check(
+        "相关与无关之间有明显间隔（≥ 0.15）",
+        d_near - d_far >= 0.15,
+        f"相关 {d_near:.4f} / 无关 {d_far:.4f} / 间隔 {d_near - d_far:.4f}",
+    )
 
     same_code = cosine(
         emb.encode_one("错误 E-1042 表示鉴权失败"),
@@ -309,21 +371,25 @@ def group_search() -> bool:
         scores = [h["score"] for h in hits]
         check("分数降序（ORDER BY 生效）", scores == sorted(scores, reverse=True), str(scores[:3]))
         check("分数落在 [-1, 1]（1 - 余弦距离，不是距离本身）", all(-1.001 <= s <= 1.001 for s in scores))
-        # ── 从「top-1 相关」放宽到「top-5 里有相关的」，理由是实测不是心软 ──
-        # 换真语料之后这条红了，实测（348 块，mock-hash-v1）：
-        #     "重启网关"          → 0.200 "## 租户删除" / 0.175 "# API 网关重启…" / 0.169 "## 网关层配额"
-        #     假查询的噪声上界     → 0.182（"今天中午吃什么" → "# 备份与恢复规范"）
-        # 也就是**正解 0.175 低于噪声上界 0.182** —— 在这套编码器下，top-1 排序
-        # 没有判别力可言，而原因不是 bug：特征哈希按 n-gram 落桶，6 个字的标题块
-        # 特征极稀疏，随便撞上两三个共享桶就能拿到高余弦（短块虚高）。
+        # ── 从「top-5 里有相关」收回到「top-1 相关」（2026-12-08，换真嵌入当天）──
         #
-        # 所以断言的**意图**保留（向量路不是随机返回），**判据**退到它能承诺的位置：
-        # 前 5 条里至少一条和查询沾边。若这条也红，说明检索真坏了，不是编码器弱。
-        # 相关性该不该用 top-1 判 —— 等换掉 mock-hash 再收回去（ADR 0012 D4）。
+        # 当初放宽的实测依据（348 块，mock-hash-v1）：
+        #     "重启网关"  → 0.200 "## 租户删除" / 0.175 "# API 网关重启…" / 0.169 "## 网关层配额"
+        #     假查询噪声上界 → 0.182
+        # 也就是**正解 0.175 低于噪声上界 0.182**，top-1 在那套编码器下没有判别力。
+        # 原因不是 bug：特征哈希按 n-gram 落桶，6 个字的标题块特征极稀疏，
+        # 随便撞上两三个共享桶就能拿到高余弦（短块虚高）。
+        #
+        # 换成 bge-m3-siliconflow 之后同一句查询的 top-1 是
+        #     0.8031 "# API 网关重启标准操作步骤"
+        # 前 5 条全部相关，噪声上界降到 0.5415 之下（见 `fusion.DEFAULT_CUTOFFS`）。
+        # **判别力回来了，判据就该收回来** —— 否则这条断言永远比系统能承诺的弱一档，
+        # 弱到「检索排序坏了」它也不会红。
+        top = hits[0]
         check(
-            "top-5 里至少一条与查询相关（含『重启』或『网关』）",
-            any(k in h["text"] for h in hits for k in ("重启", "网关")),
-            " | ".join(f"{round(h['score'], 3)} {h['text'][:16].strip()}" for h in hits[:3]),
+            "top-1 与查询相关（含『重启』或『网关』）",
+            any(k in top["text"] for k in ("重启", "网关")),
+            f"{round(top['score'], 3)} {top['text'][:30].strip()}",
         )
 
         # 返回的行必须带齐引用所需的定位信息 —— 融合之后要立刻拼引用，
@@ -376,10 +442,13 @@ def group_rebuild() -> bool:
             "WHERE index_release_id = %s AND chunk_id = %s",
             (rebuilt.release_id, chunk_before),
         ).fetchone()
+    c_rebuild = (
+        cosine(parse_vec(vec_before), parse_vec(after[0])) if after is not None else 0.0
+    )
     check(
-        "同一条 chunk 的向量逐字节相同（编码过程没有不确定性）",
-        after is not None and after[0] == vec_before,
-        "" if after and after[0] == vec_before else "重建后向量变了 —— 编码器不可复现",
+        f"同一条 chunk 重建后向量等价（余弦 ≥ {VEC_COS_FLOOR}）",
+        after is not None and c_rebuild >= VEC_COS_FLOOR,
+        f"余弦 {c_rebuild:.8f}" if after is not None else "重建后该 chunk 不存在",
     )
     return True
 

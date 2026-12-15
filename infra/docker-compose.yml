@@ -1,6 +1,16 @@
 # Contexta · 地基四件套（P0 第一步：只要能起来、能连通，别的一概不加）
 # 用法：在仓库根目录 make up / make health / make probe
-name: contexta
+#
+# ── 双栈（STACK=prod|test）──────────────────────────────────────────────
+# 同一个文件要能起两套互不相干的栈。四个维度全部参数化，缺一个都会「起得来但串台」：
+#   · 项目名   COMPOSE_PROJECT_NAME —— 决定命名卷（pg_data / minio_data）归属
+#   · 容器名   CTX_CONTAINER_PREFIX —— container_name 是全局的，重名会直接起不来
+#   · 桶名     S3_BUCKET —— Nessie 的 warehouse 是单值，两个栈指向同一个前缀会互相删文件
+#   · 宿主端口 PG/MINIO/NESSIE/TRINO_PORT —— 默认两套**错开**（见 .env.test），
+#     所以两套可以同时跑；只起一套时错开也仍然有意义：跑错栈会表现为连不上，
+#     而不是悄悄连上另一套。
+# 默认值 = 原来的单栈行为，所以不带 STACK 的旧命令一字不用改。
+name: ${COMPOSE_PROJECT_NAME:-contexta}
 
 services:
   postgres:
@@ -204,15 +214,47 @@ services:
       PG_PASSWORD: ${PG_PASSWORD:-contexta_dev}
       PG_DATABASE: ${PG_DATABASE:-contexta}
       DAGSTER_DB_PASSWORD: ${DAGSTER_DB_PASSWORD:-contexta_dagster_dev}
-      SQLMESH__GATEWAYS__TRINO__STATE_CONNECTION__PASSWORD: ${SQLMESH_DB_PASSWORD:-contexta_sqlmesh_dev}
 
       # 地址全部要换成 host 网关：容器里的 localhost 是容器自己。
       # 少了任何一条，症状都是「宿主机跑得好好的，容器里的 run 全红」——
       # 而且报错长得像数据问题（连不上 Trino / 查不到证据表）。
       DAGSTER_PG_HOST: host.docker.internal
       PG_HOST: host.docker.internal
-      SQLMESH__GATEWAYS__TRINO__CONNECTION__HOST: host.docker.internal
-      SQLMESH__GATEWAYS__TRINO__STATE_CONNECTION__HOST: host.docker.internal
+
+      # 端口也必须显式给：宿主机端口在双栈下是错开的（5433 / 8081），
+      # 而 config.yaml 和 dagster.yaml 里写的是 5432 / 8080。
+      # 漏了这几行的症状和「主机名漏了」一模一样：容器里的 run 连到**另一套栈**上 ——
+      # 测试栈的整点 run 写进生产 PG / 生产 Nessie，而且不报错。
+      # DAGSTER_PG_PORT 由 dagster.yaml 的 {env: DAGSTER_PG_PORT} 读取。
+      PG_PORT: ${PG_PORT:-5432}
+      DAGSTER_PG_PORT: ${PG_PORT:-5432}
+      TRINO_PORT: ${TRINO_PORT:-8080}
+      CONTEXTA_TRINO_PORT: ${TRINO_PORT:-8080}
+
+      # 幂等：容器里的 run-daemon.sh 要 source 哪一份 env 文件。
+      # 不设的话它会去 source 宿主机挂进来的 infra/.env —— 那是**另一套栈**的配置。
+      # （run-daemon.sh 的「补缺不覆盖」会挡住大部分串台，但默认值不该靠它兜。）
+      CONTEXTA_ENV_FILE: /ctx/data-platform/infra/${STACK_ENV_FILE:-.env}
+
+      # SQLMesh 的模型定义缓存默认落在**项目目录**的 `.cache/` 下，而容器里 /ctx 是只读挂载。
+      # 这一条的症状特别阴：**模型没变时一切正常**（全是缓存命中，一个字节都不写），
+      # 一旦模型有改动、缓存未命中，就要写新条目 → `[Errno 30] Read-only file system`
+      # → 整个 plan 挂掉。而宿主机 `make plan` 一直好好的（那边可写），
+      # 于是现场看起来像「容器里的 run 坏了」，实际是「缓存没地方写」。
+      # 指到 /tmp：缓存本来就是派生物，丢了重算即可，不需要持久化。
+      SQLMESH__CACHE_DIR: /tmp/sqlmesh-cache
+
+      # 注：这里**没有** Spark 网关的环境覆盖。Spark 计算不走 SQLMesh 网关（见 ROADMAP §5.3），
+      # 由独立 Dagster asset 提交作业（subprocess 调 `python -m mig.<job>`），
+      # 连接参数在作业侧自己构造（data-model/mig/spark.py），读的就是下面这套
+      # CONTEXTA_CATALOG_URI / S3_* —— 和解析作业、serve 用的是同一套地址。
+      #
+      # 唯一需要额外给的是 jar 目录：作业默认按宿主机视角找 ~/.cache/contexta-spark/jars，
+      # 而容器里那一份是只读挂到 /spark-cache 的（同一个目录，见 volumes）。
+      # 少了这条的症状是整点 run 里 Spark 作业红、报 ClassNotFoundException:
+      # org.apache.iceberg.spark.SparkCatalog —— 看着像「镜像缺 jar」，
+      # 实际是「路径指错了地方」，而宿主机 `python -m mig.<job>` 一直好好的。
+      CONTEXTA_SPARK_CACHE: /spark-cache
 
       # 上面那两条 `SQLMESH__GATEWAYS__...` 只覆盖**走 SQLMesh 网关**的连接
       # （bronze / silver 的 plan+apply 就是）。而直连 Trino 的调用方读的是另外的名字，
@@ -226,13 +268,16 @@ services:
       # 这也是为什么「网关配了」不等于「Trino 配了」：网关是 SQLMesh 的私有通道，
       # 解析、证据查询、数据文件校验都自己 connect()，一条都不经过它。
       #
-      # 端口不在这里设：两个仓的默认值都是 8080，和容器外一致。
-      # 真改端口时**两个名字都要改**，只改一个的症状和上面完全一样。
+      # 端口的覆盖在**上面**（TRINO_PORT / CONTEXTA_TRINO_PORT / PG_PORT）。
+      # 这里只留一句提醒：改端口时两个名字都要改，只改一个的症状和地址漏了完全一样。
       TRINO_HOST: host.docker.internal
       CONTEXTA_TRINO_HOST: host.docker.internal
 
-      S3_ENDPOINT: http://host.docker.internal:9000
-      CONTEXTA_CATALOG_URI: http://host.docker.internal:19120/iceberg/
+      # 三个地址都要带端口变量，理由同上面的 PG_PORT / TRINO_PORT：
+      # 默认值让单栈行为不变，双栈时由 .env.test 覆盖成宿主机的错开端口。
+      S3_ENDPOINT: http://host.docker.internal:${MINIO_PORT:-9000}
+      CONTEXTA_CATALOG_URI: http://host.docker.internal:${NESSIE_PORT:-19120}/iceberg/
+      CONTEXTA_WAREHOUSE: s3://${S3_BUCKET:-contexta}/warehouse
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
       S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin}
 
@@ -260,6 +305,34 @@ services:
       # 默认留空 = 走 `embedding.DEFAULT_MODEL`，和没加这一行时行为完全一致。
       CONTEXTA_EMBEDDING_MODEL: ${CONTEXTA_EMBEDDING_MODEL:-}
 
+      # 云编码器的 key，同样必须显式透传 —— **容器里读不到 .env**。
+      #
+      # 漏了它的表现和漏掉上面那行不同，但同样不报错在点子上：
+      # 容器里 `build_index` 调到 `SiliconFlowEmbedder()` 会抛
+      # `EmbeddingAPIError: 没有 SILICONFLOW_API_KEY` —— 这次好歹会红，
+      # 比坑 89 那种「悄悄退回 mock 批次」强。但它会让**定时 run 全部失败**，
+      # 而宿主机 `make index` 一切正常，排查时容易怀疑到网络上去。
+      #
+      # 默认留空 = 不用云模型时不影响任何东西。
+      SILICONFLOW_API_KEY: ${SILICONFLOW_API_KEY:-}
+
+      # ── 生成侧（DeepSeek）──────────────────────────────────────────────
+      # 现在 `serve/api.py` 跑在宿主机上，理论上容器用不到这几个。
+      # 但仍然显式透传，理由是**这套项目的判据一直是「容器里能不能跑」**：
+      # `m19`/`m30`/`eval` 都可以在容器里执行（`docker compose exec dagster-daemon`），
+      # 一旦那样跑，缺 key 的表现是「判定全部 skipped:unavailable」——
+      # 而 skipped 的默认动作是**放行**，于是评测结果看着正常、其实一次都没判。
+      # 坑 87/89/92 是同一个模子：配置没生效和配置生效走同一条代码路径。
+      #
+      # 默认留空 = 不配就不判（judge.provider_name() 空 → skipped:"off"），行为不变。
+      CONTEXTA_LLM_PROVIDER: ${CONTEXTA_LLM_PROVIDER:-}
+      CONTEXTA_JUDGE_PROVIDER: ${CONTEXTA_JUDGE_PROVIDER:-}
+      CONTEXTA_JUDGE_CEILING: ${CONTEXTA_JUDGE_CEILING:-}
+      CONTEXTA_JUDGE_MAX_CALLS: ${CONTEXTA_JUDGE_MAX_CALLS:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-}
+
       # DAGSTER_HOME 必须**在这里设**，不能只靠 run-daemon.sh 里的默认值：
       # compose 设的是整个容器的环境，`docker exec` 进来的进程也看得到；
       # 而脚本里 export 的只属于 daemon 自己，于是 `docker exec python -c
@@ -277,6 +350,14 @@ services:
       # 容器里跑的 SQLMesh 会往当前目录写 logs/，写到只读挂载上会立刻报错，
       # 而那是好事：说明它想往代码目录里塞东西，这种事应该被看见。
       - ../..:/ctx:ro
+      # Spark 的 Iceberg runtime jar（约 93 MB）。不塞进镜像的理由和代码不塞进镜像同源：
+      # 二进制件更新一次就要重建一次镜像，而它跟代码版本无关。宿主机 CLI 和容器**共用同一份**，
+      # 版本因此不可能漂 —— 两边 jar 不一样时的症状是 Spark 侧莫名的 ClassNotFound。
+      #
+      # 只读挂载同时也是约束：Spark 拿到它只需要读。
+      # 为什么在 ~/.cache 而不是仓里：和 .venv 一样，属于「这台机器的开发缓存」，
+      # 不是项目产物；仓库里只留下载命令（make spark-setup）。
+      - ${HOME}/.cache/contexta-spark:/spark-cache:ro
       # 嵌套挂载：父目录只读，但这一层是可写的命名卷。
       # DAGSTER_HOME 必须是可写的（compute log、alert 文件、SQLMesh 日志都落这儿）。
       - dagster_home:/ctx/data-platform/.dagster

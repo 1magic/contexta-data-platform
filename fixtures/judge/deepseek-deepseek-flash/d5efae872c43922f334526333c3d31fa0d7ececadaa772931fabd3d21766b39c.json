@@ -1,0 +1,10 @@
+{
+  "input_head": "判断下面的材料能否回答用户的问题。\n\n材料：\n[1] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n## E-1042 重复扣款\n[2] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n错误码 E-1042 表示重复扣款：同一笔业务单号在 24 小时内被扣了两次以上。处置方式是核对渠道流水后按原路退回，不要走人工补单，补单会变成第三次扣款。\n[3] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n判定依据是 `biz_no` 相同而 `channel_txn_id` 不同。若两个字段都不同，属于 E-1043 并发扣款，处置路径不同，不要套用本条的退回流程。\n[4] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n排查顺序：先看网络抖动（`ping` 对端并查 ARP 表），再看对端是否限流（返回头里 `X-RateLimit-Remaining` 为 0 即限流），最后核对对端是否异步返回了成功。不要按 E-1042 的方式退回，会退成双份。\n[5] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n## E-2201 余额不足与冻结\n[6] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n## 退款失败的处置\n[7] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n原路退回失败（渠道返回账户已注销、超过退回期限）时，转人工打款。人工打款必须走对公账户，不能用个人账户代付，也不要用红包或代金券替代，那会造成财务对不平。\n[8] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n## 回滚要退几件\n[9] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n回滚不是只退代码。一个完整的回滚要退三件：**服务版本**、**索引批次**、**数据版本**。只退服务版本而索引还在用新批次，会出现「代码是旧的、检索结果来自新索引」的错配；只退索引不退数据，则索引指向的文档在数据层已经不存在。\n[10] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n单次批量退款超过 20 笔，无论总金额多少，都要二级审批。批量操作的风险不在金额而在笔数：20 笔里错 1 笔很难被发现，而金额小的时候人不会逐笔检查。\n\n问题：大批 E-1042 需要退款，金额上万，走什么流程\n\n只输出 JSON，不要任何解释：{\"answerable\": true 或 false, \"reason\": \"一句话理由\"}\n\n判 true 当且仅当满足下面**任一**条：\n（一）材料中**明确包含**回答该问题所需的信息；\n（二）材料中的几项事实**组合起来**足以推出答案（例如问题问「这种情况该不该升级」，而材料分别写明了「哪些情形要升级」和「当前属于哪种情形」）。\n\n如果材料只是话题相关、但缺少问题问的那个具体信息（比如问「多久」但材料没给任何时间），判 false。",
+  "key": "d5efae872c43922f334526333c3d31fa0d7ececadaa772931fabd3d21766b39c",
+  "kind": "judge",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "answerable": true,
+    "reason": "材料包含E-1042重复扣款的处置方式（核对流水后原路退回、不走人工补单），以及批量退款超过20笔需二级审批的规则，可组合推出大批量退款流程。"
+  }
+}

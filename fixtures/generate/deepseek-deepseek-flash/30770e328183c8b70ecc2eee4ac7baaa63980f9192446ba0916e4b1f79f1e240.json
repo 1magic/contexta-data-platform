@@ -1,0 +1,9 @@
+{
+  "input_head": "只依据下面标注编号的材料回答问题。\n每句结论后面必须跟 [编号]；材料里没有的内容，回答「材料中没有」。\n\n[1] s3://contexta-landing/seed_s3_apac/handbook/06-backup-restore.md\n涉及财务的库要求 180 天可恢复，比通用的 90 天长。这类库的全量备份周期是 7 天而不是 30 天，保留 180 天。合规审计时看的是「任意一个历史时点能否恢复」，不是「有多少个备份文件」。\n[2] s3://contexta-landing/seed_s3_apac/handbook/10-message-backlog.md\n## 回放速率\n[3] s3://contexta-landing/seed_s3_apac/handbook/10-message-backlog.md\n默认 500 条每秒，可按 100 的步长上调，上限 2000。上限不是性能上限，是「出错时能及时发现」的上限——速率太快时，出问题往往要等到几万条之后才被发现。\n[4] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n单次批量退款超过 20 笔，无论总金额多少，都要二级审批。批量操作的风险不在金额而在笔数：20 笔里错 1 笔很难被发现，而金额小的时候人不会逐笔检查。\n[5] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n## 谁不能审批\n[6] s3://contexta-landing/seed_s3_apac/handbook/10-message-backlog.md\n## 幂等的前提\n[7] s3://contexta-landing/seed_s3_apac/handbook/02-gateway-restart.md\n网关重启期间，上游的异步消息会堆在 `gw-inbound` 队列。确认队列积压已停止增长后，用 `make replay QUEUE=gw-inbound BATCH=500` 回放。回放速率不要超过 500 条每秒，超过会把下游的限流打爆。\n[8] s3://contexta-landing/seed_s3_apac/handbook/02-gateway-restart.md\n## 常见误操作\n[9] s3://contexta-landing/seed_s3_apac/handbook/04-rate-limit-policy.md\n接入层按源 IP 限流，默认 2000 请求每秒，超出返回 429 并带 `Retry-After: 1`。这一层的阈值由 `edge.rate_limit.global` 配置，改动需要重启 edge 节点，所以调整要一次到位，不要试探性微调。\n[10] s3://contexta-landing/seed_s3_apac/handbook/04-rate-limit-policy.md\n## 网关层配额\n\n问题：消息回放的速率上限是多少\n回答：",
+  "key": "30770e328183c8b70ecc2eee4ac7baaa63980f9192446ba0916e4b1f79f1e240",
+  "kind": "generate",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "text": "消息回放的速率上限是 2000 条每秒 [3]。"
+  }
+}

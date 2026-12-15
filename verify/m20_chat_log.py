@@ -46,6 +46,13 @@ for p in (str(PLATFORM), str(CTX / "data-model")):
 
 import psycopg  # noqa: E402
 
+# 默认不碰外网：生成 mock、判定关掉、embedding 走夹具。
+# 这里验的是埋点与台账结构。
+# 想验真模型路径：`CONTEXTA_VERIFY_REAL_LLM=1 make verify-xxx`。
+from _env import harden  # noqa: E402
+
+harden()
+
 from serve import badcase as bc  # noqa: E402
 from serve import lexical_index as lx  # noqa: E402
 from serve import rag  # noqa: E402

@@ -1,0 +1,9 @@
+{
+  "input_head": "只依据下面标注编号的材料回答问题。\n每句结论后面必须跟 [编号]；材料里没有的内容，回答「材料中没有」。\n\n[1] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n## 联系不上怎么办\n[2] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n一线联系人 5 分钟无响应，转备用联系人。备用也无响应，5 分钟后直接联系值班经理。值班经理无响应，走 `#ops-escalation` 频道并 @ 全员。这条链路不能跳步，跳过会导致有人被重复通知而不知道前面已经有人处理。\n[3] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n## 判定主库真的挂了\n[4] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n先用 `pg_isready -h <primary> -t 3` 探测三次。三次都失败才算主库不可用。单次失败可能是网络瞬时抖动，直接切换会制造一次没必要的故障。\n[5] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n同时确认不是「只有你连不上」：从两个不同的网段各探测一次。只有一个网段失败时是网络问题，切换主库解决不了，反而会让从库也失去连接。\n[6] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n旧主库恢复后，先用 `pg_rewind` 对齐，再作为从库挂回。不要直接把它当从库启动，它里面有新主库没有的写入，直接挂会造成复制冲突。\n[7] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n## 切换后必须做的事\n[8] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n## 步骤一：确认从库延迟\n[9] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n执行 `SELECT now() - pg_last_xact_replay_timestamp() AS lag` 在从库上查。延迟小于 5 秒才可以切换。延迟过大时切换会丢失更多数据，此时宁可多等两分钟等它追上。\n[10] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n从库延迟超过 30 秒、只有单网段探测失败、旧主库还能接受只读查询时，都不该切换。前两种是「切换会更糟」，第三种说明主库可能只是写入路径有问题，值得先查清楚再决定。\n\n问题：怎么确认主库真的挂了\n回答：",
+  "key": "8ea0f1f901156546fb649de1eb78c1d63760b43b4692b343c4facf84e84ad2f5",
+  "kind": "generate",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "text": "先用 `pg_isready -h <primary> -t 3` 探测三次，三次都失败才算主库不可用 [4]；同时要从两个不同的网段各探测一次，确认不是「只有你连不上」[5]。"
+  }
+}

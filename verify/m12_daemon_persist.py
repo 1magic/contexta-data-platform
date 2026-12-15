@@ -40,10 +40,12 @@ import psycopg
 PLATFORM = Path(__file__).resolve().parents[1]
 INFRA = PLATFORM / "infra"
 COMPOSE = INFRA / "docker-compose.yml"
-ENV_FILE = INFRA / ".env"
+ENV_FILE = Path(os.environ.get("CONTEXTA_ENV_FILE") or INFRA / ".env")
 
 SERVICE = "dagster-daemon"
-CONTAINER = "ctx-dagster-daemon"
+# 容器名跟栈走（测试栈是 ctx-test-dagster-daemon）。写死 ctx- 的话，
+# `make verify-daemon STACK=test` 检查的是生产的容器 —— 它当然在跑，于是报绿。
+CONTAINER = f"{os.environ.get('CTX_CONTAINER_PREFIX', 'ctx')}-dagster-daemon"
 WANT_RESTART_POLICY = "unless-stopped"
 WANT_INSTIGATOR = "ingest_all_hourly"
 

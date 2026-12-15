@@ -82,10 +82,13 @@ apac 物化留下的 rows_landed=2，于是 bronze 白跑一次全量重算 —�
 # 而报错信息完全不提 future import，会让人以为是 Config 类写错了。
 # Python 3.13 本来也不需要它（`dict` / `X | None` 都是原生支持的）。
 
+import json
 import os
 import re
+import socket
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from dagster import (
@@ -138,7 +141,7 @@ for _name in ("dagster.yaml", "workspace.yaml"):
 if str(DATA_MODEL) not in sys.path:
     sys.path.insert(0, str(DATA_MODEL))
 
-from ingest import db, registry, run as ingest_run  # noqa: E402
+from ingest import db, mirror as mirror_run, registry, run as ingest_run  # noqa: E402
 from parse import run as parse_run  # noqa: E402
 
 # orchestration/ 自己也得在 sys.path 上。Dagster 用 `python_file` 方式加载本文件时，
@@ -236,6 +239,23 @@ def _run_plan(context: AssetExecutionContext, extra: list[str]) -> tuple[int, st
         if line.strip():
             context.log.info(line)
     return proc.returncode, out
+
+
+def _in_container() -> bool:
+    """当前进程是否跑在容器里（docker / k8s）。
+
+    Spark 的 hosts 文件补丁只在宿主机上成立：那里 `minio` 要通过 hosts 指到 127.0.0.1
+    才能命中 docker 的端口映射。容器（以及将来 k8s）里 DNS 是正常的，而
+    `-Djdk.net.hosts.file` 会**整体替换**解析表，反而让 `host.docker.internal` /
+    集群内 Service 名解析失败 —— 表现是 Python 侧 curl 通、JVM 侧 RESTException。
+    """
+    if Path("/.dockerenv").exists():
+        return True
+    try:
+        cgroup = Path("/proc/self/cgroup").read_text()
+    except OSError:
+        return False
+    return any(tag in cgroup for tag in ("docker", "kubepods", "containerd"))
 
 
 def _upstream_facts(context: AssetExecutionContext, keys: list[AssetKey]) -> dict[str, dict]:
@@ -690,6 +710,229 @@ def _make_chunk_asset(contract: str, parse_asset_name: str, chunk_model: str):
     return _chunk
 
 
+# ------------------------------------------------------- Spark 清洗（mig 层，C 方案）
+
+# 契约 → 负责它的 Spark 作业模块。**加一个清洗作业 = 这里加一行
+# + lakehouse/mig_tables.py 加一张表 + transforms/external_models.yaml 加一段**，
+# 编排逻辑本身不用动。三处都得改，少一处不会报错、只会让下游读到一张看不见的表。
+MIG_JOBS: dict[str, str] = {
+    "doc_asset": "mig.clean_doc_asset",
+    # 第二个：事件流 LEFT JOIN 工单当前态。产出表是 `mig.ticket_activity` 而不是
+    # `mig.ticket_event` —— 键是**输入契约**，表名是**产出物**，两者本来就不必同名。
+    # 「这条清洗吃的是 ticket_event」比「这条清洗产出的表叫什么」更稳定：
+    # 产出表可能会拆、会改名，输入契约不会。
+    "ticket_event": "mig.clean_ticket_activity",
+}
+
+
+def _make_mig_asset(contract: str, job_module: str, upstream_asset_name: str):
+    """Spark 清洗作业：算 `mig` 层，SQLMesh 以 EXTERNAL 只读接走。
+
+    为什么走 subprocess，而 `parse_doc_asset` 是直接 import 调函数：
+      Spark 会在进程里拉一个 JVM。daemon 是常驻进程、Spark 作业是批处理，两者生命周期
+      本来就不该绑在一起 —— 作业 OOM 会带走 daemon，而 daemon 挂了是整个调度停摆，
+      比一个 asset 红严重得多。子进程隔离之后，将来搬去 k8s 只是换一条命令
+      （subprocess → spark-submit / k8s job），编排结构不用改。
+      代价是拿不到结构化返回值，所以作业支持 `--json-out`：读文件比从 Spark 那几百行
+      进度条里扒一行可靠得多。
+    """
+
+    @asset(name=f"mig_{contract}", group_name="mig", compute_kind="spark",
+           deps=[AssetKey(upstream_asset_name)], retry_policy=RETRY_POLICY)
+    def _mig(context: AssetExecutionContext) -> dict:
+        """**上游明确说「没新数据」才跳过。**
+
+        判断方向和 parse 相反，理由也相反：解析跑一次的成本是「扫一遍已解析指纹」，
+        还自带补跑能力，所以它每次都跑；Spark 清洗是**全量重算**（INSERT OVERWRITE），
+        没有新数据时跑一遍纯粹烧 CPU —— 千行级要 30 秒，真实清洗作业是分钟级起步。
+
+        但「上游根本没在本 run 出现」和「上游说没新数据」是两件事，不能一起跳过：
+          · 前者出现在**手动单独 materialize 这个 asset** 时（`dagster asset materialize
+            --select mig_doc_asset`），那是明确的执行意图，跳过它等于让这个 asset 永远
+            只能跟着整点 run 跑，调试和补跑都没法做；
+          · 后者才是「真的没活干」。
+        bronze 那边两种情况都跳过（`_make_bronze_asset` 里「不猜」那段），因为它上面
+        还有 raw 这一层判据；这里没有，所以照跑 —— 代价是一次可能多余的全量重算，
+        比「手动触发却什么都不发生」便宜得多。
+        """
+        facts = _upstream_facts(context, [AssetKey(upstream_asset_name)])
+        upstream = facts.get(upstream_asset_name) or {}
+        if upstream.get("skipped"):
+            context.log.info("上游本次跑过但明确跳过了（没新数据）—— 不重算 Spark 清洗。")
+            context.add_output_metadata({"skipped": True, "reason": "上游明确无新数据"})
+            return {"skipped": True, "contract": contract}
+        if not facts:
+            context.log.warning(
+                "上游不在本 run 里（多半是单独 materialize 这个 asset）—— 看不出有没有新数据，"
+                "按手动触发处理，照跑全量清洗。"
+            )
+
+        with tempfile.TemporaryDirectory(prefix="mig-") as tmp:
+            out = Path(tmp) / "mig.json"
+            cmd = [sys.executable, "-m", job_module, "--json-out", str(out)]
+            context.log.info(f"提交 Spark 清洗：{' '.join(cmd)}（cwd={DATA_MODEL}）")
+
+            # 不设 timeout：真实清洗作业能跑很久，掐断它只会留下半张表。
+            # 要限时应该在集群侧做（spark.task.maxFailures / k8s 的 activeDeadlineSeconds）。
+            proc = subprocess.run(cmd, cwd=str(DATA_MODEL), capture_output=True, text=True)
+
+            payload: dict = {}
+            if out.exists():
+                try:
+                    payload = json.loads(out.read_text(encoding="utf-8"))
+                except json.JSONDecodeError:
+                    # 作业写出了坏 JSON —— 当作没结果处理，下面会退到读 stderr。
+                    payload = {}
+
+            if proc.returncode != 0 or not payload.get("ok"):
+                raise Failure(
+                    description=(
+                        f"Spark 清洗失败（退出码 {proc.returncode}，阶段 {payload.get('stage', '未知')}）："
+                        f"{payload.get('error') or (proc.stderr or '')[-1200:]}"
+                    )
+                )
+
+        meta = {
+            "table": payload.get("table", ""),
+            "raw_rows": payload.get("raw_rows"),
+            "cleaned_rows": payload.get("cleaned_rows"),
+            "rows_written": payload.get("rows_written"),
+            "elapsed_ms": payload.get("elapsed_ms"),
+        }
+        # 作业各自可能多报一项：去重作业报 `deduped`，join 作业报 `tickets`。
+        # 这里是「有就带上」而不是写死字段 —— 写死会让加第三种作业时改这里，
+        # 而改编排层是成本最高的一种改法。
+        for optional in ("deduped", "tickets"):
+            if payload.get(optional) is not None:
+                meta[optional] = payload[optional]
+        context.add_output_metadata(meta)
+        # 日志不再写「去重」：这个词只对第一个作业成立，join 作业是「持平」。
+        # 描述动作会随着作业种类越写越歪，描述数字不会。
+        context.log.info(
+            f"Spark 清洗完成：raw {meta['raw_rows']} 行 → {meta['table']} "
+            f"{meta['rows_written']} 行，耗时 {meta['elapsed_ms']} ms"
+        )
+        # 返回 `rows_written` 而不只是 True：下游（如果真的接了下游）要靠它判断
+        # 「这次到底有没有东西可读」，而没有这个字段时缺省会被当成 False —— 静默跳过。
+        return {"skipped": False, "contract": contract, **meta}
+
+    return _mig
+
+
+# ------------------------------------------------------- flex 业务线（镜像 → 当前态）
+
+# 业务库镜像在 sources/mirror/ 下，不在 sources/*.yaml 顶层，也不走契约门禁：
+# 源表 DDL 就是结构契约。所以这里显式建两个镜像 asset + 一个 Spark 当前态 asset。
+#
+# 和 seed 源的区别：
+#   · raw_mirror_* 是「增量镜像」，保留 modify_time 版本；
+#   · mig_flex_order_current 是 Spark 取的当前态（每个 id 最新、is_delete=0）；
+#   · 不参与 CONTRACTS/bronze，因为业务库表没有 doc_asset/ticket_event 契约。
+def _make_flex_mirror_asset(source_id: str):
+    @asset(name=f"raw_mirror_{source_id}", group_name="raw", compute_kind="python",
+           retry_policy=RETRY_POLICY)
+    def _mirror(context: AssetExecutionContext) -> dict:
+        try:
+            result = mirror_run.sync(source_id)
+        except Exception as e:  # noqa: BLE001 - 源库/湖仓/PG 任何失败都必须红
+            raise Failure(description=f"镜像同步失败（{source_id}）：{type(e).__name__}: {e}") from e
+        context.add_output_metadata(
+            {
+                "rows_read": result.get("rows", 0),
+                "rows_landed": result.get("rows_landed", 0),
+                "rows_duplicated": result.get("rows_duplicated", 0),
+                "nessie_commit_hash": (result.get("commit") or "")[:16],
+                "tag": result.get("tag") or "",
+                "cursor": result.get("cursor") or "",
+            }
+        )
+        context.log.info(
+            f"镜像完成：{source_id} 读 {result.get('rows', 0)} 行，"
+            f"落 {result.get('rows_landed', 0)} 行，重复 {result.get('rows_duplicated', 0)} 行"
+        )
+        return result
+
+    return _mirror
+
+
+FLEX_MIRROR_ASSETS = {
+    sid: _make_flex_mirror_asset(sid) for sid in ("flex_order", "flex_order_renew")
+}
+
+
+@asset(
+    name="mig_flex_order_current",
+    group_name="mig",
+    compute_kind="spark",
+    deps=[AssetKey("raw_mirror_flex_order"), AssetKey("raw_mirror_flex_order_renew")],
+    retry_policy=RETRY_POLICY,
+)
+def flex_order_current(context: AssetExecutionContext) -> dict:
+    """SQLMesh Spark gateway：raw 镜像 → mig 当前态（两张表一次跑完）。
+
+    flex 已从独立 Spark 作业迁到 SQLMesh 模型；这里只负责在 raw 镜像落完后
+    触发 prod plan + restate，实际计算由 spark gateway 执行。
+    """
+    env = os.environ.copy()
+    spark_cache = Path(
+        env.get("CONTEXTA_SPARK_CACHE", str(Path.home() / ".cache" / "contexta-spark"))
+    )
+    hosts = spark_cache / "hosts"
+    if hosts.exists() and not _in_container():
+        # -Djdk.net.hosts.file 会**替换**整个解析表，JVM 自己的 getLocalHost() 也要查它。
+        # /spark-cache 只读、且里面没有容器主机名，直接指过去会让 JVM 一启动就退出
+        # （JAVA_GATEWAY_EXITED）。所以合并本机主机名后写到可写的临时文件再传。
+        entries = hosts.read_text()
+        me = socket.gethostname()
+        if me and me not in entries.split():
+            entries = f"127.0.0.1 {me}\n" + entries
+        merged_hosts = Path(tempfile.gettempdir()) / "contexta-hosts"
+        merged_hosts.write_text(entries)
+        env["JAVA_TOOL_OPTIONS"] = (
+            f"-Djdk.net.hosts.file={merged_hosts} " + env.get("JAVA_TOOL_OPTIONS", "")
+        ).strip()
+    base = [
+        sys.executable,
+        str(TRANSFORMS / "sqlmesh_patched.py"),
+        "-p",
+        str(TRANSFORMS),
+        "--log-file-dir",
+        os.environ.get("CONTEXTA_SQLMESH_LOG_DIR", "/tmp/sqlmesh-logs"),
+        "plan",
+        "prod",
+        "--auto-apply",
+        "--no-prompts",
+    ]
+    commands = [
+        base,
+        base
+        + [
+            "--restate-model",
+            "mig.flex_order_current",
+            "--restate-model",
+            "mig.flex_order_renew_current",
+        ],
+    ]
+    for cmd in commands:
+        context.log.info(f"触发 SQLMesh flex：{' '.join(cmd)}")
+        proc = subprocess.run(
+            cmd, cwd=str(TRANSFORMS), capture_output=True, text=True, env=env
+        )
+        if proc.returncode != 0:
+            raise Failure(
+                description=(
+                    f"SQLMesh flex 失败（退出码 {proc.returncode}）："
+                    f"stdout={(proc.stdout or '')[-1200:]} "
+                    f"stderr={(proc.stderr or '')[-1200:]}"
+                )
+            )
+    context.add_output_metadata({"ok": True, "mode": "sqlmesh-spark"})
+    return {"ok": True}
+
+
+FLEX_ASSETS = [*FLEX_MIRROR_ASSETS.values(), flex_order_current]
+
+
 # ------------------------------------------------------------------------ 装配
 
 _SOURCES_BY_CONTRACT = _contract_sources()
@@ -714,6 +957,25 @@ PARSE_ASSETS = {
 CHUNK_ASSETS = {
     contract: _make_chunk_asset(contract, f"parse_{contract}", CONTRACTS[contract]["chunks"])
     for contract in PARSE_ASSETS
+}
+
+# Spark 清洗**不在** raw → bronze → silver 这条主链上，它是另一条分支：
+# 同样从 raw 读，写 schema 上分开的 mig 层，再由 SQLMesh EXTERNAL 读走。
+# 所以它的上游接 bronze —— 借的是「这一批 raw 已经收敛」这个信号，不是 bronze 的数据。
+# （mig 作业自己从 raw 读，见 mig/clean_doc_asset.py。）
+#
+# 契约对不上就当场报错，**不静默过滤**：MIG_JOBS 里写了一个没有源的契约，
+# 症状会是「作业从来没被调度过」，而它看起来和「这周没有新数据」一模一样。
+_unknown_mig_contracts = set(MIG_JOBS) - set(_SOURCES_BY_CONTRACT)
+if _unknown_mig_contracts:
+    raise RuntimeError(
+        f"MIG_JOBS 里的契约没有对应源：{sorted(_unknown_mig_contracts)}；"
+        f"已知契约：{sorted(_SOURCES_BY_CONTRACT)}。"
+        "加作业顺序见 MIG_JOBS 上方注释（三处都要改）。"
+    )
+MIG_ASSETS = {
+    contract: _make_mig_asset(contract, job_module, f"bronze_{contract}")
+    for contract, job_module in MIG_JOBS.items()
 }
 
 
@@ -827,6 +1089,8 @@ _ALL = [
     *SILVER_ASSETS.values(),
     *PARSE_ASSETS.values(),
     *CHUNK_ASSETS.values(),
+    *MIG_ASSETS.values(),
+    *FLEX_ASSETS,
     *([INDEX_ASSET] if INDEX_ASSET else []),
 ]
 

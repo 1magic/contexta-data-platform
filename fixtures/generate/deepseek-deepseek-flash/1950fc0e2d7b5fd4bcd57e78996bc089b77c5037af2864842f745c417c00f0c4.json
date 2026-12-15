@@ -1,0 +1,9 @@
+{
+  "input_head": "只依据下面标注编号的材料回答问题。\n每句结论后面必须跟 [编号]；材料里没有的内容，回答「材料中没有」。\n\n[1] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n## E-1042 重复扣款\n[2] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n错误码 E-1042 表示重复扣款：同一笔业务单号在 24 小时内被扣了两次以上。处置方式是核对渠道流水后按原路退回，不要走人工补单，补单会变成第三次扣款。\n[3] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n判定依据是 `biz_no` 相同而 `channel_txn_id` 不同。若两个字段都不同，属于 E-1043 并发扣款，处置路径不同，不要套用本条的退回流程。\n[4] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n排查顺序：先看网络抖动（`ping` 对端并查 ARP 表），再看对端是否限流（返回头里 `X-RateLimit-Remaining` 为 0 即限流），最后核对对端是否异步返回了成功。不要按 E-1042 的方式退回，会退成双份。\n[5] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n## E-2201 余额不足与冻结\n[6] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n## 退款失败的处置\n[7] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n原路退回失败（渠道返回账户已注销、超过退回期限）时，转人工打款。人工打款必须走对公账户，不能用个人账户代付，也不要用红包或代金券替代，那会造成财务对不平。\n[8] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n## 回滚要退几件\n[9] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n回滚不是只退代码。一个完整的回滚要退三件：**服务版本**、**索引批次**、**数据版本**。只退服务版本而索引还在用新批次，会出现「代码是旧的、检索结果来自新索引」的错配；只退索引不退数据，则索引指向的文档在数据层已经不存在。\n[10] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n单次批量退款超过 20 笔，无论总金额多少，都要二级审批。批量操作的风险不在金额而在笔数：20 笔里错 1 笔很难被发现，而金额小的时候人不会逐笔检查。\n\n问题：大批 E-1042 需要退款，金额上万，走什么流程\n回答：",
+  "key": "1950fc0e2d7b5fd4bcd57e78996bc089b77c5037af2864842f745c417c00f0c4",
+  "kind": "generate",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "text": "材料中没有关于「大批 E-1042 需要退款、金额上万」应走什么流程的完整规定。\n\n可依据的材料内容：E-1042 表示重复扣款，处置方式是核对渠道流水后按原路退回，不要走人工补单 [2]；判定依据是 `biz_no` 相同而 `channel_txn_id` 不同 [3]。另外，单次批量退款超过 20 笔，无论总金额多少，都要二级审批 [10]。\n\n但材料中没有说明 E-1042 批量退款在金额上万时的具体审批流程，也没有将「金额上万」作为独立审批条件的表述，因此该问题的完整流程「材料中没有」。"
+  }
+}

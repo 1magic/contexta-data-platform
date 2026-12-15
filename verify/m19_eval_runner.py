@@ -42,6 +42,13 @@ for p in (str(PLATFORM), str(CTX / "data-model")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+# 默认不碰外网：生成 mock、判定关掉、embedding 走夹具。
+# 它验的是**机制**（三路评测、拒答对照、台账结构），不是答案好不好，真模型只会让断言依赖「模型今天心情」。
+# 想验真模型路径：`CONTEXTA_VERIFY_REAL_LLM=1 make verify-xxx`。
+from _env import harden  # noqa: E402
+
+harden()
+
 from serve import evaluate as ev  # noqa: E402
 from serve import lexical_index as lx  # noqa: E402
 
@@ -183,7 +190,8 @@ def main() -> int:
         reports = {}
         for mode in ("lexical", "vector", "hybrid"):
             try:
-                reports[mode] = ev.run(mode=mode, top_k=5, label=mode)
+                # 不传 top_k：口径由 golden 的 scoring.top_k 决定（2026-12-09 起是 10）
+                reports[mode] = ev.run(mode=mode, label=mode)
             except Exception as e:  # noqa: BLE001
                 check(f"{mode} 模式跑得完", False, f"{type(e).__name__}: {e}")
                 return 4
@@ -230,12 +238,32 @@ def main() -> int:
 
         print("\n⑥ 拒答能力：门槛的直接证据（结构断言，不是模型好坏）")
         lex_ref = reports["lexical"]["metrics"]["refusal_accuracy"]
-        vec_ref = reports["vector"]["metrics"]["refusal_accuracy"]
         hyb_ref = reports["hybrid"]["metrics"]["refusal_accuracy"]
         print(
-            f"        词法 {lex_ref:.0%} ｜ 向量 {vec_ref:.0%} ｜ 融合 {hyb_ref:.0%}"
+            f"        词法 {lex_ref:.0%} ｜ 融合 {hyb_ref:.0%}"
             f"（{reports['hybrid']['by_kind'].get('no_answer', {}).get('n', 0)} 条无答案题）"
         )
+        # ⚠️ 2026-12-09 加：下面这一组必须在**关掉生成侧判定**的前提下跑。
+        #
+        # 判定器接上之后，它会独立地把无答案题拒掉。于是「开门槛 vs 关门槛」
+        # 两组都变成 1.0 —— 拉不开不是因为门槛失效，是因为**另一个机制在兜底**。
+        # 而这条断言的原意是「门槛是不是拒答能力的来源」，那就得让门槛单独上场，
+        # 否则测出来是合力，红的时候也说不清是谁坏了。
+        #
+        # 关的方式：摘掉环境变量（`judge.provider_name()` 每次调用都读它），
+        # 退出时原样放回 —— 包括「原本就没有这个变量」的情况。
+        _judge_env = os.environ.pop("CONTEXTA_JUDGE_PROVIDER", None)
+        try:
+            vec_ref = ev.run(mode="vector", label="vector@gate")["metrics"]["refusal_accuracy"]
+            vec_no_gate = ev.run(
+                mode="vector", label="vector@no-gate",
+                fusion_kwargs={"cutoffs": {"vector": -1.0}},
+            )["metrics"]["refusal_accuracy"]
+        finally:
+            if _judge_env is not None:
+                os.environ["CONTEXTA_JUDGE_PROVIDER"] = _judge_env
+        print(f"        向量 开门槛 {vec_ref:.0%} / 关门槛 {vec_no_gate:.0%}"
+              f"（判定已关，只测门槛）")
         # 这一组在 2026-12-08 改过判据，原因必须写清楚，否则以后看的人会以为
         # 是「为了让红变绿把方向反过来了」。
         #
@@ -252,15 +280,25 @@ def main() -> int:
         # 融合后有了结果，于是不拒答。**hybrid 拒得更少，不是它更差，
         # 是它多了一路愿意说话。**
         #
+        # ── 2026-12-08 晚：那句「多了一路愿意说话」被当成缺陷修掉了 ──────────
+        # 上面这段话当时是对的，但它描述的机制本身有问题：`fusion.fuse()` 的门槛是
+        # **OR 语义**（任一路过线就保留），于是「两路都答不上来」才拒答 ——
+        # 而向量路永远有话说，hybrid 的拒答率就被它一个人决定。
+        # 实测：8 条无答案题里 7 条仍被作答，融合拒答 12.5%，**低于词法单路 37.5%**。
+        #
+        # 修法是给融合加一道统一表态（`rag._hybrid_verdict`）：
+        # **向量过线 OR 词法精确档（ident/whole）** 才算「语料里有答案」。
+        # 宽档 term 单独命中不算证据 —— 实测 33 条有答案题里，term 档有答案的
+        # 13 条向量路全部同时过线，所以「不认宽档」的误伤是 0。
+        # 修完 hybrid 拒答 37.5%，与词法打平，有答案误拒 0/33。
+        #
+        # **这条断言因此从「记录一个已知缺陷」变成「守住一个已修的能力」。**
+        # 它现在守着的是：融合不能把词法的拒绝能力弄丢。改动 `_hybrid_verdict`
+        # 或者调门槛时，这条会第一个红。
+        #
         # 所以现在断的是**门槛本身有效**，而不是「哪条路更好」：
         # 同一路，开门槛 vs 关门槛，拒答准确率必须拉开差距。
         # 这样断在「机制」上，将来权重/默认模式怎么改都不会误伤。
-        no_gate = ev.run(
-            mode="vector", label="vector@no-gate",
-            fusion_kwargs={"cutoffs": {"vector": -1.0}},
-        )
-        vec_no_gate = no_gate["metrics"]["refusal_accuracy"]
-        print(f"        向量关掉门槛后 {vec_no_gate:.0%}（同一路，只动门槛）")
         check(
             "门槛是拒答能力的来源：向量路开门槛 vs 关门槛，拒答准确率必须拉开差距",
             vec_ref is not None and vec_no_gate is not None and vec_ref > vec_no_gate,
@@ -303,13 +341,20 @@ def main() -> int:
         # 连接出块即关，把 conn 泄漏到外面用就是 "the connection is closed"
         with lx.pg_conn() as conn:
             row = conn.execute(
-                "SELECT golden_set_size, passed, metrics FROM ops.eval_report WHERE eval_report_id = %s",
+                "SELECT golden_set_size, passed, metrics, index_release FROM ops.eval_report "
+                "WHERE eval_report_id = %s",
                 ("eval_verify_m19",),
             ).fetchone()
             check("报告真的在库里", row is not None)
             if row:
-                check("metrics 是 JSON 且含三个已算出的指标",
-                      isinstance(row[2], dict) and "top_k_hit_rate" in row[2], str(row[2])[:120])
+                # 断言跟着 schema 走，不写死指标个数 —— 写死「三个」的那天，
+                # 加第四个指标会让这条红在「名字过时」上，而它本该验的是
+                # 「算出来的指标真的落库了」。
+                want = [k for k in ("top_k_hit_rate", "citation_accuracy",
+                                    "refusal_accuracy", "false_refusal_rate")]
+                check(f"metrics 是 JSON 且含已算出的指标（{len(want)} 个）",
+                      isinstance(row[2], dict) and all(k in row[2] for k in want),
+                      str(row[2])[:160])
 
             # 真能当 manifest 的评测证据用（B15 那条校验）
             try:
@@ -317,6 +362,30 @@ def main() -> int:
                 check("release.check_eval_evidence() 认这份报告", True)
             except rel.ManifestRefused as e:
                 check("release.check_eval_evidence() 认这份报告", False,
+                      f"{e.reason}: {e.detail}")
+
+            # ── 0022：报告必须记住它评的是**哪一个索引批次** ──────────────
+            #
+            # 断言的是「publish 真的写了」，不是「列存在」——
+            # 列存在是迁移的事，写不写是代码的事，**两者会分叉**，
+            # 而分叉的表现是：列一直在、永远 NULL、没人发现。
+            # 加这一列之前，`checklist` 判「评测证据 ✓」而报告压根不知道评的哪批。
+            cur_ready = lx.ready_index(conn)
+            if row:
+                check(
+                    f"publish 写入了 index_release（{row[3]}）",
+                    row[3] is not None and row[3] == cur_ready,
+                    f"报告记 {row[3]!r}，当前 ready {cur_ready!r}",
+                )
+            # 而且它得能过**带批次**的那道校验 —— 不带参数调用走的是兼容路径，
+            # 只验「存在/passed/规模」；真实发布走的是带参数的那条。
+            try:
+                ev2 = rel.check_eval_evidence(conn, "eval_verify_m19", cur_ready)
+                check("带批次校验也认这份报告（发布时走的就是这条）",
+                      ev2.get("index_release") == cur_ready,
+                      str(ev2.get("index_release")))
+            except rel.ManifestRefused as e:
+                check("带批次校验也认这份报告（发布时走的就是这条）", False,
                       f"{e.reason}: {e.detail}")
 
         with lx.pg_conn() as conn:

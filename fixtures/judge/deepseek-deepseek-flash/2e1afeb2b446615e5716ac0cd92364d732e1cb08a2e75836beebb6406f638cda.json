@@ -1,0 +1,10 @@
+{
+  "input_head": "判断下面的材料能否回答用户的问题。\n\n材料：\n[1] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n## 步骤二：提升从库\n[2] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n用 `pg_ctl promote -D /var/lib/pgsql/data` 提升。提升后从库变成主库，但**旧主库不会自动降级**，它会继续认为自己是主库。这是最危险的状态，因为两个主库都接受写入会产生分叉。\n[3] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n## 不该升级的情况\n[4] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n用户侧的操作咨询、已经定位且正在按手册执行的处置、计划内的变更窗口内的已知告警，这三类不需要升级。升级的定义是「需要另一个人的判断」，不是「这事比较麻烦」。\n[5] s3://contexta-landing/seed_s3_apac/handbook/03-certificate-rotation.md\n## 步骤三：切换主证书\n[6] s3://contexta-landing/seed_s3_apac/handbook/03-certificate-rotation.md\n并行期结束后，把新证书提升为 `primary`，旧证书降为 `additional`。这一步会让所有新建连接使用新证书，存量连接不受影响。\n[7] s3://contexta-landing/seed_s3_apac/handbook/04-rate-limit-policy.md\n## 调整配额的正确方式\n[8] s3://contexta-landing/seed_s3_apac/handbook/04-rate-limit-policy.md\n调整租户配额走 `tenantctl quota set --tenant <id> --qps <n>`，立刻生效且不需要重启。但不要用它临时救火：配额是合同的一部分，临时放开要在 24 小时内回滚，否则下个月的账单会和客户预期不一致。\n[9] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n## 步骤三：隔离旧主库\n[10] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n提升之后第一件事是 `iptables -A INPUT -s <old_primary> -j DROP` 或直接关机，把旧主库从网络隔离出来。这一步必须在任何其他操作之前完成，顺序反了就可能产生双写。\n\n问题：Kubernetes 集群升级步骤\n\n只输出 JSON，不要任何解释：{\"answerable\": true 或 false, \"reason\": \"一句话理由\"}\n\n判 true 当且仅当满足下面**任一**条：\n（一）材料中**明确包含**回答该问题所需的信息；\n（二）材料中的几项事实**组合起来**足以推出答案（例如问题问「这种情况该不该升级」，而材料分别写明了「哪些情形要升级」和「当前属于哪种情形」）。\n\n如果材料只是话题相关、但缺少问题问的那个具体信息（比如问「多久」但材料没给任何时间），判 false。",
+  "key": "2e1afeb2b446615e5716ac0cd92364d732e1cb08a2e75836beebb6406f638cda",
+  "kind": "judge",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "answerable": false,
+    "reason": "材料只涉及数据库故障转移、证书轮换、限流配额和升级值班，完全没有 Kubernetes 集群升级步骤的信息。"
+  }
+}

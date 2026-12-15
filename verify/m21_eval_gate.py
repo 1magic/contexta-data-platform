@@ -32,6 +32,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -40,6 +41,13 @@ CTX = PLATFORM.parent
 for p in (str(PLATFORM), str(CTX / "data-model")):
     if p not in sys.path:
         sys.path.insert(0, p)
+
+# 默认不碰外网：生成 mock、判定关掉、embedding 走夹具。
+# 它验的是**门禁的比较逻辑**，指标是构造出来的，真模型只会让断言依赖「模型今天心情」。
+# 想验真模型路径：`CONTEXTA_VERIFY_REAL_LLM=1 make verify-xxx`。
+from _env import harden  # noqa: E402
+
+harden()
 
 import psycopg  # noqa: E402
 
@@ -67,6 +75,11 @@ CFG = {
         "top_k_hit_rate": {"max_drop": 0.05, "min_value": 0.70},
         "citation_accuracy": {"max_drop": 0.05, "min_value": 0.90},
         "refusal_accuracy": {"max_drop": 0.05, "min_value": 0.80},
+        # 越低越好的指标用另一套字段名（max_rise / max_value）。
+        # 这里**必须**跟真实配置同构 —— `_limits()` 缺字段是抛的，
+        # 所以夹具少一个指标就会让整组断言炸在「配置不全」上，
+        # 而不是炸在它本来要验的东西上。
+        "false_refusal_rate": {"max_rise": 0.05, "max_value": 0.20},
     }
 }
 
@@ -209,8 +222,18 @@ def main() -> int:
     # ── ④ 阈值真的在起作用（不是写死在代码里）────────────────────────
     print("\n④ 同一份数据，只改阈值，结论必须翻转")
     same_now = mk({"top_k_hit_rate": 0.83, "citation_accuracy": 0.98, "refusal_accuracy": 0.95})
-    strict = {"metrics": {k: {"max_drop": 0.01, "min_value": 0.70} for k in eg.GATED_METRICS}}
-    loose = {"metrics": {k: {"max_drop": 0.20, "min_value": 0.10} for k in eg.GATED_METRICS}}
+    # 阈值夹具必须**跟真实配置同构**：字段名跟着指标方向走。原来是「一套字段
+    # 套所有指标」，加进 false_refusal_rate（越低越好）之后那样写会缺字段，
+    # 而 `_limits()` 现在是抛的 —— 这正是要的：夹具和真配置不同构时，
+    # 该炸在「夹具写错了」，而不是静默用默认值把断言测成别的东西。
+    strict = {"metrics": {
+        k: ({"max_drop": 0.01, "min_value": 0.70} if eg.HIGHER_IS_BETTER[k]
+            else {"max_rise": 0.01, "max_value": 0.90})
+        for k in eg.GATED_METRICS}}
+    loose = {"metrics": {
+        k: ({"max_drop": 0.20, "min_value": 0.10} if eg.HIGHER_IS_BETTER[k]
+            else {"max_rise": 0.20, "max_value": 1.00})
+        for k in eg.GATED_METRICS}}
     check("严阈值（允许跌 1pt）→ fail", eg.compare(same_now, base, strict)["verdict"] == "fail")
     check("宽阈值（允许跌 20pt）→ pass", eg.compare(same_now, base, loose)["verdict"] == "pass")
     check("**同一份数据两种结论** —— 说明门禁读的是配置，不是一个写死的数",
@@ -223,9 +246,10 @@ def main() -> int:
     check("映射表是 pass→0 / fail→1 / insufficient_evidence→3",
           codes["pass"] == 0 and codes["fail"] == 1 and codes["insufficient_evidence"] == 3)
     # 真跑一次 CLI 看 insufficient_evidence 那条走的是 3
+    # **不能传 --top-k**：口径由 golden 的 scoring.top_k 决定（2026-12-09 起是 10），
+    # 传 5 会撞上「冲突即抛」，退出码变成 4，于是这条断言测的不再是「基线不存在」。
     r2 = subprocess.run(
-        [sys.executable, "-m", "serve.eval_gate", "--top-k", "5",
-         "--baseline-id", "__nonexistent__"],
+        [sys.executable, "-m", "serve.eval_gate", "--baseline-id", "__nonexistent__"],
         cwd=str(PLATFORM), capture_output=True, text=True, timeout=300,
     )
     check("指定一个不存在的基线 → 退出码 3（不是 0，也不是 1）",
@@ -250,7 +274,8 @@ def main() -> int:
 
     # ── ⑦ 端到端：真跑 → 落库 → 取基线 → 给结论 ──────────────────────
     print("\n⑦ 端到端：真评测落库后，门禁能不能拿它当基线")
-    report = ev.run(None, mode="hybrid", top_k=5, label="gate_e2e")
+    # 不传 top_k：口径由 golden 的 scoring.top_k 决定（2026-12-09 起是 10）。
+    report = ev.run(None, mode="hybrid", label="gate_e2e")
     published = ev.publish(report, eval_report_id="eval_verify_m21", passed=True)
     check(f"报告落库（golden_set_size={published['golden_set_size']}）",
           published["eval_report_id"] == "eval_verify_m21")
@@ -294,20 +319,92 @@ def main() -> int:
     check("所以真跑门禁的结论是 pass / fail（真的比过），不是 insufficient_evidence",
           real_out["verdict"] in ("pass", "fail"),
           f"{real_out['verdict']} / {real_out.get('reason')}")
-    check("每条指标都真的判了（没有一条挂在 insufficient_evidence 上）",
-          all(r["status"] != "insufficient_evidence" for r in real_out["metrics"].values()),
-          json_dumps(real_out["metrics"]))
+    # 「每条指标都判了」改成「**核心指标**都判了」。
+    # 原来那条要求所有指标都不是 insufficient_evidence，它靠的是「库里最近一份
+    # 基线报告刚好有全部四个指标」—— 而 false_refusal_rate 是新加的（2026-12-09），
+    # 只要库里最上面那份报告产在它之前，这条就会红。红的原因不是门禁坏了，
+    # 是「新指标第一次上线时基线里必然没有它」，属于一次性的历史状态。
+    # 断言绑到核心指标上，测的才是「结论成不成立」，而不是「库里有几份报告」。
+    core_missing = [n for n in eg.REQUIRED_FOR_VERDICT
+                    if real_out["metrics"].get(n, {}).get("status") == "insufficient_evidence"]
+    check("核心指标都真的判了（新指标首次上线时基线里还没有它，允许它挂一轮）",
+          not core_missing, f"缺 {core_missing} / {json_dumps(real_out['metrics'])}")
 
     # 补一条正面证据：**给够了标注**，同一个门禁就该真能下结论。
     # 用构造数据而不是造标注集 —— 造标注要人看原文，而这里要验的是门禁的分支选择。
+    # 构造值必须**跟着门槛走**，不能写死 —— 门槛从 0.75 抬到 0.95 那天，
+    # 写死的 0.88 就从「高于下限、只是小跌」变成了「跌破下限」，
+    # 于是这条断言红在「测试数据过期」，而不是「门禁坏了」。
+    # 和 m30 那条写死 0.30 的门槛测试是同一个坑（2026-12-09 一起踩的）。
+    floor = float(real_cfg["metrics"]["top_k_hit_rate"]["min_value"])
+    hi = min(0.99, floor + 0.03)      # 高于下限 3 个点
+    was = min(0.99, hi + 0.01)        # 基线再高 1 个点 → 跌 1pt，在 max_drop 0.05 内
     rich = eg.compare(
-        mk({"top_k_hit_rate": 0.88, "citation_accuracy": 0.97, "refusal_accuracy": 0.95}),
+        mk({"top_k_hit_rate": hi, "citation_accuracy": 0.97, "refusal_accuracy": 0.95}),
         {"eval_report_id": "b_rich",
-         "metrics": {"top_k_hit_rate": 0.90, "citation_accuracy": 0.98, "refusal_accuracy": 0.95}},
+         "metrics": {"top_k_hit_rate": was, "citation_accuracy": 0.98, "refusal_accuracy": 0.95}},
         real_cfg,
     )
     check("核心指标有值时，同样的门禁会给出 pass/fail（证明上面那条不是永远 insufficient）",
           rich["verdict"] == "pass", json_dumps(rich))
+
+    # ── ⑧ 指标方向：越低越好的指标必须真的能判（2026-12-09）────────────
+    print("\n⑧ 指标方向：误拒率是「越低越好」，比较逻辑必须认得出方向")
+    # 为什么这一节必须存在：`HIGHER_IS_BETTER` 这张表 2026-12-09 之前被定义了
+    # 但**没有任何代码读它** —— 比较逻辑里写死 `drop = was - now`。
+    # 也就是说「登记一个方向」和「让方向生效」当时是两件事，只做完了前者。
+    # 加 false_refusal_rate 时才暴露。这一节钉的就是「表被读了」。
+    fr_base = {"eval_report_id": "b_fr", "metrics": {
+        "top_k_hit_rate": 1.0, "citation_accuracy": 0.94,
+        "refusal_accuracy": 1.0, "false_refusal_rate": 0.06}}
+    up = eg.compare(
+        mk({"top_k_hit_rate": 1.0, "citation_accuracy": 0.94,
+            "refusal_accuracy": 1.0, "false_refusal_rate": 0.13}), fr_base, real_cfg)
+    check("误拒率涨（6% → 13%）→ fail", up["verdict"] == "fail", json_dumps(up))
+    check("失败理由说的是「涨」不是「跌」（方向没写反）",
+          any("涨" in f for f in up["failures"]), str(up["failures"]))
+    down = eg.compare(
+        mk({"top_k_hit_rate": 1.0, "citation_accuracy": 0.94,
+            "refusal_accuracy": 1.0, "false_refusal_rate": 0.0}), fr_base, real_cfg)
+    check("误拒率降（6% → 0）→ pass（下降不是恶化）",
+          down["verdict"] == "pass", json_dumps(down))
+    check("render 给它标 ↓（不标的话人会当它越高越好，对着 6% 想「才 6 个点」）",
+          "false_refusal_rate ↓" in eg.render(up))
+
+    # 首次发布分支也认方向 —— 两个分支各有一份比较逻辑，最容易只改一处。
+    first = eg.compare(
+        mk({"top_k_hit_rate": 1.0, "citation_accuracy": 0.94,
+            "refusal_accuracy": 1.0, "false_refusal_rate": 0.15}), None, real_cfg)
+    check("首次发布：误拒率超上限 → fail（同一套方向，另一个分支）",
+          first["verdict"] == "fail", json_dumps(first))
+
+    # 缺字段 → 抛。**不能静默默认**：max_rise 缺了取 0.0 是「一点都不许涨」（假红），
+    # max_value 缺了取 1.0 是「涨到 100% 都行」（假绿）—— 同一个缺失两种兜底。
+    try:
+        eg.compare(mk({"false_refusal_rate": 0.06}),
+                   {"eval_report_id": "x", "metrics": {"false_refusal_rate": 0.05}},
+                   {"metrics": {"false_refusal_rate": {"max_value": 0.1}}})
+        missing_ok = True
+    except eg.GateConfigError:
+        missing_ok = False
+    check("配置缺 max_rise → 抛 GateConfigError，不静默取默认值", not missing_ok)
+
+    # 反向字段 → load_config 报错。字段名就是方向，混着写读的人一定理解反。
+    import pathlib
+    import tempfile
+
+    rev = pathlib.Path(tempfile.mkdtemp()) / "rev.yaml"
+    rev.write_text(
+        "metrics:\n  false_refusal_rate:\n    max_drop: 0.05\n    min_value: 0.1\n",
+        encoding="utf-8",
+    )
+    try:
+        eg.load_config(rev)
+        rev_ok = True
+    except eg.GateConfigError:
+        rev_ok = False
+    check("给「越低越好」的指标写 max_drop/min_value → load_config 报错（字段名就是方向）",
+          not rev_ok)
 
     with lx.pg_conn() as conn:
         conn.execute("DELETE FROM ops.eval_report WHERE eval_report_id = 'eval_verify_m21'")

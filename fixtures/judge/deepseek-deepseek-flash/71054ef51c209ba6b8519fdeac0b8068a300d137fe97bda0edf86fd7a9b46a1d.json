@@ -1,0 +1,10 @@
+{
+  "input_head": "判断下面的材料能否回答用户的问题。\n\n材料：\n[1] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n## 退款失败的处置\n[2] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n原路退回失败（渠道返回账户已注销、超过退回期限）时，转人工打款。人工打款必须走对公账户，不能用个人账户代付，也不要用红包或代金券替代，那会造成财务对不平。\n[3] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n## 回滚要退几件\n[4] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n回滚不是只退代码。一个完整的回滚要退三件：**服务版本**、**索引批次**、**数据版本**。只退服务版本而索引还在用新批次，会出现「代码是旧的、检索结果来自新索引」的错配；只退索引不退数据，则索引指向的文档在数据层已经不存在。\n[5] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n# 退款与资金操作审批权限\n[6] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n资金操作的权限按金额分档，不分角色。同一个人在不同金额下有不同的权限，这是刻意的设计：角色制会让「某个人什么都能做」成为常态。\n[7] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n## 批量退款的额外限制\n[8] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n单次批量退款超过 20 笔，无论总金额多少，都要二级审批。批量操作的风险不在金额而在笔数：20 笔里错 1 笔很难被发现，而金额小的时候人不会逐笔检查。\n[9] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n## 审批记录保留\n[10] s3://contexta-landing/seed_s3_apac/handbook/10-message-backlog.md\n先清死信，再放量回放，最后才对账。顺序反了会对出假的差异：还没回放的消息在账上不存在，看起来像丢单，实际只是在队列里。\n\n问题：退款多久能到账\n\n只输出 JSON，不要任何解释：{\"answerable\": true 或 false, \"reason\": \"一句话理由\"}\n\n判 true 当且仅当满足下面**任一**条：\n（一）材料中**明确包含**回答该问题所需的信息；\n（二）材料中的几项事实**组合起来**足以推出答案（例如问题问「这种情况该不该升级」，而材料分别写明了「哪些情形要升级」和「当前属于哪种情形」）。\n\n如果材料只是话题相关、但缺少问题问的那个具体信息（比如问「多久」但材料没给任何时间），判 false。",
+  "key": "71054ef51c209ba6b8519fdeac0b8068a300d137fe97bda0edf86fd7a9b46a1d",
+  "kind": "judge",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "answerable": false,
+    "reason": "材料涉及退款审批权限、批量限制和失败处置，但未提及退款到账所需的时间。"
+  }
+}

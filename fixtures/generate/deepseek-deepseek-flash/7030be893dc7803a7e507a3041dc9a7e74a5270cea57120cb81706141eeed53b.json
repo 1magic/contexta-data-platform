@@ -1,0 +1,9 @@
+{
+  "input_head": "只依据下面标注编号的材料回答问题。\n每句结论后面必须跟 [编号]；材料里没有的内容，回答「材料中没有」。\n\n[1] s3://contexta-landing/seed_s3_apac/handbook/10-message-backlog.md\n# 消息积压与回放\n[2] s3://contexta-landing/seed_s3_apac/handbook/10-message-backlog.md\n消息积压的处理有个反直觉的地方：先扩容往往让情况更糟，因为消费者扩容会增加对下游的压力，而积压的原因经常就在下游。\n[3] s3://contexta-landing/seed_s3_apac/handbook/10-message-backlog.md\n回放前必须确认三件事：生产端已经停止或限速、下游已经恢复、回放速率已经设定上限。缺第三项的回放会把刚恢复的下游再打垮一次。\n[4] s3://contexta-landing/seed_s3_apac/handbook/10-message-backlog.md\n## 回放速率\n[5] s3://contexta-landing/seed_s3_apac/handbook/10-message-backlog.md\n## 先判断积压类型\n[6] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n要。回滚本身是失败信号，不是常规操作。同一个月内同一服务回滚两次，要暂停该服务的发布权限直到复盘完成。\n[7] s3://contexta-landing/seed_s3_apac/handbook/02-gateway-restart.md\n网关重启期间，上游的异步消息会堆在 `gw-inbound` 队列。确认队列积压已停止增长后，用 `make replay QUEUE=gw-inbound BATCH=500` 回放。回放速率不要超过 500 条每秒，超过会把下游的限流打爆。\n[8] s3://contexta-landing/seed_s3_apac/handbook/02-gateway-restart.md\n## 常见误操作\n[9] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n## 回滚之后要不要复盘\n[10] s3://contexta-landing/seed_s3_apac/handbook/02-gateway-restart.md\n## 步骤五：回放积压消息\n\n问题：回放消息会不会把下游打垮\n回答：",
+  "key": "7030be893dc7803a7e507a3041dc9a7e74a5270cea57120cb81706141eeed53b",
+  "kind": "generate",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "text": "会。缺第三项（回放速率已设定上限）的回放会把刚恢复的下游再打垮一次 [3]；回放速率超过 500 条每秒会把下游的限流打爆 [7]。"
+  }
+}

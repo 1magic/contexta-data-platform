@@ -125,10 +125,14 @@ class RollbackRefused(Exception):
 
 
 def _ready(conn) -> str | None:
-    row = conn.execute(
-        "SELECT index_release_id FROM idx.index_release WHERE state = 'ready'"
-    ).fetchone()
-    return row[0] if row else None
+    """转手给 `lx.ready_index()`，见那里的说明。
+
+    这里保留一个同名薄壳，是因为 `rollback.py` 内部四处调用读起来要短；
+    但**实现只有一份** —— 原来这段 SQL 在这里，`evaluate.publish()` 又要问
+    「现在 ready 是哪批」好把它记进评测报告（迁移 0022），
+    两处各写一遍的话，体检说 A、报告记 B，而两个都不报错。
+    """
+    return lx.ready_index(conn)
 
 
 def _pointer_release(conn, env: str) -> tuple[str | None, dict | None]:

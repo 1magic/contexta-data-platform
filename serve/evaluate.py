@@ -79,8 +79,12 @@ for p in (str(PLATFORM), str(DATA_MODEL)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+from serve import fixture  # noqa: E402
+from serve import judge as jg  # noqa: E402
 from serve import lexical_index as lx  # noqa: E402
+from serve import llm  # noqa: E402
 from serve import rag  # noqa: E402
+from serve.embedding import get_embedder  # noqa: E402
 
 # 默认指 v1：v0 是「6 条、4 条未标注」的格式样本，它指向的语料是合成探针文档。
 # 真实语料（seeds/corpus/ 的 15 篇手册）落地后，v0 里的 question/evidence_ids
@@ -98,12 +102,13 @@ KINDS = ("error_code", "procedure", "policy", "multi_hop", "no_answer")
 # 现在仍然可跑（用来对比「同一批题上，切之前和切之后的数是不是同一个」）。
 SPLITS = ("full", "dev", "holdout")
 
-# 六个指标的位置。前三个现在填得出来，后三个等真模型 / 真实语料。
+# 指标的位置。前四个现在填得出来，后三个等真模型 / 真实语料。
 # **留空比编一个数好**：一个恒为 0 的延迟指标会让人以为「很快」。
 _METRIC_SCHEMA = {
     "top_k_hit_rate": None,      # ← 现在能算
     "citation_accuracy": None,   # ← 现在能算
     "refusal_accuracy": None,    # ← 现在能算
+    "false_refusal_rate": None,  # ← 现在能算（越低越好，2026-12-09 加）
     "p95_latency_ms": None,      # 等真实模型
     "cost_per_1k_queries": None,  # 等真实模型
     "coverage_rate": None,       # 等真实语料
@@ -146,6 +151,10 @@ class CaseOutcome:
     refused: bool = False
     elapsed_ms: float = 0.0
     note: str = ""
+    # 答案是谁生成的（`mock` / `deepseek`）。逐条记而不是全局记一次，
+    # 是因为「同一份报告里混了两种 provider」必须看得出来 —— 那意味着
+    # 跑到一半配置变了，这份报告的 citation_accuracy 没有意义。
+    provider: str = ""
 
 
 # ------------------------------------------------------------------ 读与校验
@@ -293,12 +302,16 @@ def judge(case: Case, top_ids: list[str], refused: bool) -> str:
 def run(
     path: str | Path | None = None,
     mode: str = "hybrid",
-    top_k: int = 5,
+    top_k: int | None = None,
     label: str = "",
     split: str = "full",
     fusion_kwargs: dict | None = None,
 ) -> dict:
-    """跑完整评测，返回报告 dict。不落库（落库由 `publish()` 或 CLI 决定）。"""
+    """跑完整评测，返回报告 dict。不落库（落库由 `publish()` 或 CLI 决定）。
+
+    `top_k=None` = 用金标集里声明的 `scoring.top_k`（缺省 5）。
+    显式传一个和声明不同的值 → **抛**，不静默采用其中一个。
+    """
     if split == "holdout" and fusion_kwargs:
         # **这条是硬约束，不是提醒。** 「不拿 holdout 调参」写在任何地方都只是劝告，
         # 因为想调的人总能跑一遍、看一眼、再改回去 —— 而那一刻 holdout 已经
@@ -314,7 +327,30 @@ def run(
         )
     raw, cases = load(path)
     scoring = raw.get("scoring") or {}
-    top_k = int(scoring.get("top_k", top_k))
+    declared = scoring.get("top_k")
+    if declared is not None:
+        declared = int(declared)
+        if top_k is not None and int(top_k) != declared:
+            # ── 这一条是踩出来的（2026-12-09）──────────────────────────
+            # 原写法是 `top_k = int(scoring.get("top_k", top_k))`：**声明值无条件覆盖参数**。
+            # 于是 `make eval K=10` 安静地跑成了 K=5 —— 命令接受、日志不报、
+            # 报告的 label 还写着 `hybrid@10`。我拿它去验证「加大窗口能不能救回
+            # 被判掉的多跳题」，看到两次数字一模一样，差点得出「加大窗口没用」的
+            # 结论（实际是 top-10 能救回 2 条）。
+            #
+            # 「参数被接受但没生效」比「参数不支持」坏得多：后者当场报错，
+            # 前者产出一个看起来正常的结论，而这个结论是错的。
+            # 和坑 87/89/92 同一个模子 —— 所以这里的选择是**抛**，不是打日志。
+            raise DatasetRejected(
+                "top_k_conflict",
+                f"金标集声明了 scoring.top_k={declared}，而调用方要求 top_k={top_k}。"
+                "评测口径的 k 属于数据集的一部分（换 k 等于换了一把尺子），"
+                "要改请改 golden 里的 scoring.top_k，不要用参数覆盖。",
+            )
+        top_k = declared
+    elif top_k is None:
+        top_k = 5
+    top_k = int(top_k)
     cases = cases_for(raw, cases, split)
     if not cases:
         # 不抛异常是因为调用方可能是 `tune` 那种批量循环，抛了就要每处 try。
@@ -346,6 +382,7 @@ def run(
                 cited_ids=[c.get("evidence_id", "") for c in d.get("citations") or []],
                 refused=bool(d.get("refused")),
                 elapsed_ms=float(d.get("elapsed_ms") or 0.0),
+                provider=str(d.get("provider") or ""),
             )
         )
 
@@ -385,6 +422,22 @@ def summarize(
             if hit_outs
             else None
         )
+        # ── 误拒率（坑 99，2026-12-09 加）────────────────────────────────
+        # 分母：**有答案且检索命中了**的题。分母这样选是全部意义所在 ——
+        #   没命中的题被拒是**对的**（证据确实没捞到），算进来就成了
+        #   「检索越差、误拒率越低」，方向反了。
+        #
+        # 为什么必须有这条：在这之前，「命中 + 被判定器拒掉」这个状态在报告里
+        # **不存在**。`refusal_accuracy` 的分母只有无答案题，`by_kind.ok` 只看
+        # verdict，于是 m-101 / m-102（证据捞到了、却判 false 拒答）在报告上
+        # 表现为「命中率 100% + 拒答准确率 100%」两个满分，而用户拿到的是
+        # 「答不出来」。**两个满分掩盖两次误拒**，而且这盏灯坏着的时候，
+        # 将来任何一次判定器变严都会静默发生。
+        metrics["false_refusal_rate"] = (
+            round(sum(1 for o in hit_outs if o.refused) / len(hit_outs), 4)
+            if hit_outs
+            else None
+        )
     if no_answer:
         metrics["refusal_accuracy"] = round(
             sum(1 for o in no_answer if o.verdict == "refused_ok") / len(no_answer), 4
@@ -394,15 +447,44 @@ def summarize(
     for o in outcomes:
         slot = by_kind.setdefault(o.case.kind, {"n": 0, "labeled": 0, "answered": 0, "ok": 0})
         slot["n"] += 1
+        # `answered` 从加进这个结构起就**没有任何地方自增**，所以它恒为 0 ——
+        # 一份「每类题都答了 0 条」的报告摆在人眼前，没人会去看它，
+        # 于是它也就永远错了。恒为 0 的字段和恒红的断言是同一类问题：
+        # 它看起来像有信息，实际一个比特都没有。
+        if not o.refused:
+            slot["answered"] += 1
         if o.case.labeled:
             slot["labeled"] += 1
-            if o.verdict in ("hit", "refused_ok"):
+            # 「命中」不等于「答对」：命中后被判定器拒掉，用户看到的是「答不出来」。
+            # 原来这里只判 `verdict in ("hit", "refused_ok")`，于是 by_kind 在
+            # m-101 / m-102 上显示 multi_hop 6/6 全对，而实际有两条一个引用都没给出去。
+            # **报告里不存在的状态，会被就近算进好的一格里** —— 坑 99 的另一半。
+            if o.verdict == "refused_ok" or (o.verdict == "hit" and not o.refused):
                 slot["ok"] += 1
+
+    # ── 生成侧 provider（2026-12-09 加）────────────────────────────────
+    # `citation_accuracy` 是**生成侧**的指标：mock 的答案由程序拼装，必然覆盖
+    # 全部证据，引用正确率天生接近满分；真模型只引用它实际用到的那几条。
+    # 同一个指标名在两种 provider 下不是同一个量，理由和 embedding_model /
+    # judge_name 完全一样（0017 / 0018 / 0019 是同一个坑挖了三次）。
+    #
+    # 被拒答的条目不会构造 provider（拒答在生成之前），所以它们的 provider 是空串；
+    # 只从非空的里面取，否则「全部拒答」会被记成一个叫 "" 的 provider。
+    providers = {llm.report_name(o.provider) for o in outcomes if o.provider}
+    if len(providers) > 1:
+        # 混跑**不能**记成其中一个：记成 "deepseek" 会让一份半 mock 的报告
+        # 冒充真模型基线，下次拿它比就会凭空「退步」或「进步」。
+        llm_name: str | None = "mixed:" + "+".join(sorted(providers))
+    elif providers:
+        llm_name = next(iter(providers))
+    else:
+        llm_name = None
 
     return {
         "label": label or f"{mode}@{top_k}",
         "mode": mode,
         "top_k": top_k,
+        "llm_name": llm_name,
         "source": source,
         # 切分必须进报告。否则「hybrid 41 条 0.697」和「hybrid 15 条 0.60」
         # 并排放在一起时，看不出分母不是同一批题 —— 而两张表的列头一模一样。
@@ -440,6 +522,30 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
     """
     labeled = sum(v["labeled"] for v in report["by_kind"].values())
     eid = eval_report_id or f"eval_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}_{report['label']}"
+    # **分数必须记住它是谁算的。** 换编码器之后，同一份金标集上的
+    # refusal_accuracy 不是同一个量（mock 的 37.5% 和 bge-m3 的 12.5% 不可比），
+    # 而 `eval_gate.baseline()` 拿最近一份 passed 报告当基线 —— 不记编码器的话，
+    # 换模型这件事会被报成「退步」。理由和回填口径见 migrations/0017。
+    try:
+        # 编码器名字在这里**要**带模式后缀（`bge-m3-siliconflow:replay`），
+        # 但 `embedder.name` 本身不能带 —— 它参与索引批次号计算，
+        # 带了会建出重复批次。两个用途，两个名字，见 serve/embedding.py 的 FixtureEmbedder。
+        emb_name: str | None = fixture.decorate(get_embedder().name)
+    except Exception:  # noqa: BLE001
+        # 取不到就写 NULL 而不是猜一个。这一列存在的意义就是「不猜」。
+        emb_name = None
+    # 判定开关同理（见 migrations/0018）：关着的时候 refusal 的上限就是检索层的
+    # 37.5%，开着是 100%。两种配置下的同一个指标名**不是同一个量**，
+    # 不记下来，门禁会把「额外保险没上班」报成「退步 62 个点」。
+    judge_name = jg.identity()
+    # 窗口大小同理（见 migrations/0019）：`top_k_hit_rate` 的定义里带着 k ——
+    # 「锚点在 top-k 里算命中」。k=5 和 k=10 实测是 81.8% 和 100.0%，
+    # 不是同一个量。不记下来，抬 k 的那天门禁会把「换了尺子」报成「涨了 18 点」。
+    top_k = report.get("top_k")
+    # 生成侧 provider 同理（见 migrations/0021）：`citation_accuracy` 是生成侧指标，
+    # mock 自己拼答案、必然覆盖全部证据，真模型只引用它用到的几条。
+    # **这一列不加，切真模型那天门禁会把「换了尺子」报成「引用准确率退步」。**
+    llm_name = report.get("llm_name")
     # 默认通过标准：三个指标都算得出来且 top-k 命中率非空。
     # **不设「必须 ≥ 某个数」—— 那个阈值要等有真实语料和真模型之后再定，
     # 现在拍一个数只会变成一个随缘的红绿灯。**
@@ -447,17 +553,37 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
         passed = report["metrics"]["top_k_hit_rate"] is not None and labeled > 0
 
     with lx.pg_conn() as conn:
+        # 这份分数评的是**哪一个索引批次**（迁移 0022）。
+        #
+        # 前四列记的都是「用什么量」（编码器 / 判据 / 窗口 / 生成侧），
+        # 这一列记的是「量的是什么」。失效方向相反：尺子没变，对象变了 ——
+        # 2026-12-09 就是拿 `d4d4dacd` 上跑出的分数，去给 `f8a5b425` 的版本作证，
+        # 而报告里没有任何一列看得出这件事。
+        #
+        # 在**同一个连接**里读 ready，不是另起一个 —— 体检（`rollback.state()`）
+        # 和发布（`release.collect_components()`）都走 `lx.ready_index()`，
+        # 三处必须是同一行。分两次读的话，中间被 `build()` 顶掉一批，
+        # 就变成「报告记的是 A、manifest 钉的是 B」，而那正是这一列要防的东西。
+        #
+        # 取不到（没有 ready 批次）就写 NULL，不猜 —— 那时候压根没有批次可评。
+        idx_release = lx.ready_index(conn)
         conn.execute(
             """
             INSERT INTO ops.eval_report
-                (eval_report_id, golden_set_size, metrics, passed, note, split)
-            VALUES (%s, %s, %s::jsonb, %s, %s, %s)
+                (eval_report_id, golden_set_size, metrics, passed, note, split,
+                 embedding_model, judge_name, top_k, llm_name, index_release)
+            VALUES (%s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (eval_report_id) DO UPDATE
                SET golden_set_size = EXCLUDED.golden_set_size,
                    metrics = EXCLUDED.metrics,
                    passed = EXCLUDED.passed,
                    note = EXCLUDED.note,
-                   split = EXCLUDED.split
+                   split = EXCLUDED.split,
+                   embedding_model = EXCLUDED.embedding_model,
+                   judge_name = EXCLUDED.judge_name,
+                   top_k = EXCLUDED.top_k,
+                   llm_name = EXCLUDED.llm_name,
+                   index_release = EXCLUDED.index_release
             """,
             (
                 eid,
@@ -466,6 +592,11 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
                 passed,
                 f"{report['label']} / {report['n_cases']} 条（已标注 {labeled}）",
                 report.get("split", "full"),
+                emb_name,
+                judge_name,
+                top_k,
+                llm_name,
+                idx_release,
             ),
         )
         conn.commit()
@@ -474,6 +605,10 @@ def publish(report: dict, eval_report_id: str | None = None, passed: bool | None
         "golden_set_size": labeled,
         "passed": passed,
         "split": report.get("split", "full"),
+        "embedding_model": emb_name,
+        "judge_name": judge_name,
+        "top_k": top_k,
+        "llm_name": llm_name,
     }
 
 
@@ -520,7 +655,12 @@ def main() -> int:  # pragma: no cover - CLI
     ap = argparse.ArgumentParser(description="评测 runner（C5）")
     ap.add_argument("--golden", default=None, help=f"评测集路径（默认 {DEFAULT_GOLDEN}）")
     ap.add_argument("--mode", default="hybrid", choices=("hybrid", "lexical", "vector"))
-    ap.add_argument("--top-k", type=int, default=5)
+    # **默认 None，不是 5。** 评测口径的 k 属于数据集，`scoring.top_k` 是唯一真源；
+    # 这里再写一个默认值，就等于给「声明值 vs 参数值」制造了一次无意义的冲突 ——
+    # 2026-12-09 把 golden 抬到 10 的那天，默认 5 让 `make eval` 当场抛
+    # top_k_conflict（这个抛是对的，错的是给它机会抛）。
+    ap.add_argument("--top-k", type=int, default=None,
+                    help="覆盖评测窗口；不给则用 golden 里的 scoring.top_k")
     ap.add_argument("--out", default=None, help="把报告写到这个路径（JSON）")
     ap.add_argument("--label", default=None, help="报告里的标签（默认用 mode，compare 时必用）")
     ap.add_argument("--publish", action="store_true", help="同时写进 ops.eval_report")
@@ -536,13 +676,17 @@ def main() -> int:  # pragma: no cover - CLI
                 reports[m] = run(args.golden, mode=m, top_k=args.top_k,
                                  label=f"{m}@{args.split}", split=args.split)
             print(f"切分 {args.split}：{reports['hybrid']['n_cases']} 条")
-            print(f"{'模式':10s} {'top-k 命中':>10s} {'引用正确':>10s} {'拒答准确':>10s}  未标注")
+            print(
+                f"{'模式':10s} {'top-k 命中':>10s} {'引用正确':>10s}"
+                f" {'拒答准确':>10s} {'误拒率':>8s}  未标注"
+            )
             for m, r in reports.items():
                 mt = r["metrics"]
                 fmt = lambda v: "—" if v is None else f"{v:.0%}"  # noqa: E731
                 print(
                     f"{m:10s} {fmt(mt['top_k_hit_rate']):>10s} {fmt(mt['citation_accuracy']):>10s}"
-                    f" {fmt(mt['refusal_accuracy']):>10s}  {r['n_unlabeled']}/{r['n_cases']}"
+                    f" {fmt(mt['refusal_accuracy']):>10s} {fmt(mt['false_refusal_rate']):>8s}"
+                    f"  {r['n_unlabeled']}/{r['n_cases']}"
                 )
             if args.out:
                 Path(args.out).write_text(

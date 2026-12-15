@@ -23,7 +23,10 @@ set -euo pipefail
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
 PLATFORM=$(cd "$SELF_DIR/.." && pwd)
 CTX=$(cd "$PLATFORM/.." && pwd)
-ENV_FILE="$PLATFORM/infra/.env"
+# 哪一份 env 文件由调用方指定：compose 里是 CONTEXTA_ENV_FILE（测试栈 → .env.test），
+# 宿主机上默认 .env。写死 .env 的话，测试栈容器会把**生产**那份默认值 source 进来 ——
+# 虽然下面的「补缺不覆盖」会挡住大部分串台，但那属于「靠第二道防线兜底」。
+ENV_FILE="${CONTEXTA_ENV_FILE:-$PLATFORM/infra/.env}"
 
 # PATH 和「用哪个 dagster-daemon」要分两种环境处理，判据是 /.dockerenv（Docker 建它）。
 #
@@ -46,6 +49,10 @@ fi
 # 早先这里无条件覆盖，等于把容器里的设置踩掉，于是容器的运行态写进了只读挂载的代码目录。
 export DAGSTER_HOME="${DAGSTER_HOME:-$PLATFORM/.dagster}"
 mkdir -p "$DAGSTER_HOME"
+# Dagster 的 heartbeat/telemetry 会往 $DAGSTER_HOME/logs/event.log 追加；目录不在时
+# 每个 daemon 每轮都报 "Failed to add heartbeat: FileNotFoundError"，但功能不受影响，
+# 很容易被误读成 daemon 没活。命名卷是空的，所以这里补建。
+mkdir -p "$DAGSTER_HOME/logs"
 
 # 两份配置必须在 dagster-daemon **启动之前**就位：Dagster 只在 DAGSTER_HOME 里找它们，
 # 找不到时它不报错 —— 静默退回 SQLite run storage、静默不加载 schedule（一个 tick 都不跑）。
@@ -77,6 +84,13 @@ if [ -f "$ENV_FILE" ]; then
         _key=${_line%%=*}
         case "$_key" in
           PWD|OLDPWD|SHLVL|_|HOME|PATH|TERM|HOSTNAME) continue ;;
+          # bash 的 export 只认合法标识符。名字里带点或横线的（docker 的 environment
+          # 可以写，例如把 SparkConf 键直接当变量名）会报 `not a valid identifier`，
+          # 在 set -e 下把整个脚本带走 —— 现象是 daemon 一起就退出、日志里刷同一条报错。
+          # 跳过它们是**安全的**：这种名字只有在 docker 的 environment 里才写得出来，
+          # .env 那一侧（source 的唯一动作）根本赋不进去，所以还原它对它们本就无意义，
+          # 而它们在进程环境里一直原样待着，没被谁动过。
+          *[!A-Za-z0-9_]*|""|[0-9]*) continue ;;
         esac
         export "$_line"
         ;;
@@ -87,7 +101,10 @@ else
   echo "[warn] 没有 $ENV_FILE —— 密码会退回开发默认值，只在全新 checkout 时正常" >&2
 fi
 
-export SQLMESH__GATEWAYS__TRINO__STATE_CONNECTION__PASSWORD="${SQLMESH_DB_PASSWORD:-}"
+# 连接/state 由 transforms/config.py 从 TRINO_* / PG_* / SQLMESH_DB_PASSWORD 计算。
+# 不要再导出 SQLMESH__GATEWAYS__TRINO__*：env 覆盖会整体替换 connection 字典，
+# 把 config.py 里的 user/catalog/type 丢掉，SQLMesh 会报 Missing/Invalid connection。
+export DAGSTER_PG_PORT="${DAGSTER_PG_PORT:-${PG_PORT:-5432}}"
 
 if [ -z "${DAEMON_BIN:-}" ] || [ ! -x "$DAEMON_BIN" ]; then
   echo "[FATAL] 找不到可执行的 dagster-daemon（宿主机先 make env；容器里是镜像没装全）" >&2

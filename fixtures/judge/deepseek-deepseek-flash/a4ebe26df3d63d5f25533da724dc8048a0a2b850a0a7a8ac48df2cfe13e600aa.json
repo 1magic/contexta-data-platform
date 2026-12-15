@@ -1,0 +1,10 @@
+{
+  "input_head": "判断下面的材料能否回答用户的问题。\n\n材料：\n[1] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\nP1 告警 5 分钟内必须有人认领，15 分钟内必须给出初步判断。P2 是 30 分钟认领，2 小时给出判断。P3 不要求实时认领，下一个工作日处理。认领不是回复「收到」，而是要把工单状态改成 `acknowledged`。\n[2] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n## 什么情况必须升级到二线\n[3] s3://contexta-landing/seed_s3_apac/handbook/14-ticket-sla.md\n生产环境不可用、数据错误、安全事件。响应时间 15 分钟，解决时间 4 小时。P1 工单必须电话通知，只发邮件不算通知。\n[4] s3://contexta-landing/seed_s3_apac/handbook/14-ticket-sla.md\n## P2 工单\n[5] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n## 一线响应时限\n[6] s3://contexta-landing/seed_s3_apac/handbook/08-incident-severity.md\n满足任一条即为 P1：核心交易链路错误率超过 5% 且持续 5 分钟；数据出现跨租户泄露或写错；主库不可用且 30 分钟内无法恢复。P1 要求 5 分钟响应，15 分钟内建立作战室，每 30 分钟对外同步一次。\n[7] s3://contexta-landing/seed_s3_apac/handbook/08-incident-severity.md\n## P2：部分功能降级\n[8] s3://contexta-landing/seed_s3_apac/handbook/08-incident-severity.md\n响应变慢但功能可用，或只有个别用户遇到问题。P3 在工作时间内处理，不做夜间响应。P3 累积到 10 个以上同类问题要升级为 P2，因为那已经不是一个用户的问题了。\n[9] s3://contexta-landing/seed_s3_apac/handbook/08-incident-severity.md\n## P4：咨询与建议\n[10] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n一线联系人 5 分钟无响应，转备用联系人。备用也无响应，5 分钟后直接联系值班经理。值班经理无响应，走 `#ops-escalation` 频道并 @ 全员。这条链路不能跳步，跳过会导致有人被重复通知而不知道前面已经有人处理。\n\n问题：P1 告警多久必须响应\n\n只输出 JSON，不要任何解释：{\"answerable\": true 或 false, \"reason\": \"一句话理由\"}\n\n判 true 当且仅当满足下面**任一**条：\n（一）材料中**明确包含**回答该问题所需的信息；\n（二）材料中的几项事实**组合起来**足以推出答案（例如问题问「这种情况该不该升级」，而材料分别写明了「哪些情形要升级」和「当前属于哪种情形」）。\n\n如果材料只是话题相关、但缺少问题问的那个具体信息（比如问「多久」但材料没给任何时间），判 false。",
+  "key": "a4ebe26df3d63d5f25533da724dc8048a0a2b850a0a7a8ac48df2cfe13e600aa",
+  "kind": "judge",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "answerable": true,
+    "reason": "材料[1]和[6]明确写明P1告警5分钟内必须认领/响应。"
+  }
+}

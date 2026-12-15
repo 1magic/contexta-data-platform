@@ -15,22 +15,51 @@
 # 代价写清楚：容器里的解释器比宿主机低一个小版本，遇到「只有容器里才失败」的语法问题，
 # 先想这个。真要对齐，把下面这行换成 3.13-slim 并确认能拉到即可。
 
-FROM python:3.12-slim
+# 固定 bookworm（Debian 12）而不是浮动的 slim：trixie 已经不再提供 openjdk-17，
+# 而 Spark 3.5 不支持 21。浮动 tag 会在某次重建时把 Java 悄悄换成 21，
+# 然后只在实际跑模型时报 `JAVA_GATEWAY_EXITED`。
+FROM python:3.12-slim-bookworm
 
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_DEFAULT_TIMEOUT=120 \
+    PIP_RETRIES=10
 
 # libpq5 给 psycopg2 用（SQLMesh 的 postgres 适配器硬依赖 psycopg**2**，见 requirements 里的注释）。
 # curl 留着是为了容器里能自查（compose 里没有 healthcheck 用它，但排障时很省事）。
+#
+# openjdk-17-jre-headless 给 Spark 网关用。为什么必须装：pyspark 的 wheel **只带 jar，不带 JVM**，
+# 而 SQLMesh 的 SparkConnectionConfig 是起一个本地 py4j gateway 进程当执行器 ——
+# 那个进程就是个 JVM。缺 java 的症状是 `Cannot run program "java"`，
+# 而这条路径只有在真跑模型时才走到，所以它不会在构建期暴露。
+#   为什么固定 17 而不是 default-jre-headless：python:3.12-slim 现在基于 Debian trixie，
+#   那里的 default-jre-headless 已经是 openjdk-21；Spark 3.5 只支持 8/11/17，
+#   用 21 的症状是 `JAVA_GATEWAY_EXITED`（JVM 起来就退出），而且只在实际跑模型时暴露。
+#   为什么是 JRE 不是 JDK：模型只跑已编译的 Spark jar，容器里不编译任何 Java 代码。
+#   17 有模块封装，config.py 里才要那一串 --add-opens。
+# 切到 Tuna 镜像：deb.debian.org 在这台机器上下 43 MB 的 JRE 会卡住十几分钟。
+# 同时覆盖 deb822（bookworm 默认 sources.list.d/*.sources）和老的 sources.list。
+RUN sed -i 's|deb.debian.org|mirrors.tuna.tsinghua.edu.cn|g; s|security.debian.org|mirrors.tuna.tsinghua.edu.cn|g' \
+        /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libpq5 curl ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    && apt-get install -y --no-install-recommends libpq5 curl ca-certificates openjdk-17-jre-headless \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sfn "$(ls -d /usr/lib/jvm/java-17-openjdk-* | head -n1)" /usr/lib/jvm/java-17
+
+ENV JAVA_HOME=/usr/lib/jvm/java-17
 
 # 依赖清单来自 infra/requirements-dev.txt —— **同一份**，不另写一份容器专用清单。
 # 两份清单必然漂移，而漂移出来的缺口只会在容器里表现成 ImportError。
 COPY infra/requirements-dev.txt /tmp/requirements-dev.txt
-RUN pip install -r /tmp/requirements-dev.txt
+# pyspark 只有 317 MB 的 sdist，pip 从 pypi/tuna 拉都会在中途停滞。
+# 有本地缓存就从本地装（构建前用 curl 断点续传放到 infra/.cache/，已 gitignore）；
+# 没有就回退到 Tuna 正常下载 —— 保证别人/CI 不解这个目录也能构建。
+COPY infra/.cache/ /tmp/pyspark-cache/
+RUN if ls /tmp/pyspark-cache/pyspark-*.tar.gz >/dev/null 2>&1; then \
+        pip install /tmp/pyspark-cache/pyspark-*.tar.gz; \
+    fi \
+    && pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r /tmp/requirements-dev.txt
 
 WORKDIR /ctx
 

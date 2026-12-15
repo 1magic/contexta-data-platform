@@ -1,0 +1,9 @@
+{
+  "input_head": "只依据下面标注编号的材料回答问题。\n每句结论后面必须跟 [编号]；材料里没有的内容，回答「材料中没有」。\n\n[1] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n# 数据库主从切换手册\n[2] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n主库故障时，切换的目标不是「尽快恢复」，而是「不在切换过程中丢掉已确认的写入」。这两者在紧急情况下经常冲突，本手册的选择是后者。\n[3] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n## 联系不上怎么办\n[4] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n一线联系人 5 分钟无响应，转备用联系人。备用也无响应，5 分钟后直接联系值班经理。值班经理无响应，走 `#ops-escalation` 频道并 @ 全员。这条链路不能跳步，跳过会导致有人被重复通知而不知道前面已经有人处理。\n[5] s3://contexta-landing/seed_s3_apac/handbook/03-certificate-rotation.md\n## 步骤三：切换主证书\n[6] s3://contexta-landing/seed_s3_apac/handbook/03-certificate-rotation.md\n并行期结束后，把新证书提升为 `primary`，旧证书降为 `additional`。这一步会让所有新建连接使用新证书，存量连接不受影响。\n[7] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n从库延迟超过 30 秒、只有单网段探测失败、旧主库还能接受只读查询时，都不该切换。前两种是「切换会更糟」，第三种说明主库可能只是写入路径有问题，值得先查清楚再决定。\n[8] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n## 步骤四：切换应用连接\n[9] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n改 `db.primary` 配置项并重载连接池。连接池里已有的旧连接会失败，这是预期的，不要为了「平滑」而保留旧连接。\n[10] s3://contexta-landing/seed_s3_apac/handbook/05-db-failover.md\n## 什么时候不该切换\n\n问题：数据库主从切换怎么做\n回答：",
+  "key": "700c2de12f0f09650c00cec9247a863e458f32babffa2af5f0f3b242a9777405",
+  "kind": "generate",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "text": "数据库主从切换的目标不是「尽快恢复」，而是「不在切换过程中丢掉已确认的写入」[2]。从库延迟超过 30 秒、只有单网段探测失败、旧主库还能接受只读查询时，都不该切换[7]。切换应用连接时，改 `db.primary` 配置项并重载连接池，连接池里已有的旧连接会失败，这是预期的，不要为了「平滑」而保留旧连接[9]。"
+  }
+}

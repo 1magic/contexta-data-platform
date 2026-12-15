@@ -1,0 +1,9 @@
+{
+  "input_head": "只依据下面标注编号的材料回答问题。\n每句结论后面必须跟 [编号]；材料里没有的内容，回答「材料中没有」。\n\n[1] s3://contexta-landing/seed_s3_apac/handbook/12-tenant-isolation.md\n租户注销时数据不是立刻删除，进入 30 天冷静期。冷静期内可以恢复，冷静期后做物理删除。物理删除要覆盖备份：只删了主库而备份里还有，等于没删，这在合规检查里是最常见的失分点。\n[2] s3://contexta-landing/seed_s3_apac/handbook/12-tenant-isolation.md\n## 隔离测试\n[3] s3://contexta-landing/seed_s3_apac/handbook/12-tenant-isolation.md\n## 租户删除\n[4] s3://contexta-landing/seed_s3_apac/handbook/13-data-retention.md\n# 数据保留与删除期限\n[5] s3://contexta-landing/seed_s3_apac/handbook/13-data-retention.md\n保留期限由数据类型决定，不由存储成本决定。缩短保留期要过合规评审，延长则可以由业务方直接决定。\n[6] s3://contexta-landing/seed_s3_apac/handbook/13-data-retention.md\n## 到期自动清理\n[7] s3://contexta-landing/seed_s3_apac/handbook/13-data-retention.md\n清理任务每天 03:00 执行，按表分区删除。删除前先做一次 dry-run 统计受影响行数，行数超过该表总量的 5% 时暂停并告警。这个阈值是防「日期字段写错导致删掉整张表」的最后一道闸。\n[8] s3://contexta-landing/seed_s3_apac/handbook/13-data-retention.md\n## 各类数据的保留期\n[9] s3://contexta-landing/seed_s3_apac/handbook/13-data-retention.md\n交易记录保留 7 年，这是财务合规的硬要求。审批记录保留 5 年。访问日志保留 180 天。应用调试日志保留 30 天。临时文件保留 7 天。用户行为埋点保留 13 个月，超过就没有分析价值了。\n[10] s3://contexta-landing/seed_s3_apac/handbook/13-data-retention.md\n主动删除的数据进入软删除状态，保留 30 天可恢复。超过 30 天在下一个归档周期做物理删除。物理删除会同时清理备份中的对应快照吗——不会，备份是整库的，所以合规意义上的「彻底删除」要求专门执行一次备份清理。\n\n问题：租户注销后数据什么时候删\n回答：",
+  "key": "640f734b6d822f0baad8b84796d9fa782f57d8ce2340dc19ccd6d50e7248ccf7",
+  "kind": "generate",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "text": "租户注销时数据不是立刻删除，进入 30 天冷静期 [1]；冷静期内可以恢复，冷静期后做物理删除 [1]；物理删除要覆盖备份 [1]。"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "input_head": "判断下面的材料能否回答用户的问题。\n\n材料：\n[1] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n值班的核心不是「有人接电话」，而是「在正确的时间找到正确的人」。升级得太早会浪费专家时间，升级得太晚会让故障扩大。\n[2] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n## 一线响应时限\n[3] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n## 不该升级的情况\n[4] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n用户侧的操作咨询、已经定位且正在按手册执行的处置、计划内的变更窗口内的已知告警，这三类不需要升级。升级的定义是「需要另一个人的判断」，不是「这事比较麻烦」。\n[5] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n# 值班与升级策略\n[6] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n看到以下任一情况立即回滚，不讨论：核心接口错误率翻倍、P95 延迟超过基线 50%、出现数据写入错误。不要先尝试热修复再回滚，热修复需要新的发布，中途多一次变更就多一次风险。\n[7] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n## 回滚要退几件\n[8] s3://contexta-landing/seed_s3_apac/handbook/09-release-rollback.md\n要。回滚本身是失败信号，不是常规操作。同一个月内同一服务回滚两次，要暂停该服务的发布权限直到复盘完成。\n[9] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n一是一线在 15 分钟内无法定位根因。二是判断涉及数据变更（任何 `DELETE`、`UPDATE` 批量操作）。三是同一告警在 1 小时内重复触发 3 次以上。这三条任意一条成立就要升级，不需要请示。\n[10] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n## 什么情况必须升级到三线\n\n问题：因为回滚失败被叫去值班，要不要升级\n\n只输出 JSON，不要任何解释：{\"answerable\": true 或 false, \"reason\": \"一句话理由\"}\n\n判 true 当且仅当满足下面**任一**条：\n（一）材料中**明确包含**回答该问题所需的信息；\n（二）材料中的几项事实**组合起来**足以推出答案（例如问题问「这种情况该不该升级」，而材料分别写明了「哪些情形要升级」和「当前属于哪种情形」）。\n\n如果材料只是话题相关、但缺少问题问的那个具体信息（比如问「多久」但材料没给任何时间），判 false。",
+  "key": "36a0d4c3d68acbbcfc602fbc488032864289d56858872e6ca91b1f6b4d495df7",
+  "kind": "judge",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "answerable": false,
+    "reason": "材料只列出必须升级的三种情形（15分钟无法定位根因、涉及数据变更、告警1小时内重复3次以上），并未说明回滚失败是否属于升级情形，缺少回答该问题所需的具体信息。"
+  }
+}

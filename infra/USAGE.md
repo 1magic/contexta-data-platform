@@ -4,6 +4,9 @@
 > 记的是坑与设计理由）。两份不重叠：这里只写入口、参数、预期输出、出错先看哪。
 >
 > 所有示例输出都是**真跑出来的**（2026-12-08，本机），不是示意。
+>
+> **开发到发布的流程契约**（环境、生命周期、并发/回滚、P2/P3/P4 接口）见
+> [`WORKFLOW.md`](WORKFLOW.md)；本文只讲“怎么用”。
 
 ---
 
@@ -77,6 +80,73 @@ ctx-trino            Up 3 days (healthy)
 | 看检索效果 | `make api` → 打开 `/docs` → 调 `/rag/answer` | 1 分钟 |
 | 灌一批新文档走完全链路 | `make seed-corpus` → `make ingest` → `make parse` → `make index` | 10~15 分钟 |
 | 确认系统没退化 | `make verify` | 12 分钟（34 项 DoD，近千条断言） |
+
+### 1.4 双栈：测试环境跑同一套 SQLMesh 脚本
+
+**一份代码、一个 `transforms/` 项目，跑在两套互不相干的栈上。** 所有命令加 `STACK=test`
+就切到测试栈；不加就是生产（`prod`），旧命令一字不用改。
+
+> **两种用法都支持**：只起一套（最常见）或两套同时跑（同一个脚本要在两边各跑一遍）。
+> 测试栈的端口已经和生产错开，所以同时起不冲突；只起一套时这些端口也无害 ——
+> 它让「跑错栈」表现为 Connection refused，而不是悄悄连上另一套并写进去。
+
+```bash
+make up       STACK=test        # 起测试栈（生产栈可以同时在跑）
+make migrate  STACK=test        # 建 ops/gov/idx（测试栈自己的 PG）
+make ingest SRC=biz_test STACK=test
+make plan     STACK=test        # 只出计划
+make transform STACK=test       # 应用 + restate（EXTERNAL 表必须显式触发）
+
+make stack    STACK=test        # 随时看「这条命令会打到哪个地址」
+make down     STACK=test        # 停掉测试栈（保留数据卷）
+```
+
+隔离靠四样东西，端口只是其中最不容易出错的那一道：
+
+| | 生产 | 测试 |
+|---|---|---|
+| compose 项目 / 命名卷 | `contexta` / `contexta_pg_data` | `contexta-test` / `contexta-test_pg_data` |
+| 容器名前缀 | `ctx-` | `ctx-test-` |
+| bucket / warehouse | `contexta` | `contexta-test` |
+| 宿主端口 | 8080 / 5432 / 9000 / 19120 | 8081 / 5433 / 9100 / 19121 |
+
+测试 BI 连对应栈的 Trino 查 silver 表（视图是 `CREATE OR REPLACE VIEW`，切换原子）：
+
+```sql
+-- 测试栈: localhost:8081   （生产栈: localhost:8080）
+SELECT * FROM iceberg.silver.doc_object;
+SELECT * FROM iceberg.silver.ticket_current;
+SELECT * FROM iceberg.silver.doc_chunk;
+```
+
+**什么会随栈变、什么不会：**
+
+| 内容 | 随栈变？ |
+|---|---|
+| `transforms/models/**/*.sql` / `external_models.yaml` | ❌ 完全不改 |
+| 模型名 / `gateway: trino` / `dialect` / `start` | ❌ 它们进 snapshot metadata，改了 = breaking |
+| Trino / PG 的连接（host·port），SQLMesh state 库 | ✅ `.env.test` + `SQLMESH__*` 覆盖 |
+
+**三条红线**（少一条就会串台，而且都不报错）：
+
+1. **state 库必须是另一个 PG 实例**（compose 项目名隔离命名卷 + `PG_PORT` 错开）。
+   共用 state 时，测试栈 `plan` 完，生产栈会认为「模型没变、表都在」而**静默跳过**。
+2. **桶必须分开**（`S3_BUCKET` 不同）。Nessie 的 warehouse location 是单值，两个 catalog
+   指向同一批 S3 路径会互相把对方的文件当孤儿。
+3. **容器名 / compose 项目名必须分开**（`CTX_CONTAINER_PREFIX` / `COMPOSE_PROJECT_NAME`）。
+
+**dev 环境怎么用**：`make plan-dev STACK=test` 把视图建到 `silver__dev`，生产的
+`silver.doc_chunk` 不受影响，用来验「这段 SQL 语义对不对」。
+⚠️ dev 环境**不要** `--restate-model`：同一个栈里 dev 和 prod 共享物理表
+（fingerprint 相同就复用），restate 会真的重写它，生产视图跟着变。
+
+**发布到生产**：SQLMesh 没有跨栈 promote。测试栈验过之后，在生产栈重跑同一份代码：
+
+```bash
+make plan STACK=prod && make transform STACK=prod
+```
+
+`transforms/` 在两边跑出的是同一批 fingerprint，只是写进各自的 Nessie / warehouse。
 
 ---
 
@@ -219,6 +289,236 @@ make verify-silver     # 当前态 / 一对象一行 / upsert 不追加 / 重建
 make verify-parse      # 失败可见 / 块数同口径 / 锚点逐字回指 / id 稳定
 make verify-anchor     # 双向覆盖 / resolved 有判别力 / locator 结构受控
 ```
+
+### 4.5 看血缘
+
+```bash
+# 表级：模型之间谁依赖谁，生成一张 HTML
+../../.venv/bin/sqlmesh -p ../../data-model/transforms dag /tmp/lineage.html
+
+# 列级：某列从上游哪张表的哪列来
+../../.venv/bin/python -c "from sqlmesh.core.context import Context; from sqlmesh.core.lineage import column_dependencies as c; x=Context(paths='../../data-model/transforms'); x.load(); print({k: sorted(v) for k, v in c(x,'silver.doc_object','current_asset_id').items()})"
+```
+
+两条都**不用 infra 起着**——只读模型定义，不查 Iceberg、不碰 state（实测把 Trino 和状态库都指到死端口，
+照样出结果）。三个坑：① `dag` 是**表级**，没有列；② 它的 JS 从 unpkg CDN 拉，断网打开是白纸，
+输出放 `/tmp`（仓里没有 `build/`，也没 ignore 它）；③ 列级只给**直接上游一跳**，多跳自己递归，
+而且改完模型**要重新 `load()`** 才看得见——同一个 Context 不 reload 会一直返回旧值，不用重启进程但要 reload。
+
+### 4.6 引擎：SQLMesh 只走 Trino；Spark 是独立作业
+
+**当前拓扑**：SQLMesh 只有一个网关（trino）。Spark **不在网关里**——它由独立作业（Dagster asset）
+执行，产出表在 `data-model/transforms/external_models.yaml` 里声明只读，和 `raw.*`、
+`bronze.doc_text` 完全同一条路径（「能力决定归属」：纯 SQL 能算的交给 SQLMesh 拿血缘，
+算不出来的由作业写、SQLMesh 只声明）。
+
+为什么不是「加个 Spark 网关」：SQLMesh 0.236.4 的 Spark 适配器在 Iceberg v2 表上写入会**静默失效**
+（建出空表、0 snapshot、plan 照样报成功）。根因与取证见 `infra/ROADMAP.md` §5.3。
+
+`config.yaml` 里三个键的现状：
+
+| 键 | 管什么 | 现在 |
+|---|---|---|
+| `default_gateway` | 谁建虚拟层、谁的连接给 CLI 兜底 | trino（建视图必须它） |
+| `model_defaults.gateway` | 模型的计算在哪个引擎上跑 | trino |
+| `model_defaults.dialect` | 模型 SQL 按哪种方言渲染 | trino |
+
+⚠️ `model_defaults.gateway` 看着和 `default_gateway` 完全是冗余，但**不能删**：它会被写进
+每个模型的 metadata（渲染 SQL 头部有一行 `gateway trino`），删掉会判为 breaking change。
+2026-12-10 实测：删了立刻报 `Directly Modified: silver.ticket_current (Breaking)`。
+
+#### 验这个环境能不能跑 Spark 作业
+
+```bash
+make spark-setup                   # 第一次/换机器：下 jar + 写宿主机 hosts
+make verify-spark                  # 宿主机：五段
+make verify-spark WHERE=container  # 容器里同一套
+```
+
+五段：java/pyspark → jar 存在 → catalog 连得上 → 真读一张表 → **真写 scratch 表并提交 snapshot**。
+最后一段才是判据：读全绿、写失败完全可能。
+
+**两边都要跑**，因为这是两套网络（宿主机得靠 hosts 文件把 minio 指到 127.0.0.1，
+容器里 minio 是真主机名）。「宿主机全绿、容器全红」是这套环境最可能的失败形态。
+
+| | 宿主机 | 容器 |
+|---|---|---|
+| jar | `~/.cache/contexta-spark/jars/` | `/spark-cache/jars/`（只读挂载，同一份文件） |
+| Nessie REST | `http://localhost:19120/iceberg/` | `http://host.docker.internal:19120/iceberg/` |
+| S3 端点 | `http://localhost:9000` | `http://minio:9000`（容器网络直接解析） |
+| hosts 覆盖 | `JAVA_TOOL_OPTIONS=-Djdk.net.hosts.file=…`（`make` 注入） | 不注入（minio 是真主机名） |
+
+探针是**独立脚本**，不读 `config.yaml`：默认宿主机视角，容器地址由 `make verify-spark` 传参。
+刻意如此——它验的是「这个环境」，不是「某个配置文件写得对不对」。
+
+四个坑，都踩过：
+
+① **jar 版本是咬死的**。`iceberg-spark-runtime-3.5_2.12` 对应 Spark 3.5 + Scala 2.12，
+和 `requirements-dev.txt` 里钉的 `pyspark 3.5.x` 是一对。单独升其中一个，症状是
+`NoClassDefFoundError` / `NoSuchMethodError`，报错里全是 Spark 内部类名，看不出是版本问题。
+
+② **宿主机要 hosts 覆盖**：Nessie 的 `/v1/config` 把 `s3.endpoint` 下发成 `http://minio:9000`
+（容器内主机名），宿主机解析不到，而且**客户端覆盖不掉**（`s3.endpoint` 设成 localhost 也没用）。
+做法是用 `-Djdk.net.hosts.file` 把 `minio` 指到 `127.0.0.1`：不动 `/etc/hosts`、不要 sudo。
+这个文件**只该在宿主机生效**（容器里 minio 是真的），所以不能写进作业代码，
+而是 `make` 目标里用 `JAVA_TOOL_OPTIONS` 注入（`infra/Makefile` 的 `WITH_ENV`）——
+pyspark 的 gateway 是 `bin/spark-submit` 起的子 JVM，环境变量一路继承，一个变量就够。
+将来对象存储换成公网 DNS（OSS 等），这条自然失效，连同 `make spark-setup` 里那行一并删掉。
+
+③ **不需要 aws-java-sdk-bundle**。Iceberg 的 `S3FileIO` 自带 shaded AWS SDK v2，
+`iceberg-aws-bundle` 已经包含；`hadoop-aws` 那条路（约 290 MB）是给 `fs.s3a` 用的，走不到。
+
+④ **容器里改模型后 plan 会挂**（和 Spark 无关，但同一个坑面）：SQLMesh 把模型定义缓存写在
+**项目目录**的 `.cache/` 下，容器里 `/ctx` 是只读挂载 → 缓存未命中要写新条目时
+`[Errno 30] Read-only file system`，整个 plan 挂掉。**模型没变时完全正常**（全命中、不写盘），
+所以症状是「改完模型，容器里的整点 run 开始红，宿主机 `make plan` 一直是好的」。
+compose 里已经用 `SQLMESH__CACHE_DIR=/tmp/sqlmesh-cache` 解决。
+
+#### 给 Spark 作业加一张表（C 方案的落地清单）
+
+1. **作业写表**：落到 `iceberg.<schema>.<table>`；表结构的唯一真相在 `data-model/lakehouse/*_tables.py`
+2. **声明只读**：在 `data-model/transforms/external_models.yaml` 加一段
+   （`name` + `description` + **全部 `columns`**）—— EXTERNAL 不执行查询，列类型推不出来，必须写全
+3. **下游引用**：SQLMesh 模型里 `FROM iceberg.<schema>.<table>`，血缘自动接上
+4. **编排触发**：Dagster asset 的 `compute_kind` 用 `"spark"`；下游 sqlmesh asset 照抄
+   `_make_bronze_asset` 的 `--restate-model` 写法
+
+第 4 条是 C 方案**唯一**需要人工记住的一条：**SQLMesh 看不见外部表的内容变化**，
+所以重算必须由编排层显式触发 —— 这也正是 Dagster 存在于这条链上的理由。
+
+#### 已落地的第一个作业：`mig.clean_doc_asset`（2026-12-10）
+
+上面的清单已经不是纸面的了，有一张表走完了全程。**它是后续所有迁移作业的样板**：
+
+| 文件 | 职责 |
+|---|---|
+| `data-model/mig/spark.py` | Spark 会话工厂（作业侧唯一一份 conf，环境变量 + 默认值） |
+| `data-model/mig/clean_doc_asset.py` | 作业本体：`raw.doc_asset` → `mig.doc_asset` |
+| `data-model/lakehouse/mig_tables.py` | `mig` 层表结构真相（列与分区**照抄 raw**） |
+| `data-model/transforms/external_models.yaml` | SQLMesh 侧的只读声明（14 列） |
+| `data-platform/orchestration/definitions.py` | `mig_doc_asset` asset + `MIG_JOBS` 注册表 |
+
+为什么拿这个当第一个作业：它的清洗逻辑（`ROW_NUMBER` 去重）已经有 Trino 版
+（`bronze.doc_asset`），**能对拍**。对拍是这条链路唯一的正确性证据 —— 「跑绿了」
+什么都证明不了（SQLMesh Spark 网关那次就是跑绿、有表、0 行，见 ROADMAP §5.3）。
+
+```bash
+# 宿主机
+cd data-model && python -m mig.clean_doc_asset
+
+# 容器里（整点 run 走的就是这条）
+docker exec -e CONTEXTA_SPARK_CACHE=/spark-cache -w /ctx/data-model \
+    ctx-dagster-daemon python -m mig.clean_doc_asset
+
+# 经编排层触发（会顺带验证 subprocess + JSON 那条接线）
+dagster asset materialize -f orchestration/definitions.py --select mig_doc_asset
+```
+
+实测结果（2026-12-10，1029 行）：
+
+| 环境 | 耗时 | 写入 |
+|---|---|---|
+| 宿主机直跑 | 33 s | 1029 行 |
+| 宿主机经 Dagster | 56 s | 1029 行 |
+| 容器内直跑 | 30 s | 1029 行 |
+
+**对拍**：`mig.doc_asset` 与 `bronze.doc_asset` 双向 `EXCEPT` 均为 **0 行**，
+内容逐行一致（不是只比行数）。重复跑幂等：`INSERT OVERWRITE`，行数不变。
+
+两个必须知道的点：
+
+① **容器里要 `CONTEXTA_SPARK_CACHE=/spark-cache`**。作业默认按宿主机视角找
+`~/.cache/contexta-spark/jars`，容器里那份是只读挂到 `/spark-cache` 的。
+compose 里已经配好；漏了的症状是 `ClassNotFoundException: …SparkCatalog`，
+看着像「镜像缺 jar」，实际是路径指错，而宿主机一切正常。
+
+② **Iceberg 的 `$snapshots` 只有 1 条，这是平台级现象，不是丢历史**。控制台查：
+
+```sql
+SELECT * FROM iceberg.mig."doc_asset$snapshots"   -- 只有 1 行，parent 为空
+```
+
+`raw.doc_asset`（被接入作业 append 过多次）也一样，所以是 Nessie 的 Iceberg REST
+实现每次 commit 重写 metadata 文件所致，与 Spark 无关。**历史在 Nessie 的 commit 链里**：
+
+```bash
+curl -s "http://localhost:19120/api/v1/trees/tree/main/log?max-records=20"
+# Update ICEBERG_TABLE mig.doc_asset / Create ICEBERG_TABLE mig.doc_asset …
+```
+
+真正的判据是「**写过 / 没写过**」：写过 → `snapshots≥1` 且有 `$files`；
+没写过 → `snapshots=0` 且 `files=0`（那个 bug 的空壳表就是这样）。
+时间是查 Nessie commit，不是查 `$snapshots` —— 这也是 `lakehouse/refs.py` 里
+「换引用 = 换时间点」那句话的实际含义。
+
+#### 第二个作业，也是第一个 **join**：`mig.clean_ticket_activity`（2026-12-10）
+
+样板升级：从「单表去重」到「事件流 LEFT JOIN 工单当前态」。旧平台那批清洗脚本
+大多长这样（流水 + 主档关联 + 派生指标），所以这个比第一个更能代表真实迁移。
+
+| 文件 | 职责 |
+|---|---|
+| `data-model/mig/clean_ticket_activity.py` | 作业本体：`raw.ticket_event` → `mig.ticket_activity` |
+| `data-model/lakehouse/mig_tables.py` | `_ticket_activity()`：27 列，四段结构 |
+| `data-model/transforms/external_models.yaml` | SQLMesh 只读声明（27 列） |
+| `data-platform/orchestration/definitions.py` | `MIG_JOBS` 加一行 → 自动生成 `mig_ticket_event` asset |
+| `data-platform/verify/m34_mig.py` | `make verify-mig`：六项对拍 + 判别力自检 |
+
+**列分四段，顺序不是随意的**：1-13 事件本体（与 `raw.ticket_event` 同序 → 可 EXCEPT 对拍）、
+14-15 从 payload 解出（`event_status` / `event_assignee`）、16-24 工单维度
+（与 `silver.ticket_current` 同义 → DISTINCT 后逐列对拍）、25-27 派生
+（`event_seq` / `is_latest_event` / `seconds_since_created`）。
+分段是为了「哪一段出错一眼可辨」，混在一起只能靠肉眼。
+
+**两个相互独立的对照物**（这是选它的真正理由，不是因为它简单）：
+
+| 对拍 | 比什么 | 能抓到的错 |
+|---|---|---|
+| ↔ `raw.ticket_event`（13 列双向 EXCEPT） | join 有没有改变左侧 | 列被 CAST 掉、别名覆盖、丢行 |
+| ↔ `silver.ticket_current`（DISTINCT 后 9 列双向 EXCEPT） | 聚合口径有没有漂 | `GROUP BY` 漏 `tenant_id` → 跨租户串单 |
+
+⚠️ **时间列：两边显示差 8 小时，这不是 bug，但会骗人**（实测结论）：
+
+| 环节 | `occurred_at` 显示 |
+|---|---|
+| Trino（原值） | `2026-11-20 08:00:00 UTC` |
+| Spark（会话时区 Asia/Shanghai） | `2026-11-20 16:00:00` |
+| Spark 写回后 Trino 读 | `2026-11-20 08:00:00 UTC` ✅ 往返无损 |
+
+成因：Iceberg 的 `timestamptz` 落 Spark 就是 `timestamp`（无时区），Spark 按会话时区
+显示；Trino 按 UTC 显示。**存储安全，比对危险** —— 所以 `verify-mig` 全部在 Trino 侧执行，
+两端落在同一个时钟上。别两边各看各的，会误判成「迁移整体偏移 8 小时」。
+
+实测结果（621 事件 / 58 工单）：
+
+| 环境 | 耗时 | 写入 |
+|---|---|---|
+| 宿主机直跑 | 35 s | 621 行 |
+| 宿主机经 Dagster | 37 s | 621 行 |
+| 容器内直跑 | 41 s | 621 行 |
+
+`make verify-mig` 的输出（六项全 PASS）：
+
+```
+① mig.doc_asset：1029 行 / snapshots=1 / files=6
+   mig.ticket_activity：621 行 / snapshots=1 / files=43
+② 双向差集 mig→bronze=0、bronze→mig=0
+③ 双向差集 mig→raw=0、raw→mig=0
+④ 双向差集 mig→silver=0、silver→mig=0
+⑤ 序号违规 0 张 / latest 违规 0 张
+⑥ raw 621 行 → 输出 621 行
+⑦ 判别力自检：把 event_count 加 1 → 比出 58 行差异
+```
+
+第 ⑦ 项值得单独说：它**故意造一处已知差异**，证明 ④ 那条对拍不是恒真式。
+如果两边 SELECT 都因为某个条件返回空集，`EXCEPT` 两个空集恒等于 0，脚本会一直绿着
+但不工作 —— 恒真的断言比缺失的断言更坏。
+
+还有一条业务口径值得记住，从实测里看到的真实分布：**105 条关闭类事件，但只有 1 张工单
+当前处于终态**。也就是说绝大多数工单都是「关闭后被重开」，这些工单的 `ticket_closed_at`
+必须回到 NULL 而不是留着上次的关闭时间。这个口径和 `silver.ticket_current` 完全一致
+（④ 已经验过），也是这个 join 最有业务价值的一列：**事件发生时的状态 ≠ 工单当前状态**。
+
 
 ---
 
@@ -385,11 +685,103 @@ answer: 没有检索到与该问题相关的资料。
 refused: True
 refusal_reason: no_hits
 evidence_ids: []
-query_strategy: hybrid:none
+query_strategy: hybrid:none:gated
 ```
 
 **拒答也是 HTTP 200。** 用 4xx 表达拒答的后果：客户端要么把「没找到资料」当 bug 报给用户，
 要么在 catch 里把它和服务故障混在一起重试 —— 而重试对拒答毫无用处。
+
+**`query_strategy` 末尾的 `:gated` 是「被门槛挡了」，不是「没查到」。** 两者对排查意味着完全不同的动作：
+
+| strategy | 含义 | 该去查什么 |
+|---|---|---|
+| `hybrid:none` | 两路都有话说，正常作答 | —— |
+| `hybrid:none:gated` | 词法没命中，向量 top1 低于门槛 **0.58** | 问题是否超出语料范围；语料是否该补 |
+| `lexical` / `vector` | 单路模式（`CONTEXTA_RETRIEVAL_MODE`） | —— |
+
+### 6.6 生成侧判定：材料够不够回答问题（默认关）
+
+检索层能说的只有「这个词/这段意思在不在语料里」，说不了「语料回答了这个问题没有」。
+实测 8 条无答案题的向量 top1（0.6063~0.7359）与有答案题（最低 0.6407）**区间重叠**，
+所以再加一道：让模型读命中的材料，回答「够不够」。
+
+```bash
+# 打开（写进 infra/.env 或临时前缀）
+CONTEXTA_JUDGE_PROVIDER=deepseek
+
+# 只判灰区（默认 0.75 以下才判，省调用）
+CONTEXTA_JUDGE_CEILING=0.75
+# 单进程调用上限，超了停止判定并放行
+CONTEXTA_JUDGE_MAX_CALLS=200
+```
+
+判掉时长这样（和 `no_hits` 的区别是**资料找到了，但没有答案**）：
+
+```
+answer: 检索到的资料没有涵盖该问题的答案，因此不作答。
+refused: True
+refusal_reason: judge_unanswerable
+judge: deepseek
+judge_answerable: False
+judge_reason: 材料只涉及退款失败处置和回滚内容，未提及退款到账时间。
+```
+
+四个字段的读法：
+
+| 字段 | 含义 |
+|---|---|
+| `judge` | **空 = 没判**（关着 / 灰区之外 / 服务不可用 / 预算用完）。非空 = 真判了 |
+| `judge_answerable` | 判定结论；没判时为 `null`，不是 `false` |
+| `judge_reason` | 一句话理由，排障时先看它 |
+| `refusal_reason` | `judge_unanswerable` = 判定拒的；`no_hits` = 检索就没找到 |
+
+**判定挂了会放行，不会拒答**（fail-open）。和引用校验的 fail-closed 是相反的，
+而且必须相反：引用校验挂了说明「证据不可核实」，那确实不该答；判定挂了只说明
+「多出来的那道保险今天不上班」，证据本身没变。
+
+实测（2026-12-09，41 条金标，DeepSeek `deepseek-flash`，思考关闭）：
+
+| | top-5（旧口径） | top-10（现口径） | 现口径 + 生成侧切真模型 + 判据放宽 |
+|---|---|---|---|
+| 检索命中率 | 81.8% | **100%**（救回 6 条） | 100% |
+| 引用准确率 | — | 93.9% | **97.0%** |
+| 拒答准确率（判定开） | 100% | 100% | 100% |
+| **误拒率**（有答案且命中里被拒的） | 看不见 | 6.06%（2/33） | **3.03%**（1/33） |
+| 报告口径的总体正确（hit + refused_ok） | 33/41 | 41/41 | 41/41 |
+| **实际答对** | 33/41 | **39/41** | **40/41** |
+
+最后两列的变化来自两件独立的事，别混着读：
+
+1. **判据放宽**（`judge_name` 从 `deepseek` 变 `deepseek:combo`）：m-101 救回，
+   误拒率 6.06% → 3.03%。实测 82 次调用，**8 条无答案题一条都没掉**（0/8 → 0/8）。
+2. **生成侧切真模型**（`llm_name` 从 `mock` 变 `deepseek`）：指标**一个数都没动** ——
+   因为 `citation_accuracy` 量的其实是「校验后的证据集合」，不是答案正文里的引用（坑 101）。
+   答案确实变了（从模板拼装变成带编号的结构化回答，还会说「材料中没有」），
+   但报告里没有任何一栏反映它。
+
+所以「四个指标全绿」在切生成侧那天**什么也没证明**。这条要记牢。
+
+**误拒率那个 6.06% 曾经是「修不了」的**：m-101 / m-102 要的是「把两块材料组合起来推」，
+而判定器的判据是「材料明确包含」。当时的判断是「放宽会让 8 条无答案题掉下来」——
+后来量了，没掉。剩下的 m-102 需要模型判断「回滚失败属不属于升级情形」，
+它没做这一步；再放宽就得动反例条款，而那是 8 条无答案题唯一 100% 的依靠。
+
+
+判据是「**向量过线 OR 词法精确档**」（`rag._hybrid_verdict`）。词法的宽档（撞上一两个词）
+不算「有答案」的证据 —— 实测 33 条有答案题里，宽档有答案的那 13 条向量路全部同时过线，
+所以这个取舍的误伤是 0。
+
+**已知边界：这套机制挡不住「语义相近但没答案」的问题。** 实测 8 条无答案题里仍有 5 条作答，
+例如：
+
+```
+q: 退款多久能到账        → 答了，引用「## 退款失败的处置」
+```
+
+语义上确实很近（都在讲退款），但一个问的是到账时间、一个讲的是失败后怎么办。
+这 5 条的向量分是 0.6063~0.7359，而有答案题最低是 0.4994（靠词法精确档救回）/ 0.6305 ——
+**两段区间重叠，不存在任何门槛能同时满足两边**。要再往下压只能靠生成侧判定（让模型对着
+命中的块回答「这些内容是否回答了问题」），那是 B 组待办，不是调参数能解决的。
 
 ### 6.6 检索（只看候选）
 
@@ -556,17 +948,62 @@ make checklist
 这恰恰是生产的常态：每小时 job 跑一次，索引就前进一次，指针落后是正常的。清单判 blocked
 的口径是对的 —— 它的语义是「上线前得让发布版本和实际在跑的一致」，不是「你坏了」。
 
-所以顺序是**先跑回归、再发版**，不是反过来：
+> **2026-12-09 傍晚更新：这一条不再成立。** m10 现在跑完会把
+> **数据版本和 ready 批次一起退回跑之前**（`verify/_state.py`），
+> 因为「跑一次回归就得重新发一次版」是笔不该付的账：回归要验的是调度器，
+> 数据前进只是它的副作用。
+>
+> 于是 `make verify` 之后 `make checklist` 仍然是 **4 通过 / 1 待定 / 0 阻断**，
+> 而且**上一份评测报告不会变 stale** —— 不必为了发版重跑那 1 分 45 秒。
+> 机制本身由 `verify-isolation`（m33）逐段真造一次，见 README 坑 105。
+>
+> 什么时候仍然需要重跑评测：**数据真的前进了**（比如你手工跑了 `make ingest`，
+> 或者容器里的整点 job 跑过）。
+
+所以顺序是**先跑回归、再发版**：
 
 ```bash
 make verify                  # 全绿之后才发版
-make release ARGS="--eval-report <报告 id> --error-rate 0.02 --p95 1500 --refusal-rate 0.15"
+
+# ① 评测证据必须是「真跑 + 钉在当前批次」的 —— 两条都会被发布门检查
+make eval REAL=1 PUB=1       # 约 1 分 45 秒；默认的 replay 报告会被拒
+
+# ② 用上一步打印出来的报告 id（带 @split 后缀）
+make release ARGS="--eval-report eval_20261209_083243_hybrid@full \
+                   --error-rate 0.02 --p95 1500 --refusal-rate 0.15"
+
+# ③ 切指针
 make release-switch REL=<新 id> BY=<你的名字>
 make checklist               # 这时才是「4 通过 / 1 待定 / 0 阻断」
 ```
 
-反过来做（先解阻断、再跑回归）的话，回归会把 `ready` 又推一次，阻断当场回来 ——
-2026-12-08 就这么白跑过一趟。
+**为什么必须 `REAL=1`**（2026-12-09 加，当天下午收紧）：`make eval` 默认走回放，
+一次网络调用都不发。那种报告的数值和真跑逐位相同（实测四个指标一致），
+但它证明的是「夹具对应的那次运行通过了」，不是「此刻的系统通过了」。
+
+`RECORD=1` 也不行，这一点容易想错：它**不是全真跑，是增量补缺** ——
+已有的键直接读盘，只有缺的键才真调。所以第二次 `RECORD=1` 的报告，
+数字是混合来源（一部分夹具、一部分真调），而名字上看不出哪条是哪种。
+
+发布门现在只认 `live` 产出的报告，拒绝理由是 `eval_report_not_live`。
+
+**数据前进过就必须重跑评测**。报告里记着它评的是哪个索引批次（迁移 0022），
+批次对不上会拒，理由是 `eval_report_stale`；2026-12-09 之前的报告没有这一列，
+一律拒，理由是 `eval_report_unversioned` —— 「不知道评的是哪批」不是「评的就是这批」。
+
+发布门现在有五种拒绝理由，各说各的事，看到哪个就知道该做什么：
+
+| 理由 | 意思 | 怎么办 |
+|---|---|---|
+| `no_eval_evidence` | 没给报告 id | 跑 `make eval REAL=1 PUB=1` |
+| `eval_report_failed` | 报告 passed=false | 先修指标，别发 |
+| `eval_report_empty` | 规模为 0 的空报告 | 同上 |
+| `eval_report_not_live` | 回放或增量录制，不是真跑 | `make eval REAL=1 PUB=1` |
+| `eval_report_unversioned` / `_stale` | 不知道评的哪批 / 评的不是这一批 | 重跑评测 |
+
+反过来做（先解阻断、再跑回归）以前会出事：回归把 `ready` 又推一次，阻断当场回来 ——
+2026-12-08 就这么白跑过一趟。**现在 m10 会自己退回，所以这个顺序不再是硬约束**；
+但「先回归、再发版」仍然更省事：回归要是红了，你不想已经发出去的版本作废。
 
 **要区分的两种红**：`dangling`（指针指的批次**不存在**，服务在骗人）是真故障；
 `drifted`（索引比指针新）是活着的系统本来的样子。处置完全不同，所以它们从来不该是同一个红。
@@ -739,6 +1176,47 @@ make verify          # 34 项 DoD，约 12 分钟
 
 单项排查用 `make verify-<名字>`，比如 `make verify-rag`。
 
+### 剧本 D：日常改代码，不想每次都花钱
+
+**默认就是这条路，什么都不用加。** `make eval` / `make gate` 默认走 `replay`，
+所有编码和 LLM 调用都从 `fixtures/` 读，**一次网络请求都不发**：
+
+```bash
+make eval          # 3.9 秒（真跑是 1 分 40 秒）
+make gate          # 2.8 秒
+make verify-eval   # 13 秒（真跑是 4 分 47 秒）
+```
+
+什么时候会需要真跑，机制会告诉你 —— 回放缺夹具会直接报错，不会静默扣钱：
+
+```
+回放缺夹具：kind=judge model=deepseek:deepseek-flash key=3381ca591ba2…
+  要么这是新输入（改了 prompt / 换了证据 / 换了模型），要么夹具没跟着提交。
+  重新录制：make eval RECORD=1（会真调用并写盘）
+```
+
+三种模式：
+
+| 命令 | 干什么 | 什么时候用 |
+|---|---|---|
+| `make eval` | 只读夹具，缺了就报错 | 日常。改了检索 / 指标 / 门禁 |
+| `make eval RECORD=1` | 真调用，把**缺的**补齐（已有的复用） | 改了 prompt、换了模型、语料重建后 |
+| `make eval REAL=1` | 真调用，不读不写 | 临时想看「模型今天怎么答」 |
+
+`RECORD=1` 是增量的：键没变的夹具直接复用，所以它只会补新输入，
+不会把整套重录一遍。要强制覆盖用 `CONTEXTA_FIXTURE_REFRESH=1`。
+
+**为什么键是 prompt 全文的哈希**：所以「改了什么」决定了「要不要重录」，
+不需要人记。改 prompt 模板 → 键变 → miss；语料重建导致证据变 → prompt 里含证据
+→ 键变 → miss；只改指标算法 → 键不变 → 命中 → 零调用重算。
+
+**回放的报告不会被当成真实基线**：它的三列带 `:replay` 后缀
+（`bge-m3-siliconflow:replay` / `deepseek:combo:replay` / `deepseek:replay`），
+`eval_gate.baseline()` 的过滤条件天然把它们分开。
+
+**有两个脚本必须真跑**：`verify-vector` / `verify-rebuild` 测的是
+「同一段文本编两次是否一致」，走夹具等于把恒真式写成绿灯。它们显式走 `live`。
+
 ### 剧本 C：线上答错了，要定位
 
 ```bash
@@ -810,8 +1288,15 @@ make gate                                      # 跟基线比，是退化还是�
 |---|---|---|
 | **回滚可用** | **会回来的，不是修一次就完**：跑完 `make verify` 后必红（原因见 9.2），上线前 `make release` 一次即回到 `consistent`。2026-12-08 实测：解完 → 跑全量 → 又红 → 再 release 才稳 | 它验的是「发布版本 == 实际在跑的」，不是「系统坏了」。别把它当成一次性修复项 |
 | ~~p-101 锚点全丢~~ | **已修（2026-12-08）**：5 个锚点是 12-07 文档改版（ramp 10/50/100 → 5/25/100）前的产物，旧版本数据消失时一起没了，而 `gold_answer` 还写着旧档位。已按当前批次重锚 | 修完 `top_k_hit_rate` 0.6667 → **0.7273**。多出的 1 条不是它带来的，是「用今天的数据重量了一次」 |
-| 融合增益 | dev 67%/80%、holdout 75%/100%（vector 有门） | **这套 mock 编码器下融合增益为零**，前置是换真嵌入 |
-| 拒答 gate 下限 0.80 | 未恢复 | 等真嵌入 |
+| 融合增益 | dev 81.8% / holdout 83%（bge-m3，2026-12-08） | **两边方向相反**（dev vector 86% 更高，holdout hybrid 更高），增益仍不成立 |
+| 拒答 gate 下限 0.80 | **已恢复（2026-12-09，判定开）**：实测 100% | 判定关着时仍是 0.375，所以 `gate.yaml` 里分了 `min_value`（0.0）和 `min_value_judged`（0.80）两个数 —— 两种配置本来就不是同一个量 |
+| 多跳题被判定掉 | 3 条 → 2 条（抬窗口）→ **1 条**（判据放宽） | 只剩 m-102「因为回滚失败被叫去值班，要不要升级」：它要判断「回滚失败属不属于升级情形」，模型没做这一步。m-101 已救回（判据加了「组合可推出」） |
+| ~~这两次误拒在报告里看不见~~ | **已修（2026-12-09）**：加 `false_refusal_rate`（分母 = 有答案且命中，实测 6.06%）+ `by_kind.ok` 改成「命中且没被拒」 | by_kind 的 multi_hop 从 6/6 掉到 4/6 —— 那 2 条一直是错的。**修法只有一句：报告里不存在的状态，会被就近算进好的一格里** |
+| 误拒率本身会抖 | 3.03%（1 条）↔ 6.06%（2 条） | 判定器是模型，同一批题两次给不同答案。1 条 = 3.03pt，所以 `max_rise: 0.06` 的含义是「涨 1 条过、涨 2 条挂」 |
+| ~~判定 prompt 放宽到「材料足以推出」~~ | **已做（2026-12-09）**：`judge_name` → `deepseek:combo`，误拒率 6.06% → **3.03%** | 当时的顾虑是「会失去 8/8 无答案题」。**实测没失去**（0/8 → 0/8）：无答案题的材料话题都不重叠，没有可组合的东西。41 条 × 2 份 prompt = 82 次调用量出来的，见坑 100 |
+| **`citation_accuracy` 名不副实** | 未修（坑 101） | 它取的是 `validated.citations`（校验后的全部证据），不是答案正文里的 `[n]`。所以它量的是「证据集合覆盖」，对生成质量完全瞎 —— **切真模型那天四个指标一个数都没动**，就是因为这个。修法：拿答案正文的编号反查锚点，但那是一次换尺子，得单独一轮 |
+| 生成侧没有质量指标 | 未做 | 答案对不对（金标集里有 `gold_answer`）在报告里没有位置，现在只能靠人看日志 |
+| 判定的稳定性 | 跨轮次会在边界上翻转 1 条 | 已在 `max_rise` / `max_drop` 容差内，但它是**唯一一个会让门禁自己抖的指标**。要彻底稳得加判定缓存，而那会把「判定是模型给的」降级成「上次那个模型给的」 |
 | B13 rerank 对比 | 未做 | 41 条样本量不够 |
 | C6 CI 双流水线 | 未做 | 需要第二台机器 |
 

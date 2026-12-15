@@ -1,0 +1,9 @@
+{
+  "input_head": "只依据下面标注编号的材料回答问题。\n每句结论后面必须跟 [编号]；材料里没有的内容，回答「材料中没有」。\n\n[1] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n## E-5507 对账文件缺失\n[2] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n错误码 E-5507 表示 T-1 日对账文件在约定时间（每日 09:30）之前没有生成。触发条件通常是上游清算延迟。此时不要手工补录对账结果，等文件到达后重跑对账任务，手工补录会让差异被永久抹掉。\n[3] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n## 错误码前缀约定\n[4] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n## E-3310 商户配置缺失\n[5] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n错误码 E-3310 表示商户号在支付通道侧没有完成签约或未配置回调地址。这类错误 100% 是配置问题，不涉及资金变动，直接让商户在自助门户补配置即可，无需退单。\n[6] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n## E-2201 余额不足与冻结\n[7] s3://contexta-landing/seed_s3_apac/handbook/01-payment-error-codes.md\n错误码 E-2201 表示扣款时账户余额不足。需要区分两种子情形：`balance` 为可用余额不足，`frozen` 为资金被风控冻结。冻结类 E-2201 只能由风控解除，客服无权处理，工单要转 `risk-review` 队列。\n[8] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n## 退款失败的处置\n[9] s3://contexta-landing/seed_s3_apac/handbook/11-refund-approval.md\n原路退回失败（渠道返回账户已注销、超过退回期限）时，转人工打款。人工打款必须走对公账户，不能用个人账户代付，也不要用红包或代金券替代，那会造成财务对不平。\n[10] s3://contexta-landing/seed_s3_apac/handbook/07-oncall-escalation.md\n## 联系不上怎么办\n\n问题：E-5507 对账文件缺失怎么办\n回答：",
+  "key": "51c19bad7eb4d030b0583d0e0b965ee2d8816e20ff0f7bf2d2f87fd1bdd61e4b",
+  "kind": "generate",
+  "model": "deepseek:deepseek-flash",
+  "response": {
+    "text": "E-5507 表示 T-1 日对账文件在约定时间（每日 09:30）之前没有生成，触发条件通常是上游清算延迟 [2]。此时不要手工补录对账结果，等文件到达后重跑对账任务，手工补录会让差异被永久抹掉 [2]。"
+  }
+}
