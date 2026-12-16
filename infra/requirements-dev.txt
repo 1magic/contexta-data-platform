@@ -64,3 +64,5 @@ uvicorn>=0.32
 # 而现在没有 collector 可发。装 SDK 的收益是 span 结构、父子关系、ID 生成都是标准件，
 # 将来接 Jaeger/Tempo 只加一个 exporter + 一行 setup —— 不用改调用点。
 opentelemetry-sdk>=1.27
+# 可观测 exporter：Spark 作业把 duration/rows 指标推到 OTel Collector
+opentelemetry-exporter-otlp-proto-http>=1.27

@@ -26,6 +26,40 @@ if str(PLATFORM) not in sys.path:
     sys.path.insert(0, str(PLATFORM))
 
 
+def _push_job_metrics(job: str, stats: dict | None, duration_ms: float) -> None:
+    """把 Spark 作业关键指标推送到 OTel Collector（可选，失败不影响作业）。"""
+    if os.environ.get("CONTEXTA_OTEL_EXPORT") != "otlp":
+        return
+    try:
+        from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
+        from opentelemetry.sdk.metrics import MeterProvider
+        from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+        from opentelemetry.sdk.resources import SERVICE_NAME, SERVICE_NAMESPACE, Resource
+    except ImportError:
+        return
+
+    try:
+        endpoint = (os.environ.get("CONTEXTA_OTEL_ENDPOINT") or "http://127.0.0.1:4318").rstrip("/") + "/v1/metrics"
+        resource = Resource.create({SERVICE_NAME: "contexta-spark", SERVICE_NAMESPACE: "contexta"})
+        reader = PeriodicExportingMetricReader(
+            OTLPMetricExporter(endpoint=endpoint, timeout=10),
+            export_interval_millis=1000,
+        )
+        provider = MeterProvider(resource=resource, metric_readers=[reader])
+        meter = provider.get_meter("contexta.spark")
+        attrs = {"job": job, "table": (stats or {}).get("table") or "unknown"}
+        meter.create_counter("contexta_spark_rows_written", unit="1", description="Spark job rows written").add(
+            int((stats or {}).get("rows_written", 0) or 0), attrs
+        )
+        meter.create_histogram("contexta_spark_duration_seconds", unit="s", description="Spark job duration").record(
+            duration_ms / 1000.0, attrs
+        )
+        provider.shutdown()
+    except Exception:
+        # 指标推送不能阻塞业务
+        pass
+
+
 def _exit_for(exc: Exception) -> tuple[int, str]:
     msg = str(exc)
     if isinstance(exc, ImportError):
@@ -109,6 +143,7 @@ def main(argv: list[str] | None = None) -> int:
                     sess.stop()
                 except Exception:  # noqa: BLE001
                     pass
+    duration_ms = round((time.perf_counter() - started) * 1000, 2)
     if code == 0:
         logging_json.log_event(
             "spark.job.completed",
@@ -118,9 +153,11 @@ def main(argv: list[str] | None = None) -> int:
             table=(stats or {}).get("table") if stats else None,
             rows_written=(stats or {}).get("rows_written") if stats else None,
             elapsed_ms=(stats or {}).get("elapsed_ms") if stats else None,
-            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+            duration_ms=duration_ms,
             trace_id=trace_id,
         )
+
+    _push_job_metrics(args.job, stats, duration_ms)
 
     if args.json_out:
         Path(args.json_out).write_text(
