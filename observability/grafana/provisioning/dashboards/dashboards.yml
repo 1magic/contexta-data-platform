@@ -1,0 +1,9 @@
+apiVersion: 1
+providers:
+  - name: contexta
+    orgId: 1
+    folder: Contexta
+    type: file
+    disableDeletion: false
+    options:
+      path: /var/lib/grafana/dashboards

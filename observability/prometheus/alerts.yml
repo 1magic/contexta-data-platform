@@ -1,0 +1,74 @@
+groups:
+  - name: contexta-platform
+    rules:
+      - alert: ContextaApiDown
+        expr: up{job="contexta-api"} == 0
+        for: 2m
+        labels:
+          severity: P1
+          owner: platform
+        annotations:
+          summary: "Contexta API 不可达（/metrics scrape 失败）"
+          runbook: "docs/runbooks/platform/api-health-degraded.md"
+
+      - alert: ContextaMetricsCollectorFailed
+        expr: contexta_metrics_collector_pg_ok == 0
+        for: 5m
+        labels:
+          severity: P1
+          owner: platform
+        annotations:
+          summary: "API 业务指标采集失败（PG/Nessie 不可达或迁移未应用）"
+          runbook: "docs/runbooks/platform/api-health-degraded.md"
+
+      - alert: ContextaIndexDataMismatch
+        expr: contexta_index_data_pairing_ok == 0
+        for: 5m
+        labels:
+          severity: P1
+          owner: platform
+        annotations:
+          summary: "索引 ready 批次的 data_release_id 与 Nessie main 不一致"
+          runbook: "docs/runbooks/platform/index-data-mismatch.md"
+
+      - alert: ContextaModelDeploymentFailed
+        expr: contexta_model_deployment_info{status="failed"} == 1
+        for: 1m
+        labels:
+          severity: P1
+          owner: platform
+        annotations:
+          summary: "最近一次模型部署失败（ops.model_deployment status=failed）"
+          runbook: "docs/runbooks/platform/prod-deploy-failed.md"
+
+  - name: contexta-data-ops
+    rules:
+      - alert: ContextaDataFreshnessStale
+        expr: time() - contexta_ingest_last_success_timestamp_seconds > 4500
+        for: 5m
+        labels:
+          severity: P2
+          owner: data-ops
+        annotations:
+          summary: "源 {{ $labels.source }} 最近接入成功超过 75 分钟"
+          runbook: "docs/runbooks/data-ops/ingest-stale.md"
+
+      - alert: ContextaIngestFailures
+        expr: contexta_ingest_failures > 0
+        for: 10m
+        labels:
+          severity: P2
+          owner: data-ops
+        annotations:
+          summary: "源 {{ $labels.source }} 连续失败计数 > 0"
+          runbook: "docs/runbooks/data-ops/ingest-stale.md"
+
+      - alert: ContextaContractViolationsPresent
+        expr: contexta_contract_violations_rows > 0
+        for: 30m
+        labels:
+          severity: P3
+          owner: data-ops
+        annotations:
+          summary: "源 {{ $labels.source }} 存在未处理的契约违规记录"
+          runbook: "docs/runbooks/data-ops/contract-violation-spike.md"

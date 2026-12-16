@@ -1,0 +1,24 @@
+# 默认把告警经 webhook 投出；生产请把 URL 改成真实值班/IM 网关。
+# owner 标签路由：platform → 平台运维通道；data-ops → 数据作业运维通道。
+global:
+  resolve_timeout: 5m
+
+route:
+  group_by: ["alertname", "env", "component"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  receiver: platform-webhook
+  routes:
+    - matchers: ["owner=\"data-ops\""]
+      receiver: data-ops-webhook
+
+receivers:
+  - name: platform-webhook
+    webhook_configs:
+      - url: http://host.docker.internal:9099/platform-alerts
+        send_resolved: true
+  - name: data-ops-webhook
+    webhook_configs:
+      - url: http://host.docker.internal:9099/data-ops-alerts
+        send_resolved: true

@@ -120,6 +120,15 @@ health:          ## 四项连通性检查
 	@echo "[4/4] Trino SELECT 1"
 	@docker compose -f $(COMPOSE) --env-file $(ENV_FILE) exec -T trino trino --execute 'SELECT 1' 2>&1 | tail -1
 
+OBS_COMPOSE := $(PLATFORM)/observability/compose.yml
+OBS_SERVICES := otel-collector tempo prometheus alertmanager grafana
+obs-up: $(STACK_PREREQS)  ## 起可选观测栈（Prometheus / Grafana / Tempo / Alertmanager）
+	@$(WITH_ENV) docker compose -f $(COMPOSE) -f $(OBS_COMPOSE) --env-file $(ENV_FILE) up -d $(OBS_SERVICES)
+	@echo "Prometheus http://localhost:9090  Grafana http://localhost:3001  Alertmanager http://localhost:9093"
+
+obs-down: $(STACK_PREREQS)  ## 停可选观测栈
+	@$(WITH_ENV) docker compose -f $(COMPOSE) -f $(OBS_COMPOSE) --env-file $(ENV_FILE) stop $(OBS_SERVICES)
+
 probe:           ## P0 探针：CREATE SCHEMA / TABLE / VIEW / 读回
 	@test -x $(PY) || (echo "先 make env"; exit 1)
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/probe_catalog.py
