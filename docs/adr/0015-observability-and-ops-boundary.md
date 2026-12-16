@@ -82,5 +82,5 @@ Contexta 的组件自带 UI（Swagger / Dagster UI / Trino UI / MinIO Console / 
 - `serve/rag.py`：RAG 请求/延迟/引用/最高分指标，日志中问题文本改为 `q_len/q_hash`；
 - `verify/m36_observability.py` + `make verify-observability`（已加入 `QUICK`）：17 项验收；
 - `observability/` 可选栈配置：Prometheus 抓取/告警规则（带 owner/severity/runbook）、Alertmanager 按 owner 路由、
-  Tempo + OTel Collector（OTLP traces）、Grafana provisioning 与 5 张看板；`make obs-up-core`（Prometheus + Grafana）/ `make obs-up`（完整档 Token）与对应 down 目标。
+  Tempo + OTel Collector（OTLP traces）、Grafana provisioning 与 5 张看板；`make obs-up-core`（Prometheus + Grafana）/ `make obs-up`（完整档）与对应 down 目标。
   配置已做静态校验与单测；尚未在真实容器环境拉镜像跑通（需在有网络的环境验证）。
