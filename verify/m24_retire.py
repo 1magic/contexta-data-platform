@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -179,7 +180,7 @@ def main() -> int:
     testing = set(registry.test_sources())
     if res["retire"]:
         from trino.dbapi import connect
-        conn = connect(host="localhost", port=8080, user="contexta",
+        conn = connect(host=os.environ.get("TRINO_HOST", "localhost"), port=int(os.environ.get("TRINO_PORT", "8080")), user="contexta",
                        catalog="iceberg", schema="silver")
         cur = conn.cursor()
         ids = ", ".join(f"'{a}'" for a in res["retire"][:200])
@@ -204,7 +205,7 @@ def main() -> int:
     testing = set(registry.test_sources())
 
     from trino.dbapi import connect
-    _c = connect(host="localhost", port=8080, user="contexta",
+    _c = connect(host=os.environ.get("TRINO_HOST", "localhost"), port=int(os.environ.get("TRINO_PORT", "8080")), user="contexta",
                  catalog="iceberg", schema="silver")
     _cur = _c.cursor()
     if st["retire"]:

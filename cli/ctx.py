@@ -496,6 +496,10 @@ def deploy(args: argparse.Namespace) -> int:
             ]
             if not args.plan_only:
                 cmd.append("--auto-apply")
+            if env_name != "prod":
+                # 首次创建 test 环境时项目文件与 prod 一致（没有 diff），SQLMesh 会拒绝；
+                # --include-unmodified 让环境能从 prod 基线建出来。
+                cmd.append("--include-unmodified")
             for model in args.restate_model or []:
                 cmd += ["--restate-model", model]
             print(f"[ctx deploy {env_name}] sha={sha[:12]} project={project}")

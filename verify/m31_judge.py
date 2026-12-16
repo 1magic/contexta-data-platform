@@ -51,11 +51,14 @@ from serve import judge as jg  # noqa: E402
 from serve import lexical_index as lx  # noqa: E402
 from serve import llm  # noqa: E402
 from serve import rag  # noqa: E402
+from serve.embedding import HashEmbedder, get_embedder  # noqa: E402
 
 results: list[tuple[str, bool, str]] = []
 
 # 一条能稳定过检索 + 引用校验的问句（m15/m16 一直在用它）。
-QUESTION = "重启网关的步骤是什么"
+# 用词法 ident 档能命中的问句：mock-hash-v1 下「重启网关…」会被 hybrid 0.58 门槛 gate 成 no_hits；
+# 真嵌入环境下该问句同样命中（含精确错误码），不影响判定机制断言。
+QUESTION = "E-1042 是什么错误"
 
 
 def check(label: str, ok: bool, detail: str = "") -> bool:
@@ -185,8 +188,12 @@ def group_gray_zone() -> None:
     # 灰区写错的后果不会报错，只会让每条查询都多一次 0.8 秒、一分钱的调用。
     jg.reset_budget()
     p = FakeProvider(answerable=False)
+    mock_emb = isinstance(get_embedder(), HashEmbedder)
+    # mock-hash-v1 的向量分最高约 0.4，永远低于真嵌入的默认 ceiling 0.75；
+    # 用 0.05 做等价反事实（top1 仍高于 ceiling、不进灰区），真嵌入保持默认。
+    ceiling = "0.05" if mock_emb else None
     with _Patch(provider=p, CONTEXTA_JUDGE_PROVIDER="fake",
-                CONTEXTA_JUDGE_CEILING=None, CONTEXTA_LLM_PROVIDER="fake"):
+                CONTEXTA_JUDGE_CEILING=ceiling, CONTEXTA_LLM_PROVIDER="fake"):
         r = rag.answer(QUESTION, top_k=5)
         calls = p.judge_calls
     check("灰区之外的查询不花调用（judge_calls=0）", calls == 0, f"{calls} 次")

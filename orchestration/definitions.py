@@ -213,7 +213,7 @@ def _backfilled_rows(output: str, model: str) -> int | None:
     而不是「没跑」，并且有兜底路径 —— 见 silver asset。
     """
     pat = re.compile(
-        rf"^\s*(?:\[\d+/\d+\]\s*)?{re.escape(model)}\s+\[[^\]]*?\((\d+)\s+rows?\)\]",
+        rf"^\s*(?:\[\d+/\d+\]\s*)?{re.escape(model)}\s+\[[^\]]*?\((\d+)\s+rows?\)[^\]]*\]",
         re.MULTILINE,
     )
     m = pat.search(output)

@@ -112,10 +112,13 @@ def main() -> int:
     keys = sorted(k.to_user_string() for k in orc.defs.resolve_all_asset_keys())
     sources = registry.list_sources()
     want_raw = sorted(f"raw_{s}" for s in sources)
+    raw_contract_keys = sorted(
+        k for k in keys if k.startswith("raw_") and not k.startswith("raw_mirror_")
+    )
     check(
         "raw asset 数 == 源数，且每个源一个（不是共用一个 raw_doc_asset）",
-        sorted(k for k in keys if k.startswith("raw_")) == want_raw,
-        f"实际 {sorted(k for k in keys if k.startswith('raw_'))} / 期望 {want_raw}",
+        raw_contract_keys == want_raw,
+        f"实际 {raw_contract_keys} / 期望 {want_raw}",
     )
     check(
         "老的 raw_doc_asset 已经不存在（源不再是配置项）",

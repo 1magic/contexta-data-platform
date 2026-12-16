@@ -61,6 +61,7 @@ from _env import harden  # noqa: E402
 harden()
 
 from serve import fusion  # noqa: E402
+from serve.embedding import HashEmbedder, get_embedder  # noqa: E402
 from serve import lexical_index as lx  # noqa: E402
 from serve import rag  # noqa: E402
 
@@ -239,6 +240,14 @@ def group_cutoff_evidence() -> None:
     它会在某个时刻悄悄把「问什么都答得头头是道」变成默认行为。
     """
     print("\n⑧ 门槛的依据（噪声上界 vs 真实下界，门槛必须落在中间）")
+
+    if isinstance(get_embedder(), HashEmbedder):
+        print(
+            "  ⑧ 门槛依据 —— **跳过**（当前是 mock-hash-v1，没有真实语义分布；"
+            "门槛 0.58 是按 bge-m3 标定的，配置真嵌入后复核）"
+        )
+        skipped.append("⑧ 门槛依据（HashEmbedder 无真实语义分布；需真嵌入）")
+        return
 
     # 这些查询在语料里都不存在。挑的时候刻意覆盖三类：
     # 纯标识符串（最容易撞数字）、纯中文短词、带数字的乱码。

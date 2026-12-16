@@ -180,6 +180,11 @@ WITH_ENV = if [ "$(STACK)" = test ] && [ ! -f "$(ENV_FILE)" ]; then \
            export CONTEXTA_CATALOG_URI="$${CONTEXTA_CATALOG_URI:-http://localhost:$${NESSIE_PORT:-19120}/iceberg/}"; \
            export CONTEXTA_WAREHOUSE="$${CONTEXTA_WAREHOUSE:-s3://$${S3_BUCKET:-contexta}/warehouse}"; \
            export S3_ENDPOINT="$${S3_ENDPOINT:-http://localhost:$${MINIO_PORT:-9000}}"; \
+           export TRINO_HOST="$${TRINO_HOST:-localhost}"; \
+           export TRINO_PORT="$${TRINO_PORT:-8080}"; \
+           export CONTEXTA_TRINO_HOST="$${CONTEXTA_TRINO_HOST:-$${TRINO_HOST}}"; \
+           export CONTEXTA_TRINO_PORT="$${CONTEXTA_TRINO_PORT:-$${TRINO_PORT}}"; \
+           export CONTEXTA_TRINO_CATALOG="$${CONTEXTA_TRINO_CATALOG:-iceberg}"; \
            export DAGSTER_PG_PORT="$${DAGSTER_PG_PORT:-$${PG_PORT:-5432}}";
 
 # 模型/数据命令用的连接环境：从平台 .env 派生模型侧变量名（ADR 0014：不再有 data-model/.env）。
@@ -716,8 +721,8 @@ orchestrate-flex: dagster-home  ## 跑一次 flex 业务线（镜像 → Spark �
 	@test -x $(PY) || (echo "先 make env"; exit 1)
 	@$(WITH_ENV) DAGSTER_HOME=$(DAGSTER_HOME) $(PY) $(ORCHESTRATION)/run.py --flex
 
-verify-orchestration:  ## DoD：依赖真 / 落库即触发 / 失败不下传 / 空转被拦住 / 传播不重算
-	@$(PY) $(PLATFORM)/verify/m4_orchestration.py
+verify-orchestration: $(STACK_PREREQS)  ## DoD：依赖真 / 落库即触发 / 失败不下传 / 空转被拦住 / 传播不重算
+	@$(WITH_MODEL_ENV) $(PY) $(PLATFORM)/verify/m4_orchestration.py
 
 verify-multi:    ## DoD：多源（共存不覆盖/水位隔离/缺省按源/跨源同内容不互吃/下游不改 SQL）
 	@$(WITH_MODEL_ENV) $(PY) $(PLATFORM)/verify/data/m6_multi_source.py

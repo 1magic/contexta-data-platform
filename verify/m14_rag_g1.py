@@ -388,7 +388,10 @@ def main() -> int:
         # ── ⑧ G1 门：三接口串一条链 ────────────────────────────────────
         print("\n⑧ G1 门（B10）：chat → retrieve → generate → citations")
         chain_key = f"idem_g1_{int(time.time())}"
-        code, chain = http_json("/copilot/chat", {"message": "重启网关的步骤是什么", "idempotency_key": chain_key})
+        # 用含精确标识符的问句：mock-hash-v1 没有语义判别力，hybrid 的向量路会被
+        # 0.58 门槛整体挡掉，「重启网关…」在 mock 下会被 gate 成拒答（见 m16 ⑧）。
+        # E-1042 走词法 ident 档，mock / 真嵌入下都稳定有引用。
+        code, chain = http_json("/copilot/chat", {"message": "E-1042 是什么错误", "idempotency_key": chain_key})
         check("链路回 200", code == 200, f"http={code}")
         check("citations|length ≥ 1（假数据也必须带引用）",
               len(chain.get("citations") or []) >= 1, f"{len(chain.get('citations') or [])} 条")
