@@ -129,6 +129,23 @@ jobs:
           python -m seeds.make_seed --source seed_s3_apac
           python -m ingest.run --source seed_s3_apac
 
+      - name: verify-pg（迁移幂等 + 权限边界）
+        env:
+          PG_USER: contexta
+          PG_PASSWORD: contexta_dev
+          COMPOSE_PROJECT_NAME: contexta-test
+        run: python data-platform/verify/m1_pg_state.py
+
+      - name: verify-raw（raw 结构 / 锚点 / 跨引擎）
+        env:
+          COMPOSE_PROJECT_NAME: contexta-test
+        run: python data-platform/verify/data/m1_raw_tables.py
+
+      - name: verify-ingest（门禁 / 幂等 / 提交式推进 / 跨引擎）
+        env:
+          COMPOSE_PROJECT_NAME: contexta-test
+        run: python data-platform/verify/data/m2_ingest.py
+
       - name: 沙箱隔离 P0
         run: python data-platform/verify/p0_sandbox_isolation.py
 
