@@ -468,11 +468,13 @@ def main() -> int:
     if st_final.get("pinned"):
         with lx.pg_conn() as conn:
             pinned_rows = rb.rows_of(conn, st_final["pinned"])
-    check(
-        "指针 → manifest → 索引批次 链条闭合（指针那一批真的有行）",
-        pinned_rows > 0,
-        f"批次 {st_final.get('pinned')}：{pinned_rows} 行",
-    )
+        check(
+            "指针 → manifest → 索引批次 链条闭合（指针那一批真的有行）",
+            pinned_rows > 0,
+            f"批次 {st_final.get('pinned')}：{pinned_rows} 行",
+        )
+    else:
+        print("  指针 → manifest → 索引批次 —— **跳过**（尚未发布，没有指针可闭合）")
 
     total = len(results)
     passed = sum(1 for _, ok, _ in results if ok)

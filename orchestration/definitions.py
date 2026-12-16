@@ -844,8 +844,16 @@ def _make_flex_mirror_asset(source_id: str):
     @asset(name=f"raw_mirror_{source_id}", group_name="raw", compute_kind="python",
            retry_policy=RETRY_POLICY)
     def _mirror(context: AssetExecutionContext) -> dict:
+        from ingest.credentials import CredentialError
+
         try:
             result = mirror_run.sync(source_id)
+        except CredentialError as e:
+            if os.environ.get("CONTEXTA_MIRROR_ALLOW_MISSING_CRED") == "1":
+                context.log.warning(f"镜像凭据缺失，按配置跳过：{source_id}（{e}）")
+                context.add_output_metadata({"skipped": True, "reason": "credential_missing"})
+                return {"skipped": True, "rows": 0, "rows_landed": 0, "rows_duplicated": 0}
+            raise Failure(description=f"镜像同步失败（{source_id}）：{type(e).__name__}: {e}") from e
         except Exception as e:  # noqa: BLE001 - 源库/湖仓/PG 任何失败都必须红
             raise Failure(description=f"镜像同步失败（{source_id}）：{type(e).__name__}: {e}") from e
         context.add_output_metadata(
@@ -994,7 +1002,7 @@ MIG_ASSETS = {
 
 # --------------------------------------------------- 索引（全局一个，不按契约拆）
 
-def _make_index_asset(chunk_asset_names: list[str]):
+def _make_index_asset(chunk_asset_names: list[str], writer_asset_names: list[str] = ()):
     """silver.doc_chunk → idx.chunk_lexical + idx.chunk_embedding（PG）。**一个 asset 覆盖全库，不按契约拆。**
 
     为什么不拆：索引是「整个语料的一份快照」，不是「某个契约的索引」。
@@ -1020,7 +1028,9 @@ def _make_index_asset(chunk_asset_names: list[str]):
         name="build_index",
         group_name="serve",
         compute_kind="python",
-        deps=[AssetKey(n) for n in chunk_asset_names],
+        # 依赖所有会写 Nessie 的资产（含 mig/flex）：index_release 钉的是 Nessie main，
+        # 若 Spark 清洗在索引构建之后才提交，索引的 data_release_id 立刻落后（配对过期）。
+        deps=[AssetKey(n) for n in dict.fromkeys([*chunk_asset_names, *writer_asset_names])],
         retry_policy=RETRY_POLICY,
     )
     def _index(context: AssetExecutionContext) -> dict:
@@ -1056,8 +1066,11 @@ def _make_index_asset(chunk_asset_names: list[str]):
 
 
 INDEX_ASSET = (
-    _make_index_asset([name for name in (c.replace(".", "_") for c in
-                                                 (CONTRACTS[k]["chunks"] for k in CHUNK_ASSETS))])
+    _make_index_asset(
+        [name for name in (c.replace(".", "_") for c in
+                           (CONTRACTS[k]["chunks"] for k in CHUNK_ASSETS))],
+        [a.key.to_user_string() for a in (*MIG_ASSETS.values(), *FLEX_ASSETS)],
+    )
     if CHUNK_ASSETS
     else None
 )

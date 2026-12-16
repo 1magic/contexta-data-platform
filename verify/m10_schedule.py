@@ -146,6 +146,9 @@ EXPECTED_ASSETS = {
     # 「同时只有一个 ready」的唯一约束就是全局语义，拆开会让两批索引互相顶替）。
     # 2026-12-04 加，红了就该这样红。
     "build_index",
+    # 业务库镜像 + Spark 清洗（ADR 0014 迁移后进定时任务）
+    "raw_mirror_flex_order", "raw_mirror_flex_order_renew",
+    "mig_doc_asset", "mig_ticket_event", "mig_flex_order_current",
 }
 # 探针源不该进定时任务（它装的是 m4/m5/m6 写进去的测试对象）
 MUST_NOT_RUN = {"raw_seed_verify"}
@@ -194,7 +197,8 @@ def child_env(**extra: str) -> dict[str, str]:
 
 def pg() -> psycopg.Connection:
     return psycopg.connect(
-        host="localhost", port=5432,
+        host=os.environ.get("DAGSTER_PG_HOST", "localhost"),
+        port=int(os.environ.get("DAGSTER_PG_PORT", "5432")),
         user=os.environ.get("DAGSTER_DB_USER", "contexta_dagster"),
         password=os.environ["DAGSTER_DB_PASSWORD"],
         dbname=os.environ.get("DAGSTER_DB_NAME", "dagster"),

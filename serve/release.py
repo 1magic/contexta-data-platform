@@ -58,6 +58,7 @@ for p in (str(PLATFORM), str(CTX / "data-model")):
         sys.path.insert(0, p)
 
 from serve import fixture  # noqa: E402
+from serve import llm  # noqa: E402
 from serve import lexical_index as lx  # noqa: E402
 from serve.embedding import get_embedder  # noqa: E402
 
@@ -157,7 +158,7 @@ def collect_components(index_release_id: str | None = None) -> dict:
         "data_fingerprint": fingerprint,
         "index_release": index_rid,
         "embedding_model": emb.name,
-        "llm_provider": os.environ.get("CONTEXTA_LLM_PROVIDER", "mock"),
+        "llm_provider": llm.provider_name(),
     }
 
 

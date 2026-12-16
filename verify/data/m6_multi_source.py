@@ -29,6 +29,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -157,8 +158,9 @@ def main() -> int:
 
     # 水位在 PG 里，Trino 读不到 ops schema，所以用 psql 直查
     def pg(sql: str) -> str:
+        pg_container = f"{os.environ.get('CTX_CONTAINER_PREFIX', 'ctx')}-postgres"
         p = subprocess.run(
-            ["docker", "exec", "ctx-postgres", "psql", "-U", "contexta", "-d", "contexta",
+            ["docker", "exec", pg_container, "psql", "-U", "contexta", "-d", "contexta",
              "-tAc", sql],
             capture_output=True, text=True, timeout=60,
         )

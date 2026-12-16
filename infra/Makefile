@@ -185,7 +185,7 @@ WITH_ENV = if [ "$(STACK)" = test ] && [ ! -f "$(ENV_FILE)" ]; then \
            export CONTEXTA_TRINO_HOST="$${CONTEXTA_TRINO_HOST:-$${TRINO_HOST}}"; \
            export CONTEXTA_TRINO_PORT="$${CONTEXTA_TRINO_PORT:-$${TRINO_PORT}}"; \
            export CONTEXTA_TRINO_CATALOG="$${CONTEXTA_TRINO_CATALOG:-iceberg}"; \
-           export DAGSTER_PG_PORT="$${DAGSTER_PG_PORT:-$${PG_PORT:-5432}}";
+           export DAGSTER_PG_PORT="$${PG_PORT:-5432}";
 
 # 模型/数据命令用的连接环境：从平台 .env 派生模型侧变量名（ADR 0014：不再有 data-model/.env）。
 # 业务库/湖仓命令以受限角色（MODEL_DB_USER）运行；SQLMesh state 仍走 SQLMESH_DB_*。
