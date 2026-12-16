@@ -36,6 +36,7 @@ if str(PLATFORM) not in sys.path:
     sys.path.insert(0, str(PLATFORM))
 
 from cli import profile as profiles  # noqa: E402
+from serve import logging_json, tracing  # noqa: E402
 from runtime.sqlmesh.compose import compose_project, ensure_project, load_manifest  # noqa: E402
 
 MANIFEST_SCHEMA = PLATFORM / "catalog" / "model-manifest.schema.json"
@@ -469,6 +470,19 @@ def deploy(args: argparse.Namespace) -> int:
         return 4
 
     os.environ["CONTEXTA_DEPLOY_ENV"] = env_name
+    tracing.setup()
+    trace_id = uuid.uuid4().hex[:16]
+    logging_json.log_event(
+        "deploy.started",
+        service="contexta-cli",
+        component="deploy",
+        env=env_name,
+        model_ref=ref,
+        model_sha=sha,
+        approved=approved,
+        override=bool(args.override_reason),
+        trace_id=trace_id,
+    )
     project = None
     record: dict = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -503,7 +517,14 @@ def deploy(args: argparse.Namespace) -> int:
             for model in args.restate_model or []:
                 cmd += ["--restate-model", model]
             print(f"[ctx deploy {env_name}] sha={sha[:12]} project={project}")
-            proc = subprocess.run(cmd, cwd=str(project), capture_output=True, text=True)
+            with tracing.span("deploy.plan", **{
+                tracing.TRACE_ID_ATTR: trace_id,
+                "deploy.env": env_name,
+                "model.sha": sha,
+                "model.ref": ref,
+                "deploy.plan_only": bool(args.plan_only),
+            }):
+                proc = subprocess.run(cmd, cwd=str(project), capture_output=True, text=True)
             output = (proc.stdout or "") + (proc.stderr or "")
             print(output[-4000:])
             record["plan_digest"] = hashlib.sha256(output.encode("utf-8")).hexdigest()
@@ -511,6 +532,19 @@ def deploy(args: argparse.Namespace) -> int:
             record["status"] = "ok" if proc.returncode == 0 else "failed"
             record["exit_code"] = proc.returncode
             ledger = _record_deployment(record)
+            logging_json.log_event(
+                "deploy.completed" if proc.returncode == 0 else "deploy.failed",
+                service="contexta-cli",
+                component="deploy",
+                env=env_name,
+                model_ref=ref,
+                model_sha=sha,
+                exit_code=proc.returncode,
+                deployment_id=record["deployment_id"],
+                ledger=ledger,
+                plan_digest=record["plan_digest"][:16],
+                trace_id=trace_id,
+            )
             if proc.returncode != 0:
                 print(f"  ✗ 部署失败（退出码 {proc.returncode}）", file=sys.stderr)
             elif ledger == "pg":

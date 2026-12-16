@@ -34,6 +34,23 @@ def test_prometheus_and_grafana_configs_parse():
     assert any(d.get("uid") == "prometheus" for d in ds.get("datasources", []))
 
 
+def test_all_grafana_dashboards_parse_with_panels():
+    files = sorted((ROOT / "observability/grafana/dashboards").glob("*.json"))
+    uids = {json.loads(p.read_text(encoding="utf-8")).get("uid") for p in files}
+    assert uids >= {
+        "contexta-platform-overview",
+        "contexta-data-pipelines",
+        "contexta-model-release",
+        "contexta-rag-service",
+        "contexta-eval-quality",
+    }
+    for p in files:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        assert doc.get("panels"), p.name
+        for panel in doc["panels"]:
+            assert panel.get("targets"), f"{p.name}:{panel.get('title')} missing targets"
+
+
 def test_observability_compose_declares_owner_services():
     text = (ROOT / "observability/compose.yml").read_text(encoding="utf-8")
     for svc in ("otel-collector", "tempo", "prometheus", "alertmanager", "grafana"):

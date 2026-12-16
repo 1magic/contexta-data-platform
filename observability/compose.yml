@@ -5,7 +5,7 @@
 # API 必须按默认 127.0.0.1:8000 暴露 /metrics；容器内通过 host.docker.internal 访问。
 services:
   otel-collector:
-    image: otel/opentelemetry-collector-contrib:0.111.0
+    image: otel/opentelemetry-collector-contrib:0.149.0
     restart: unless-stopped
     command: ["--config=/etc/otelcol/config.yaml"]
     volumes:

@@ -1,0 +1,32 @@
+# 可观测性可选栈（ADR 0015）
+
+不随默认 `make up` 启动；按需启停：
+
+```bash
+# 1. 起业务栈与 API（API 需让 Prometheus 容器可达，Linux 下建议绑 0.0.0.0）
+cd data-platform/infra
+make up STACK=test
+cd ..
+CONTEXTA_API_HOST=0.0.0.0 python -m serve.api
+
+# 2. 另开终端起观测栈（首次需拉镜像；离线环境可先在能联网的机器拉好/导镜像）
+make -C infra obs-up STACK=test
+make -C infra obs-down STACK=test
+```
+
+| 组件 | 地址 | 作用 |
+| --- | --- | --- |
+| Prometheus | http://localhost:9090 | 抓取 API `/metrics`、规则评估（30d 保留） |
+| Alertmanager | http://localhost:9093 | 按 `owner` 路由：`platform` / `data-ops` |
+| Tempo | http://localhost:3200 | OTLP trace 存储（168h block retention） |
+| OTel Collector | 4317 (gRPC) / 4318 (HTTP) | 接收 OTLP traces → Tempo |
+| Grafana | http://localhost:3001 | 5 张看板（admin/admin，默认只读使用） |
+
+- Prometheus 抓取目标：`host.docker.internal:8000/metrics`（容器到宿主 API；如改了 API 端口需同步改
+  `observability/prometheus/prometheus.yml`）。
+- 告警规则见 `prometheus/alerts.yml`，每条必须带 `owner` / `severity` / `runbook`；runbook 位于
+  `docs/runbooks/{platform,data-ops}/`。
+- 启用 OTLP trace 导出需安装可选依赖：`pip install opentelemetry-exporter-otlp-proto-http`，并设置
+  `CONTEXTA_OTEL_EXPORT=otlp`、`CONTEXTA_OTEL_ENDPOINT=http://127.0.0.1:4318`。
+- 本地/CI 没有 Prometheus/Grafana 时：`/metrics`、`CONTEXTA_OTEL_EXPORT=file|console` 与
+  `CONTEXTA_TRACE_LOG` 仍可独立工作；观测组件不可用不影响业务请求。
