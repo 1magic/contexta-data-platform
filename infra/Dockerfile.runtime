@@ -1,0 +1,53 @@
+# contexta-runtime：平台 CLI + API 的运行时镜像
+#
+# 与 Dockerfile.daemon 的区别：
+#   · daemon 镜像只有依赖、代码 bind mount，用于本地开发迭代；
+#   · runtime 镜像把 data-platform 代码打包进去，用于 CI / 远程部署，可被 digest 固定。
+#
+# 构建（从仓库根目录执行）：
+#   docker build -f infra/Dockerfile.runtime -t contexta-runtime:latest .
+#
+# 使用：
+#   docker run --rm contexta-runtime:latest ctx --help
+#   docker run --rm -e PG_HOST=... contexta-runtime:latest ctx deploy prod --repo /model ...
+#   docker run --rm -e CONTEXTA_API_PORT=8000 contexta-runtime:latest python -m serve.api
+
+FROM python:3.12-slim-bookworm
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_DEFAULT_TIMEOUT=120 \
+    PIP_RETRIES=10 \
+    # 让 import 能找到 data-platform 下的模块
+    PYTHONPATH=/app/data-platform
+
+WORKDIR /app
+
+# 切换 Tuna 源，安装 JVM（Spark 网关需要）和运行时依赖
+RUN sed -i 's|deb.debian.org|mirrors.tuna.tsinghua.edu.cn|g; s|security.debian.org|mirrors.tuna.tsinghua.edu.cn|g' \
+        /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libpq5 curl ca-certificates openjdk-17-jre-headless \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sfn "$(ls -d /usr/lib/jvm/java-17-openjdk-* | head -n1)" /usr/lib/jvm/java-17
+
+ENV JAVA_HOME=/usr/lib/jvm/java-17
+
+# 依赖清单复用 infra/requirements-dev.txt，避免漂移
+COPY infra/requirements-dev.txt /tmp/requirements-dev.txt
+COPY infra/.cache/ /tmp/pyspark-cache/
+RUN if ls /tmp/pyspark-cache/pyspark-*.tar.gz >/dev/null 2>&1; then \
+        pip install /tmp/pyspark-cache/pyspark-*.tar.gz; \
+    fi \
+    && pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r /tmp/requirements-dev.txt
+
+# 打包平台代码（data-model 仓在运行时再挂载）
+COPY . /app/data-platform
+
+# 提供 ctx 入口
+RUN printf '%s\n' '#!/bin/sh' 'exec python -m cli.ctx "$@"' > /usr/local/bin/ctx \
+    && chmod +x /usr/local/bin/ctx
+
+# 默认启动 API；CI/部署时可覆盖命令
+CMD ["python", "-m", "serve.api"]

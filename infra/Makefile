@@ -821,7 +821,15 @@ verify-quick:    ## 日常回归：服务层十几项（跳过 dagster 四兄弟
 	@echo "── quick：$(words $(QUICK)) 项；未跑的见上面 VERIFY_ALL 的差集（make verify 跑全量）──"
 	@$(MAKE) --no-print-directory $(QUICK)
 
-tag:             ## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
+runtime-image:	## 构建 contexta-runtime 运行时镜像：make runtime-image [TAG=latest]
+	@docker build -f $(INFRA)/Dockerfile.runtime -t contexta-runtime:$(or $(TAG),latest) $(PLATFORM)
+
+runtime-image-push:	## 推送 contexta-runtime 到 GHCR：make runtime-image-push TAG=latest
+	@test -n "$(TAG)" || { echo "用法：make runtime-image-push TAG=<tag>"; exit 1; }
+	@docker tag contexta-runtime:$(TAG) ghcr.io/1magic/contexta-runtime:$(TAG)
+	@docker push ghcr.io/1magic/contexta-runtime:$(TAG)
+
+tag:		## 给 main 打 tag（回滚前 / 发版 / 想回看某点）：make tag NAME=release_2026_12_03
 	@test -n "$(NAME)" || { echo "用法：make tag NAME=release_2026_12_03"; exit 1; }
 	@$(WITH_MODEL_ENV) cd $(PLATFORM) && $(PY) -m lakehouse.refs tag $(NAME)
 

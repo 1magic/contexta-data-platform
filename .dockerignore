@@ -1,0 +1,43 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+
+# 本地数据（不要打进镜像）
+pg_data/
+metastore_db/
+logs/
+*.log
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+*.swp
+
+# Git
+.git/
+.gitignore
+
+# Docker 自身
+.dockerignore
+Dockerfile*
+
+# 测试产物
+.pytest_cache/
+.tox/
+.mypy_cache/
+coverage/
+htmlcov/
+
+# 本地 secrets
+.env
+.env.test
+infra/.env
+infra/.env.test

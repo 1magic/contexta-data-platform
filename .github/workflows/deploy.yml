@@ -16,14 +16,24 @@ on:
         description: 紧急跳过 test 成功记录的理由（需要 prod 审批）
         type: string
         default: ""
+      runtime_image_digest:
+        description: 运行时镜像 digest（留空则使用构建工作流的输出）
+        type: string
+        default: ""
 
 jobs:
+  image:
+    name: 构建运行时镜像
+    uses: ./.github/workflows/runtime-image.yml
+
   deploy:
     name: 模型发布（prod，人工审批 Environment）
     runs-on: ubuntu-latest
+    needs: image
     environment: prod
     permissions:
       contents: read
+      packages: read
     steps:
       - name: checkout platform
         uses: actions/checkout@v4
@@ -66,7 +76,8 @@ jobs:
           S3_ENDPOINT: ${{ secrets.CONTEXTA_PROD_S3_ENDPOINT }}
           S3_ACCESS_KEY: ${{ secrets.CONTEXTA_PROD_S3_ACCESS_KEY }}
           S3_SECRET_KEY: ${{ secrets.CONTEXTA_PROD_S3_SECRET_KEY }}
-          CONTEXTA_RUNTIME_IMAGE_DIGEST: ${{ github.sha }}
+          S3_REGION: ${{ secrets.CONTEXTA_PROD_S3_REGION }}
+          CONTEXTA_RUNTIME_IMAGE_DIGEST: ${{ inputs.runtime_image_digest || needs.image.outputs.digest }}
           CONTEXTA_DEPLOY_OPERATOR: ${{ github.actor }}
           CONTEXTA_DEPLOY_APPROVED: "1"
         run: |
