@@ -41,7 +41,7 @@
 
 | 环境 | 用途 | 栈 | SQLMesh env | 数据来源 | 写隔离 | 生命周期 | 谁能执行 |
 |---|---|---|---|---|---|---|---|
-| `local-dev` | 本地开发/调试 | 本地 `STACK=prod` 或 `STACK=test` | `dev` | 本地栈 raw | 视图落 `<schema>__dev`；**禁止 restate** | 手动清理 | 开发者 |
+| `local-dev` | 本地开发/调试 | 本地 `STACK=prod` 或 `STACK=test` | `dev_<user>` | 本地栈 raw | 视图落 `<schema>__dev`；不同版本独立物理表（P0 已验证） | 手动清理 | 开发者 |
 | `ci-pr` | PR 验证 | CI 临时栈 `contexta-test` | PR 环境 | 测试栈种子 | 独立 bucket/state，用完即毁 | job 时长 | CI |
 | `prod` | 生产 | 生产栈（当前本地，目标 k8s） | `prod` | 生产 raw | **唯一写入口** | 永久 | 发布负责人 |
 | `staging`（未来） | 预演/回归 | 共享栈 | `staging` | 脱敏/接近生产 | 独立 state/bucket | 常驻 | 平台/发布负责人 |
@@ -49,8 +49,9 @@
 ### 2.1 不变量
 
 1. **prod state 只有一个写入口**。CI 和 dev 永远不写 prod state / warehouse。
-2. **dev 禁止 `--restate-model`**。dev 与 prod 在同一栈内共享物理表（fingerprint 相同就复用），
-   restate 会真的重写那张表，生产视图跟着变。
+2. **dev 不对 prod 版本做 `--restate-model`**。同栈里未改动的模型与 prod 共享物理表，
+   SQLMesh 会直接拒绝 dev restate「正被生产使用的版本」；改动后的 dev 版本有自己的物理表。
+   该隔离由 `verify/p0_sandbox_isolation.py`（GH workflow `sandbox-p0`）定期验证。
 3. **栈与 SQLMesh env 是两个维度**。不得只改其中一个；测试栈写进生产是历史事故。
 4. **新增环境只加配置**。staging 到来时只新增 env 文件、端口/桶、`SQLMESH_ENV=staging`，
    不改变上述规则。
@@ -70,7 +71,7 @@
 1. 从 `data-model` main 拉分支。
 2. `make -C data-platform/infra plan-dev STACK=test`：在 dev 环境看 plan diff（视图落 `__dev`）。
 3. `make test`（契约测试）、`sqlmesh lint`、按需 `make verify-quick`。
-4. 不要在 dev 用 `--restate-model`；需要重算时走 prod 的 `transform` / `parse` / `mig-flex`。
+4. 不要试图在 dev restate prod 当前版本（SQLMesh 会拒绝）；需要重算共享层时走 prod 的 `transform` / `parse` / `mig-flex` 或平台 promotion。
 
 ### 3.2 PR
 
