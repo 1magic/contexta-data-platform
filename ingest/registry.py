@@ -27,10 +27,30 @@
 
 from __future__ import annotations
 
+import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
+
+
+def _resolve_env(value: str) -> str:
+    """把字符串里的 ${ENV} / ${ENV:-default} 替换成环境变量值。
+
+    只支持两种形式：
+        ${VAR}              → 环境变量值，缺则空串
+        ${VAR:-default}     → 环境变量值，缺则 default
+    """
+
+    def repl(match: re.Match[str]) -> str:
+        body = match.group(1)
+        if ":-" in body:
+            var, default = body.split(":-", 1)
+            return os.environ.get(var, default)
+        return os.environ.get(body, "")
+
+    return re.sub(r"\$\{([^}]+)\}", repl, value)
 
 SOURCES_DIR = Path(__file__).resolve().parents[1] / "sources"
 # 业务库镜像源放在子目录：`list_sources()` 只 glob 顶层，daemon 不会把它们当契约源建 asset。
@@ -159,8 +179,8 @@ def parse_spec(source_id: str, data: dict) -> SourceSpec:
     bucket = ""
     prefix = ""
     if ctype == "s3":
-        bucket = _require(connector, "bucket")
-        prefix = str(connector.get("prefix") or "")
+        bucket = _resolve_env(_require(connector, "bucket"))
+        prefix = _resolve_env(str(connector.get("prefix") or ""))
     else:
         if not connector.get("credential_ref"):
             raise SourceSpecError(

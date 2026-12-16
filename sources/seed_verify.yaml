@@ -17,7 +17,7 @@ serving: false
 
 connector:
   type: s3
-  bucket: contexta-landing
+  bucket: ${S3_LANDING_BUCKET:-contexta-landing}
   prefix: _verify/
 
 defaults:

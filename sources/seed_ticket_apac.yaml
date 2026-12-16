@@ -18,7 +18,7 @@ serving: true    # 工单事件的正文同样进检索（事件本身就是运�
 
 connector:
   type: s3
-  bucket: contexta-landing
+  bucket: ${S3_LANDING_BUCKET:-contexta-landing}
   prefix: seed_ticket_apac/
 
 # 事件源的缺省策略。

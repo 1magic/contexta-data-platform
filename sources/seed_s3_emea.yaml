@@ -23,7 +23,7 @@ serving: true    # 欧非区的真实语料
 
 connector:
   type: s3
-  bucket: contexta-landing
+  bucket: ${S3_LANDING_BUCKET:-contexta-landing}
   prefix: seed_s3_emea/
 
 defaults:

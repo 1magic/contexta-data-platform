@@ -14,7 +14,7 @@ serving: true    # 亚太区的真实语料，用户问到的就是这些文档
 
 connector:
   type: s3
-  bucket: contexta-landing
+  bucket: ${S3_LANDING_BUCKET:-contexta-landing}
   prefix: seed_s3_apac/
 
 # 缺省策略：**只放源侧真正声明过的东西**，不放"我们猜的默认值"。

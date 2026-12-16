@@ -19,6 +19,25 @@ def test_s3_spec() -> None:
     assert spec.location == "s3://b/p/"
 
 
+def test_s3_bucket_env_substitution(monkeypatch) -> None:
+    monkeypatch.setenv("S3_LANDING_BUCKET", "contexta-test-landing")
+    spec = parse_spec(
+        "biz",
+        {**BASE, "connector": {"type": "s3", "bucket": "${S3_LANDING_BUCKET:-contexta-landing}", "prefix": "p/"}},
+    )
+    assert spec.bucket == "contexta-test-landing"
+    assert spec.root == "contexta-test-landing/p/"
+
+
+def test_s3_bucket_env_default(monkeypatch) -> None:
+    monkeypatch.delenv("S3_LANDING_BUCKET", raising=False)
+    spec = parse_spec(
+        "biz",
+        {**BASE, "connector": {"type": "s3", "bucket": "${S3_LANDING_BUCKET:-contexta-landing}", "prefix": "p/"}},
+    )
+    assert spec.bucket == "contexta-landing"
+
+
 def test_postgres_spec() -> None:
     spec = parse_spec(
         "biz",
