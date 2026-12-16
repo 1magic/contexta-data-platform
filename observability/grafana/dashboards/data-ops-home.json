@@ -1,0 +1,340 @@
+{
+  "title": "Contexta · Data Ops Home",
+  "uid": "contexta-data-ops-home",
+  "tags": [
+    "contexta",
+    "data-ops",
+    "home"
+  ],
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "links": [
+    {
+      "title": "Data Ops Home",
+      "type": "link",
+      "url": "/d/contexta-data-ops-home",
+      "targetBlank": false
+    },
+    {
+      "title": "Dagster",
+      "type": "link",
+      "url": "http://localhost:3000",
+      "targetBlank": true
+    },
+    {
+      "title": "Trino",
+      "type": "link",
+      "url": "http://localhost:8080",
+      "targetBlank": true
+    },
+    {
+      "title": "Logs",
+      "type": "link",
+      "url": "/d/contexta-logs",
+      "targetBlank": false
+    },
+    {
+      "title": "Alertmanager",
+      "type": "link",
+      "url": "http://localhost:9093",
+      "targetBlank": true
+    },
+    {
+      "title": "Ops Home",
+      "type": "link",
+      "url": "/d/contexta-ops-home",
+      "targetBlank": false
+    }
+  ],
+  "panels": [
+    {
+      "type": "stat",
+      "title": "Ingest failures",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum(contexta_ingest_failures)",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Open bad cases",
+      "gridPos": {
+        "x": 4,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "contexta_bad_cases_open",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "High-severity bad cases",
+      "gridPos": {
+        "x": 8,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "contexta_bad_cases_high_severity_open",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Index / data pairing",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "contexta_index_data_pairing_ok",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Ready chunks",
+      "gridPos": {
+        "x": 16,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum(contexta_index_chunks)",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Latest eval passed",
+      "gridPos": {
+        "x": 20,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "max(contexta_eval_report_latest_info{passed=\"true\"})",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Ingest freshness lag (s)",
+      "gridPos": {
+        "x": 0,
+        "y": 4,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "time() - contexta_ingest_last_success_timestamp_seconds",
+          "refId": "A",
+          "legendFormat": "{{source}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Ingest consecutive failures",
+      "gridPos": {
+        "x": 12,
+        "y": 4,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "contexta_ingest_failures",
+          "refId": "A",
+          "legendFormat": "{{source}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Run evidence last success age (s)",
+      "gridPos": {
+        "x": 0,
+        "y": 12,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "time() - contexta_run_evidence_last_success_timestamp_seconds",
+          "refId": "A",
+          "legendFormat": "{{source}} / {{stage}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Contract violations rows",
+      "gridPos": {
+        "x": 12,
+        "y": 12,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "contexta_contract_violations_rows",
+          "refId": "A",
+          "legendFormat": "{{source}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Latest eval metrics",
+      "gridPos": {
+        "x": 0,
+        "y": 20,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "contexta_eval_metric",
+          "refId": "A",
+          "legendFormat": "{{metric}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Model deployment last success age (s)",
+      "gridPos": {
+        "x": 12,
+        "y": 20,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "time() - contexta_model_deployment_last_success_timestamp_seconds",
+          "refId": "A",
+          "legendFormat": "{{env}}"
+        }
+      ]
+    },
+    {
+      "type": "text",
+      "title": "数据作业入口 / Data Ops Links",
+      "gridPos": {
+        "x": 0,
+        "y": 28,
+        "w": 24,
+        "h": 14
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "## 日常工作台\n- [Dagster UI（run / asset / 重跑）](http://localhost:3000)\n- [Trino UI（只读核对）](http://localhost:8080)\n- [Logs 看板](/d/contexta-logs)\n- [Data Pipelines 看板](/d/contexta-data-pipelines)\n- [Eval & Quality 看板](/d/contexta-eval-quality)\n- [RAG Service 看板](/d/contexta-rag-service)\n\n## 契约与文档\n- [表清单 table-catalog](https://github.com/1magic/contexta-data-platform/blob/main/catalog/table-catalog.md)\n- [源注册表 sources/](https://github.com/1magic/contexta-data-platform/tree/main/sources)\n- [模型包 manifest / 输出 schema](https://github.com/1magic/contexta-data-model)\n- [数据作业 Runbooks](https://github.com/1magic/contexta-data-platform/tree/main/docs/runbooks/data-ops)\n\n## 告警与观测\n- [Alertmanager](http://localhost:9093)\n- [Prometheus](http://localhost:9090)\n- [Loki](http://localhost:3100)\n- [平台 Ops Home](/d/contexta-ops-home)\n\n> 数据作业运维只通过受控入口操作（Dagster / Trino 只读 / 受控脚本），不做 DDL、不接触 secrets / state。\n"
+      }
+    }
+  ]
+}

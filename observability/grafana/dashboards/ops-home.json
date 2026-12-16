@@ -20,6 +20,12 @@
       "targetBlank": false
     },
     {
+      "title": "Data Ops",
+      "type": "link",
+      "url": "/d/contexta-data-ops-home",
+      "targetBlank": false
+    },
+    {
       "title": "Swagger",
       "type": "link",
       "url": "http://localhost:8000/docs",
@@ -274,7 +280,7 @@
       },
       "options": {
         "mode": "markdown",
-        "content": "## 观测看板\n- [Platform Overview](/d/contexta-platform-overview)\n- [Data Pipelines](/d/contexta-data-pipelines)\n- [Model & Release](/d/contexta-model-release)\n- [RAG Service](/d/contexta-rag-service)\n- [Eval & Quality](/d/contexta-eval-quality)\n- [Logs](/d/contexta-logs)\n\n## 观测工具\n- [Prometheus](http://localhost:9090)\n- [Alertmanager](http://localhost:9093)\n- [Tempo](http://localhost:3200)\n- [Loki](http://localhost:3100)\n- [Grafana Explore](/explore)\n\n## 组件 UI（独立保留，非合并）\n- [Swagger API 文档](http://localhost:8000/docs)\n- [Dagster UI](http://localhost:3000)\n- [Trino UI](http://localhost:8080)\n- [MinIO Console](http://localhost:9001)\n- [Nessie UI](http://localhost:19120)\n\n## 运维文档与账本\n- [Runbook 索引](https://github.com/1magic/contexta-data-platform/blob/main/docs/runbooks/README.md)\n- [平台 runbooks](https://github.com/1magic/contexta-data-platform/tree/main/docs/runbooks/platform)\n- [数据作业 runbooks](https://github.com/1magic/contexta-data-platform/tree/main/docs/runbooks/data-ops)\n- [ADR 0015 可观测与运维边界](https://github.com/1magic/contexta-data-platform/blob/main/docs/adr/0015-observability-and-ops-boundary.md)\n\n> 组件入口按本地默认端口配置；生产环境请通过认证反代/VPN 访问，并按实际域名调整链接。\n"
+        "content": "## 角色首页\n- [Data Ops Home](/d/contexta-data-ops-home)\n\n## 观测看板\n- [Platform Overview](/d/contexta-platform-overview)\n- [Data Pipelines](/d/contexta-data-pipelines)\n- [Model & Release](/d/contexta-model-release)\n- [RAG Service](/d/contexta-rag-service)\n- [Eval & Quality](/d/contexta-eval-quality)\n- [Logs](/d/contexta-logs)\n\n## 观测工具\n- [Prometheus](http://localhost:9090)\n- [Alertmanager](http://localhost:9093)\n- [Tempo](http://localhost:3200)\n- [Loki](http://localhost:3100)\n- [Grafana Explore](/explore)\n\n## 组件 UI（独立保留，非合并）\n- [Swagger API 文档](http://localhost:8000/docs)\n- [Dagster UI](http://localhost:3000)\n- [Trino UI](http://localhost:8080)\n- [MinIO Console](http://localhost:9001)\n- [Nessie UI](http://localhost:19120)\n\n## 运维文档与账本\n- [Runbook 索引](https://github.com/1magic/contexta-data-platform/blob/main/docs/runbooks/README.md)\n- [平台 runbooks](https://github.com/1magic/contexta-data-platform/tree/main/docs/runbooks/platform)\n- [数据作业 runbooks](https://github.com/1magic/contexta-data-platform/tree/main/docs/runbooks/data-ops)\n- [ADR 0015 可观测与运维边界](https://github.com/1magic/contexta-data-platform/blob/main/docs/adr/0015-observability-and-ops-boundary.md)\n\n> 组件入口按本地默认端口配置；生产环境请通过认证反代/VPN 访问，并按实际域名调整链接。\n"
       }
     }
   ]

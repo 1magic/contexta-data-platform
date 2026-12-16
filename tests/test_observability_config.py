@@ -45,6 +45,7 @@ def test_all_grafana_dashboards_parse_with_panels():
         "contexta-eval-quality",
         "contexta-logs",
         "contexta-ops-home",
+        "contexta-data-ops-home",
     }
     for p in files:
         doc = json.loads(p.read_text(encoding="utf-8"))
@@ -57,8 +58,15 @@ def test_all_grafana_dashboards_parse_with_panels():
     home = json.loads((ROOT / "observability/grafana/dashboards/ops-home.json").read_text(encoding="utf-8"))
     assert home.get("links"), "ops-home must expose component UI links"
     text = json.dumps(home, ensure_ascii=False)
-    for needle in ("localhost:8000/docs", "localhost:8080", "localhost:9001", "localhost:19120", "Alertmanager"):
+    for needle in ("localhost:8000/docs", "localhost:8080", "localhost:9001", "localhost:19120",
+                   "Alertmanager", "contexta-data-ops-home"):
         assert needle in text, needle
+    data = json.loads((ROOT / "observability/grafana/dashboards/data-ops-home.json").read_text(encoding="utf-8"))
+    assert data.get("links"), "data-ops-home must expose operational links"
+    dtext = json.dumps(data, ensure_ascii=False)
+    for needle in ("localhost:3000", "localhost:8080", "contexta-logs", "runbooks/data-ops",
+                   "table-catalog", "sources"):
+        assert needle in dtext, needle
 
 
 def test_observability_compose_declares_owner_services():

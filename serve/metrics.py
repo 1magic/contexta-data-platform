@@ -459,6 +459,24 @@ def _query_business() -> str:
                     except Exception:  # noqa: BLE001
                         pass
 
+            bad = _try_query(
+                conn,
+                "SELECT count(*) FILTER (WHERE status IN ('open', 'triaged')), "
+                "count(*) FILTER (WHERE status IN ('open', 'triaged') AND severity = 3) "
+                "FROM ops.bad_case",
+            )
+            if bad is not None and bad:
+                lines.append(_gauge(
+                    "contexta_bad_cases_open",
+                    {"env": ENV},
+                    bad[0][0] or 0,
+                ))
+                lines.append(_gauge(
+                    "contexta_bad_cases_high_severity_open",
+                    {"env": ENV},
+                    bad[0][1] or 0,
+                ))
+
             evidence = _try_query(
                 conn,
                 "SELECT source_id, stage, EXTRACT(EPOCH FROM max(finished_at)) "

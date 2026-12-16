@@ -33,7 +33,7 @@ make -C infra obs-down STACK=test        # 停完整档
 | Alertmanager | http://localhost:9093 | 按 `owner` 路由：`platform` / `data-ops` |
 | Tempo | http://localhost:3200 | OTLP trace 存储（168h block retention） |
 | OTel Collector | 4317 (gRPC) / 4318 (HTTP) | 接收 OTLP traces → Tempo |
-| Grafana | http://localhost:3001 | 7 张看板；默认首页 `Contexta · Ops Home`（admin/admin） |
+| Grafana | http://localhost:3001 | 8 张看板；默认首页 `Contexta · Ops Home`，数据作业入口 `Contexta · Data Ops Home`（admin/admin） |
 | Loki | http://localhost:3100 | 日志存储（Promtail 从 Docker socket 采集容器日志） |
 | Promtail | — | Docker → Loki 日志采集 |
 
@@ -47,6 +47,14 @@ make -C infra obs-down STACK=test        # 停完整档
 - 配置校验：`make -C infra obs-check STACK=test`（compose config + promtool + 配置单测）。
 - 本地/CI 没有 Prometheus/Grafana 时：`/metrics`、`CONTEXTA_OTEL_EXPORT=file|console` 与
   `CONTEXTA_TRACE_LOG` 仍可独立工作；观测组件不可用不影响业务请求。
+
+## 角色首页
+
+- **Platform Ops Home**（默认首页）：`Contexta · Ops Home` —— 平台健康/指标采集/索引配对/活跃告警/部署/评测
+  状态卡 + 观测看板/工具 + 组件 UI（Swagger/Dagster/Trino/MinIO/Nessie）+ 平台 runbooks。
+- **Data Ops Home**：`Contexta · Data Ops Home`（Ops Home 顶部链接可跳转）—— 接入新鲜度/失败、契约违规、
+  run evidence 新鲜度、索引/配对、评测与坏例、Dagster/Trino/Logs/表清单/sources/数据作业 runbooks。
+- 组件 UI 仍各自独立，不做功能合并；入口 URL 按本地默认端口编写，生产请放在认证反代/VPN 后并改成实际域名。
 
 ## 访问控制
 

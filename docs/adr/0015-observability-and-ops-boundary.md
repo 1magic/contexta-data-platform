@@ -82,7 +82,7 @@ Contexta 的组件自带 UI（Swagger / Dagster UI / Trino UI / MinIO Console / 
 - `serve/rag.py`：RAG 请求/延迟/引用/最高分指标，日志中问题文本改为 `q_len/q_hash`；
 - `verify/m36_observability.py` + `make verify-observability`（已加入 `QUICK`）：17 项验收；
 - `observability/` 可选栈配置：Prometheus 抓取/告警规则（带 owner/severity/runbook）、Alertmanager 按 owner 路由、
-  Tempo + OTel Collector（OTLP traces）、Loki + Promtail（Docker 日志采集）、Grafana provisioning 与 5 张看板；
+  Tempo + OTel Collector（OTLP traces）、Loki + Promtail（Docker 日志采集）、Grafana provisioning 与 8 张看板；
   `make obs-up-core`（Prometheus + Grafana）/ `make obs-up`（完整档）与对应 down 目标。
   已在本地 test 栈实测：Prometheus 抓取/规则、Alertmanager、Tempo 接收 OTLP、Loki 收到容器日志、Grafana 三个数据源与看板加载。
 - 只读观测 PG 角色：迁移 `0024_observer_role.sql` 创建 `contexta_observer`（ops/gov/idx 只读、无写/DDL/mig 权限）；
@@ -95,5 +95,8 @@ Contexta 的组件自带 UI（Swagger / Dagster UI / Trino UI / MinIO Console / 
 - RAG 分阶段耗时指标 `contexta_rag_stage_duration_seconds{stage}`（并加 RAG 看板面板）；
 - Grafana 新增 `Contexta · Ops Home` 作为默认首页（状态卡 + 观测/组件 UI/runbook 聚合入口；
   组件 UI 仍独立，不做功能合并）；
+- 数据作业角色入口 `Contexta · Data Ops Home`（数据新鲜度/失败/契约违规/run evidence/评测/坏例 +
+  Dagster/Trino/Logs/表清单/runbook），新增 gauge `contexta_bad_cases_open` /
+  `contexta_bad_cases_high_severity_open`；
 - Alertmanager 路由已用本地 receiver 实测：platform → `/platform-alerts`，data-ops → `/data-ops-alerts`；
 - 观测端口默认绑定 `127.0.0.1`（生产需放在认证网关/VPN 后面），`obs-check` 校验配置。
