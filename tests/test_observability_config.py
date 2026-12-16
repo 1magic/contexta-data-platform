@@ -44,12 +44,21 @@ def test_all_grafana_dashboards_parse_with_panels():
         "contexta-rag-service",
         "contexta-eval-quality",
         "contexta-logs",
+        "contexta-ops-home",
     }
     for p in files:
         doc = json.loads(p.read_text(encoding="utf-8"))
         assert doc.get("panels"), p.name
         for panel in doc["panels"]:
+            if panel.get("type") in ("text", "row"):
+                continue
             assert panel.get("targets"), f"{p.name}:{panel.get('title')} missing targets"
+
+    home = json.loads((ROOT / "observability/grafana/dashboards/ops-home.json").read_text(encoding="utf-8"))
+    assert home.get("links"), "ops-home must expose component UI links"
+    text = json.dumps(home, ensure_ascii=False)
+    for needle in ("localhost:8000/docs", "localhost:8080", "localhost:9001", "localhost:19120", "Alertmanager"):
+        assert needle in text, needle
 
 
 def test_observability_compose_declares_owner_services():

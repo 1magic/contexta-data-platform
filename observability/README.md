@@ -33,7 +33,7 @@ make -C infra obs-down STACK=test        # 停完整档
 | Alertmanager | http://localhost:9093 | 按 `owner` 路由：`platform` / `data-ops` |
 | Tempo | http://localhost:3200 | OTLP trace 存储（168h block retention） |
 | OTel Collector | 4317 (gRPC) / 4318 (HTTP) | 接收 OTLP traces → Tempo |
-| Grafana | http://localhost:3001 | 6 张看板（admin/admin，默认只读使用） |
+| Grafana | http://localhost:3001 | 7 张看板；默认首页 `Contexta · Ops Home`（admin/admin） |
 | Loki | http://localhost:3100 | 日志存储（Promtail 从 Docker socket 采集容器日志） |
 | Promtail | — | Docker → Loki 日志采集 |
 

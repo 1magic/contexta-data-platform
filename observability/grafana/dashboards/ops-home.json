@@ -1,0 +1,281 @@
+{
+  "title": "Contexta · Ops Home",
+  "uid": "contexta-ops-home",
+  "tags": [
+    "contexta",
+    "home"
+  ],
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "links": [
+    {
+      "title": "Obs Home",
+      "type": "link",
+      "url": "/d/contexta-ops-home",
+      "targetBlank": false
+    },
+    {
+      "title": "Swagger",
+      "type": "link",
+      "url": "http://localhost:8000/docs",
+      "targetBlank": true
+    },
+    {
+      "title": "Dagster",
+      "type": "link",
+      "url": "http://localhost:3000",
+      "targetBlank": true
+    },
+    {
+      "title": "Trino",
+      "type": "link",
+      "url": "http://localhost:8080",
+      "targetBlank": true
+    },
+    {
+      "title": "MinIO",
+      "type": "link",
+      "url": "http://localhost:9001",
+      "targetBlank": true
+    },
+    {
+      "title": "Nessie",
+      "type": "link",
+      "url": "http://localhost:19120",
+      "targetBlank": true
+    },
+    {
+      "title": "Alertmanager",
+      "type": "link",
+      "url": "http://localhost:9093",
+      "targetBlank": true
+    },
+    {
+      "title": "Prometheus",
+      "type": "link",
+      "url": "http://localhost:9090",
+      "targetBlank": true
+    }
+  ],
+  "panels": [
+    {
+      "type": "stat",
+      "title": "API up",
+      "description": "",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "up{job=\"contexta-api\"}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Metrics collector PG",
+      "description": "",
+      "gridPos": {
+        "x": 4,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "contexta_metrics_collector_pg_ok",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Index / data pairing",
+      "description": "",
+      "gridPos": {
+        "x": 8,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "contexta_index_data_pairing_ok",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Firing alerts (rules)",
+      "description": "",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "count(ALERTS{alertstate=\"firing\"})",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Ready chunks",
+      "description": "",
+      "gridPos": {
+        "x": 16,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum(contexta_index_chunks)",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Ingest failures",
+      "description": "",
+      "gridPos": {
+        "x": 20,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum(contexta_ingest_failures)",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Latest deploy success (age s)",
+      "description": "",
+      "gridPos": {
+        "x": 0,
+        "y": 4,
+        "w": 12,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "time() - max(contexta_model_deployment_last_success_timestamp_seconds)",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Eval latest passed",
+      "description": "",
+      "gridPos": {
+        "x": 12,
+        "y": 4,
+        "w": 12,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "max(contexta_eval_report_latest_info{passed=\"true\"})",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "type": "text",
+      "title": "运维入口 / Operations Links",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 24,
+        "h": 16
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "## 观测看板\n- [Platform Overview](/d/contexta-platform-overview)\n- [Data Pipelines](/d/contexta-data-pipelines)\n- [Model & Release](/d/contexta-model-release)\n- [RAG Service](/d/contexta-rag-service)\n- [Eval & Quality](/d/contexta-eval-quality)\n- [Logs](/d/contexta-logs)\n\n## 观测工具\n- [Prometheus](http://localhost:9090)\n- [Alertmanager](http://localhost:9093)\n- [Tempo](http://localhost:3200)\n- [Loki](http://localhost:3100)\n- [Grafana Explore](/explore)\n\n## 组件 UI（独立保留，非合并）\n- [Swagger API 文档](http://localhost:8000/docs)\n- [Dagster UI](http://localhost:3000)\n- [Trino UI](http://localhost:8080)\n- [MinIO Console](http://localhost:9001)\n- [Nessie UI](http://localhost:19120)\n\n## 运维文档与账本\n- [Runbook 索引](https://github.com/1magic/contexta-data-platform/blob/main/docs/runbooks/README.md)\n- [平台 runbooks](https://github.com/1magic/contexta-data-platform/tree/main/docs/runbooks/platform)\n- [数据作业 runbooks](https://github.com/1magic/contexta-data-platform/tree/main/docs/runbooks/data-ops)\n- [ADR 0015 可观测与运维边界](https://github.com/1magic/contexta-data-platform/blob/main/docs/adr/0015-observability-and-ops-boundary.md)\n\n> 组件入口按本地默认端口配置；生产环境请通过认证反代/VPN 访问，并按实际域名调整链接。\n"
+      }
+    }
+  ]
+}
