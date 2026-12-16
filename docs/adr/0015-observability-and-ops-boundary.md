@@ -86,4 +86,7 @@ Contexta 的组件自带 UI（Swagger / Dagster UI / Trino UI / MinIO Console / 
   `make obs-up-core`（Prometheus + Grafana）/ `make obs-up`（完整档）与对应 down 目标。
   已在本地 test 栈实测：Prometheus 抓取/规则、Alertmanager、Tempo 接收 OTLP、Loki 收到容器日志、Grafana 三个数据源与看板加载。
 - 只读观测 PG 角色：迁移 `0024_observer_role.sql` 创建 `contexta_observer`（ops/gov/idx 只读、无写/DDL/mig 权限）；
-  `verify-observability` 含权限边界断言；Spark job_runner / ctx deploy 补结构化事件与 span。
+  `verify-observability` 含权限边界断言。
+- 流水线埋点：`ctx deploy` 的 `deploy.plan` span + started/completed/failed 事件；Spark job_runner 的
+  `spark.job` span + 事件（Dagster 将 run_id 作为 `CONTEXTA_TRACE_ID` 透传给子进程）；ingest.run 的
+  `ingest.run` span + completed/failed 事件；parse.run 的 span + `parse.completed` 事件。

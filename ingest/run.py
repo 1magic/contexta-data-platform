@@ -28,7 +28,10 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+import time
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Iterator
@@ -68,9 +71,55 @@ def run(
     inject_failure: str | None = None,
     quiet: bool = False,
 ) -> int:
+    from serve import logging_json, tracing
+
+    tracing.setup()
+    trace_id = os.environ.get("CONTEXTA_TRACE_ID") or uuid.uuid4().hex[:16]
+    started = time.perf_counter()
+    with tracing.span("ingest.run", **{
+        tracing.TRACE_ID_ATTR: trace_id,
+        "ingest.source": source_id,
+        "ingest.ignore_cursor": bool(ignore_cursor),
+    }) as sp:
+        rc = _run_impl(
+            source_id,
+            batch_id=batch_id,
+            ignore_cursor=ignore_cursor,
+            inject_failure=inject_failure,
+            quiet=quiet,
+            trace_id=trace_id,
+        )
+        if rc != 0:
+            tracing.mark_error(sp, f"ingest_exit_{rc}")
+        return rc
+
+
+def _run_impl(
+    source_id: str,
+    *,
+    batch_id: str | None = None,
+    ignore_cursor: bool = False,
+    inject_failure: str | None = None,
+    quiet: bool = False,
+    trace_id: str = "",
+) -> int:
+    from serve import logging_json
+
+    started = time.perf_counter()
+
     def say(msg: str) -> None:
         if not quiet:
             print(msg)
+
+    def event(name: str, **fields) -> None:
+        if not quiet:
+            logging_json.log_event(
+                name,
+                service="contexta-ingest",
+                component="ingest.run",
+                trace_id=trace_id,
+                **fields,
+            )
 
     try:
         spec = registry.load(source_id)
@@ -103,6 +152,9 @@ def run(
 
             if not objects:
                 say("   没有新对象，正常结束（水位不动 —— 没东西可推）")
+                event("ingest.completed", source=spec.source_id, contract=spec.contract,
+                      batch_id=bid, rows_read=0, rows_accepted=0, rows_rejected=0,
+                      rows_landed=0, rows_duplicated=0, status="noop")
                 return 0
 
             # ---------------- ② gate ----------------
@@ -167,17 +219,37 @@ def run(
 
             say(f"\n完成：{len(objects)} 取 → {len(outcome.accepted)} 过 → "
                 f"{result.rows_landed} 落，{len(outcome.rejected)} 拒")
+            event(
+                "ingest.completed",
+                source=spec.source_id,
+                contract=spec.contract,
+                batch_id=bid,
+                rows_read=len(objects),
+                rows_accepted=len(outcome.accepted),
+                rows_rejected=len(outcome.rejected),
+                rows_landed=result.rows_landed,
+                rows_duplicated=result.rows_duplicated,
+                commit=result.commit_hash,
+                status="ok",
+                duration_ms=round((time.perf_counter() - started) * 1000, 2),
+            )
             return 0
 
         except InjectedFailure as e:
             failures = db.bump_failure(conn, spec.source_id)
             say(f"\n[INJECTED] 在 {e} 阶段人为失败。连续失败 {failures} 次；"
                 f"水位没有推进（这是对的）。")
+            event("ingest.failed", level="ERROR", source=spec.source_id, batch_id=bid,
+                  error_type="InjectedFailure", stage=str(e), consecutive_failures=failures,
+                  exit_code=6)
             return 6
         except Exception as e:  # noqa: BLE001
             failures = db.bump_failure(conn, spec.source_id)
             say(f"\n[FAIL] {type(e).__name__}: {str(e)[:300]}")
             say(f"       连续失败 {failures} 次；水位没有推进。")
+            event("ingest.failed", level="ERROR", source=spec.source_id, batch_id=bid,
+                  error_type=type(e).__name__, error=str(e)[:300],
+                  consecutive_failures=failures, exit_code=5)
             return 5
 
 

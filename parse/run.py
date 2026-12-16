@@ -225,6 +225,22 @@ def _to_arrow(rows: list[dict]) -> arrow.Table:
 
 def parse_all(limit: int = 0, force: bool = False, source_id: str = "") -> ParseResult:
     """解析当前所有未解析过的文档。`limit` 给冒烟用，`force` 给验证用。"""
+    from serve import tracing
+
+    with tracing.span("parse.run", **{
+        "parse.limit": int(limit),
+        "parse.force": bool(force),
+        "parse.source": source_id or "*",
+    }) as sp:
+        result = _parse_all_impl(limit=limit, force=force, source_id=source_id)
+        tracing.annotate(sp, **{
+            "parse.parsed": result.parsed,
+            "parse.skipped": result.skipped,
+        })
+        return result
+
+
+def _parse_all_impl(limit: int = 0, force: bool = False, source_id: str = "") -> ParseResult:
     ensure()
     objects = content_versions(source_id)
     if not objects:
@@ -288,9 +304,31 @@ def main(argv: list[str]) -> int:
         print("用法：python -m parse.run [--limit N] [--force] [--source <source_id>]")
         return 0
 
+    import os
+    import time
+    import uuid
+
+    from serve import logging_json, tracing
+
+    tracing.setup()
+    trace_id = os.environ.get("CONTEXTA_TRACE_ID") or uuid.uuid4().hex[:16]
+    started = time.perf_counter()
     cfg = config()
     print(f"湖仓 {cfg.catalog_uri}｜对象表 {OBJECT_TABLE[0]}.{OBJECT_TABLE[1]} → {TEXT_TABLE[0]}.{TEXT_TABLE[1]}")
-    r = parse_all(limit=limit, force=force, source_id=source_id)
+    with tracing.span("parse.main", **{tracing.TRACE_ID_ATTR: trace_id}):
+        r = parse_all(limit=limit, force=force, source_id=source_id)
+    logging_json.log_event(
+        "parse.completed",
+        service="contexta-parse",
+        component="parse.run",
+        trace_id=trace_id,
+        parsed=r.parsed,
+        skipped=r.skipped,
+        by_status=r.by_status,
+        failures=len(r.failures),
+        commit=r.commit_hash,
+        duration_ms=round((time.perf_counter() - started) * 1000, 2),
+    )
     print(f"解析 {r.parsed} 行｜跳过（已解析）{r.skipped}｜状态 {r.by_status or '（无写入）'}")
     if r.failures:
         print(f"未成功的 {len(r.failures)} 份：")

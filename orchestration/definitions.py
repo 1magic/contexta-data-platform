@@ -780,6 +780,8 @@ def _make_mig_asset(contract: str, job_module: str, upstream_asset_name: str):
                 repo_root=DATA_MODEL,
                 app_name=f"contexta-mig-{contract}",
             )
+            # 把 Dagster run_id 作为业务 trace_id 传给 Spark 子进程，日志/trace 可互查。
+            env["CONTEXTA_TRACE_ID"] = str(getattr(context, "run_id", "") or "").replace("-", "")[:16]
             context.log.info(f"提交 Spark 清洗：{' '.join(cmd)}")
 
             # 不设 timeout：真实清洗作业能跑很久，掐断它只会留下半张表。
