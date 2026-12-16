@@ -23,6 +23,7 @@ def test_metrics_render_exposes_http_and_rag_series(monkeypatch):
         unknown=0,
         top_score=0.8,
     )
+    metrics.record_rag_stage("retrieve", 0.012)
     text = metrics.render()
     assert "contexta_http_requests_total" in text
     assert 'route="/rag/test-route"' in text
@@ -31,6 +32,8 @@ def test_metrics_render_exposes_http_and_rag_series(monkeypatch):
     assert 'strategy="ident"' in text
     assert "contexta_rag_citations_total" in text
     assert "contexta_rag_top_score_bucket" in text
+    assert "contexta_rag_stage_duration_seconds_bucket" in text
+    assert 'stage="retrieve"' in text
     assert "contexta_business_stub 1" in text
     # 高基数/敏感字段不能出现在指标 label 里
     assert "trace_id" not in text.lower()

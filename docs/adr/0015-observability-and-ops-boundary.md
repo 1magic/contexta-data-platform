@@ -92,3 +92,6 @@ Contexta 的组件自带 UI（Swagger / Dagster UI / Trino UI / MinIO Console / 
   `ingest.run` span + completed/failed 事件；parse.run 的 span + `parse.completed` 事件。
 - Grafana 6 张看板（新增 Logs）与 Loki→Tempo 派生字段（`otel_trace_id`）；`make obs-check` 校验
   compose / promtool / 配置单测；可选 OTLP exporter 依赖在 `infra/requirements-observability.txt`。
+- RAG 分阶段耗时指标 `contexta_rag_stage_duration_seconds{stage}`（并加 RAG 看板面板）；
+- Alertmanager 路由已用本地 receiver 实测：platform → `/platform-alerts`，data-ops → `/data-ops-alerts`；
+- 观测端口默认绑定 `127.0.0.1`（生产需放在认证网关/VPN 后面），`obs-check` 校验配置。

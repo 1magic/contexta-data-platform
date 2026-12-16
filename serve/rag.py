@@ -565,6 +565,7 @@ def answer(
         "rag.mode": mode or DEFAULT_MODE,
         "rag.top_k": top_k,
     }) as root:
+        _t_retrieve = time.perf_counter()
         with tracing.span("retrieve") as sp_ret:
             hits, release, strategy = retrieve(question, top_k, mode=mode,
                                                fusion_kwargs=fusion_kwargs)
@@ -573,6 +574,7 @@ def answer(
                 "retrieval.hits": len(hits),
                 "index.release_id": release.get("index_release_id") or "none",
             })
+        metrics.record_rag_stage("retrieve", time.perf_counter() - _t_retrieve)
         # 快照**在这里就拍**，不是等到最后。理由：拒答那三条分支也要有快照 ——
         # 「这个问句当时一条都没召回」正是最该被复现的一类坏例，
         # 而如果只在成功路径上拍，它恰恰是唯一拍不到的。
@@ -596,10 +598,12 @@ def answer(
             return result
 
         # ② 引用校验。抛 = 校验本身做不了 → 拒答（fail-closed，理由见 citations.py）。
+        _t_validate = time.perf_counter()
         with tracing.span("validate") as sp_val:
             try:
                 validated = ct.validate(hits)
             except ct.AnchorUnavailable as e:
+                metrics.record_rag_stage("validate", time.perf_counter() - _t_validate)
                 # 校验做不了要标成 error（它真的是故障），但**拒答不是错误** ——
                 # 拒答是这套系统按设计给出的结果，标成 ERROR 会让告警天天响。
                 tracing.mark_error(sp_val, f"anchor_check_unavailable: {e.reason}")
@@ -617,6 +621,7 @@ def answer(
                 "citations.kept": len(validated.citations),
                 "citations.dropped": len(validated.dropped),
             })
+        metrics.record_rag_stage("validate", time.perf_counter() - _t_validate)
 
         # ③ 全被剔掉 = 这一批命中都指不回原文 → 拒答。局部坏的不拒（见 citations.validate）。
         if validated.all_dropped:
@@ -643,6 +648,7 @@ def answer(
         #
         #    它失败时**放行**（answerable=True + skipped 记原因），不拒答：
         #    判定是额外的保险，保险柜坏了不该把门焊死。
+        _t_judge = time.perf_counter()
         with tracing.span("judge") as sp_j:
             verdict = jg.judge_answerable(question, evidence, release.get("vector_top1"))
             tracing.annotate(sp_j, **{
@@ -651,6 +657,7 @@ def answer(
                 "judge.skipped": verdict.skipped or "",
                 "judge.answerable": verdict.answerable,
             })
+        metrics.record_rag_stage("judge", time.perf_counter() - _t_judge)
         if not verdict.answerable:
             result = _refuse(tid, "judge_unanswerable", release, strategy,
                              retrieved=snap, judge=verdict.judge,
@@ -669,6 +676,7 @@ def answer(
         provider = llm.get_provider(provider_name)
         degraded = False
         degraded_reason = None
+        _t_generate = time.perf_counter()
         with tracing.span("generate") as sp_gen:
             tracing.annotate(sp_gen, **{"llm.provider": provider.name,
                                         "llm.evidence": len(evidence)})
@@ -686,6 +694,7 @@ def answer(
                 tracing.annotate(sp_gen, **{"llm.degraded": True,
                                             "llm.degraded_reason": e.reason})
                 text_answer = _fallback_answer(question, validated.citations)
+        metrics.record_rag_stage("generate", time.perf_counter() - _t_generate)
 
         unknown = _unknown_citation_numbers(text_answer, validated.citations)
 

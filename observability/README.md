@@ -47,3 +47,10 @@ make -C infra obs-down STACK=test        # 停完整档
 - 配置校验：`make -C infra obs-check STACK=test`（compose config + promtool + 配置单测）。
 - 本地/CI 没有 Prometheus/Grafana 时：`/metrics`、`CONTEXTA_OTEL_EXPORT=file|console` 与
   `CONTEXTA_TRACE_LOG` 仍可独立工作；观测组件不可用不影响业务请求。
+
+## 访问控制
+
+- 观测端口默认只绑定 `127.0.0.1`（Prometheus 9090 / Grafana 3001 / Alertmanager 9093 /
+  Tempo 3200 / Loki 3100 / OTLP 4317-4318），不暴露到局域网；
+- 生产环境需要远程访问时，放在带认证/VPN 的反向代理后面，不要把 Grafana/MinIO/Nessie/Trino/Dagster UI 直接暴露公网；
+- Grafana 管理员口令与 Alertmanager webhook URL 属于环境配置，部署时替换默认值。

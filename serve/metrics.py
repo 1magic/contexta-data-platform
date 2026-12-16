@@ -196,6 +196,11 @@ RAG_TOP_SCORE = Histogram(
     ("env", "mode"),
     buckets=(0.0, 0.05, 0.1, 0.2, 0.3, 0.45, 0.58, 0.7, 0.85, 1.0),
 )
+RAG_STAGE_DURATION = Histogram(
+    "contexta_rag_stage_duration_seconds",
+    "RAG stage latency (retrieve/validate/judge/generate)",
+    ("env", "stage"),
+)
 
 _METRICS = (
     HTTP_REQUESTS,
@@ -204,6 +209,7 @@ _METRICS = (
     RAG_DURATION,
     RAG_CITATIONS,
     RAG_TOP_SCORE,
+    RAG_STAGE_DURATION,
 )
 
 
@@ -257,6 +263,13 @@ def record_rag_answer(
             RAG_CITATIONS.inc({"kind": "unknown"}, unknown)
         if top_score is not None:
             RAG_TOP_SCORE.observe({"mode": mode}, float(top_score))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def record_rag_stage(stage: str, duration_seconds: float) -> None:
+    try:
+        RAG_STAGE_DURATION.observe({"stage": str(stage)}, max(0.0, float(duration_seconds)))
     except Exception:  # noqa: BLE001
         pass
 

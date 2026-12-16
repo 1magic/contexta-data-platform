@@ -113,6 +113,27 @@
           "legendFormat": "p95 {{mode}}"
         }
       ]
+    },
+    {
+      "type": "timeseries",
+      "title": "RAG stage P95 latency",
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, stage) (rate(contexta_rag_stage_duration_seconds_bucket[5m])))",
+          "refId": "A",
+          "legendFormat": "{{stage}}"
+        }
+      ]
     }
   ]
 }

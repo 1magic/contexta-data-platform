@@ -11,8 +11,8 @@ services:
     volumes:
       - ../observability/otel-collector/config.yaml:/etc/otelcol/config.yaml:ro
     ports:
-      - "4317:4317"
-      - "4318:4318"
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
@@ -24,8 +24,8 @@ services:
       - ../observability/tempo/tempo.yml:/etc/tempo/tempo.yml:ro
       - tempo_data:/var/tempo
     ports:
-      - "3200:3200"
-      - "4319:4317"
+      - "127.0.0.1:3200:3200"
+      - "127.0.0.1:4319:4317"
 
   loki:
     image: grafana/loki:3.3.2
@@ -35,7 +35,7 @@ services:
       - ../observability/loki/loki.yml:/etc/loki/loki.yml:ro
       - loki_data:/loki
     ports:
-      - "3100:3100"
+      - "127.0.0.1:3100:3100"
 
   promtail:
     image: grafana/promtail:3.3.2
@@ -58,7 +58,7 @@ services:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.retention.time=30d
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
@@ -68,7 +68,7 @@ services:
     volumes:
       - ../observability/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
     ports:
-      - "9093:9093"
+      - "127.0.0.1:9093:9093"
 
   grafana:
     image: grafana/grafana:11.5.1
@@ -82,7 +82,7 @@ services:
       - ../observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
       - grafana_data:/var/lib/grafana
     ports:
-      - "3001:3000"
+      - "127.0.0.1:3001:3000"
     # 核心档只起 Prometheus + Grafana；Tempo 作为可选 trace 数据源不强制一起起。
     depends_on:
       - prometheus
