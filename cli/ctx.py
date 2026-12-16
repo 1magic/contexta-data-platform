@@ -25,6 +25,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 import jsonschema
 import yaml
@@ -239,7 +240,45 @@ def model_test(repo: Path, only: list[str] | None = None) -> int:
     return 0
 
 
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
+
+
+def _is_shared_lakehouse() -> bool:
+    flag = os.environ.get("CONTEXTA_SHARED_LAKEHOUSE")
+    if flag is not None and flag.strip() != "":
+        return flag.strip().lower() in {"1", "true", "yes", "on"}
+    uri = os.environ.get("CONTEXTA_CATALOG_URI", "")
+    host = urlparse(uri).hostname
+    if not host:
+        return False
+    return host not in _LOCAL_HOSTS
+
+
+def _dev_write_guard(action: str) -> int:
+    if not _is_shared_lakehouse():
+        return 0
+    print(
+        f"[ctx dev {action}] 拒绝写入：当前连接的是共享湖仓"
+        "（CONTEXTA_SHARED_LAKEHOUSE=1 或非本地 CONTEXTA_CATALOG_URI）。",
+        file=sys.stderr,
+    )
+    print(
+        "  ADR 0014 D7：共享测试湖仓 raw/bronze 对开发者只读；"
+        "本地 ingest/parse 只能写本地栈 / 沙箱。",
+        file=sys.stderr,
+    )
+    print(
+        "  请切换到本地栈 profile（CONTEXTA_CATALOG_URI 指向 localhost），"
+        "共享 raw 的测试数据由平台 CI 统一灌入。",
+        file=sys.stderr,
+    )
+    return 5
+
+
 def dev_ingest(args: argparse.Namespace) -> int:
+    refused = _dev_write_guard("ingest")
+    if refused:
+        return refused
     cmd = [sys.executable, "-m", "ingest.run", "--source", args.source]
     if args.batch:
         cmd += ["--batch-id", args.batch]
@@ -250,6 +289,9 @@ def dev_ingest(args: argparse.Namespace) -> int:
 
 
 def dev_parse(args: argparse.Namespace) -> int:
+    refused = _dev_write_guard("parse")
+    if refused:
+        return refused
     cmd = [sys.executable, "-m", "parse.run"]
     print(f"[ctx dev parse] {' '.join(cmd)}（cwd={PLATFORM}）")
     return subprocess.call(cmd, cwd=str(PLATFORM))
@@ -570,12 +612,12 @@ def main(argv: list[str] | None = None) -> int:
 
     dev = sub.add_parser("dev", help="本地数据链路（接入 / 解析）")
     dsub = dev.add_subparsers(dest="dev_command", required=True)
-    p_ing = dsub.add_parser("ingest", help="跑一次接入（写当前栈/profile 指向的湖仓）")
+    p_ing = dsub.add_parser("ingest", help="跑一次接入（共享湖仓拒绝写；只写本地栈）")
     p_ing.add_argument("--source", default="seed_s3_apac")
     p_ing.add_argument("--batch", default="")
     p_ing.add_argument("--full", action="store_true")
     p_ing.set_defaults(func=dev_ingest)
-    p_parse = dsub.add_parser("parse", help="解析正文并重切")
+    p_parse = dsub.add_parser("parse", help="解析正文并重切（共享湖仓拒绝写；只写本地栈）")
     p_parse.set_defaults(func=dev_parse)
 
     dep = sub.add_parser("deploy", help="发布模型到 test / prod（含审计记录）")

@@ -41,7 +41,7 @@
 
 | 环境 | 用途 | 栈 | SQLMesh env | 数据来源 | 写隔离 | 生命周期 | 谁能执行 |
 |---|---|---|---|---|---|---|---|
-| `local-dev` | 本地开发/调试 | 本地 `STACK=prod` 或 `STACK=test` | `dev_<user>` | 本地栈 raw | 视图落 `<schema>__dev`；不同版本独立物理表（P0 已验证） | 手动清理 | 开发者 |
+| `local-dev` | 本地开发/调试 | 本地 `STACK=prod` 或 `STACK=test` | `dev_<user>` | 本地栈 raw | 视图落 `<schema>__dev`；不同版本独立物理表（P0 已验证）；`ctx dev` 拒绝写共享湖仓 | 手动清理 | 开发者 |
 | `ci-pr` | PR 验证 | CI 临时栈 `contexta-test` | PR 环境 | 测试栈种子 | 独立 bucket/state，用完即毁 | job 时长 | CI |
 | `prod` | 生产 | 生产栈（当前本地，目标 k8s） | `prod` | 生产 raw | **唯一写入口** | 永久 | 发布负责人 |
 | `staging`（未来） | 预演/回归 | 共享栈 | `staging` | 脱敏/接近生产 | 独立 state/bucket | 常驻 | 平台/发布负责人 |
@@ -72,6 +72,7 @@
 2. `make -C data-platform/infra plan-dev STACK=test`：在 dev 环境看 plan diff（视图落 `__dev`）。
 3. `make test`（契约测试）、`sqlmesh lint`、按需 `make verify-quick`。
 4. 不要试图在 dev restate prod 当前版本（SQLMesh 会拒绝）；需要重算共享层时走 prod 的 `transform` / `parse` / `mig-flex` 或平台 promotion。
+5. `ctx dev ingest/parse` 只写本地栈；连接共享湖仓（profile 里设 `CONTEXTA_SHARED_LAKEHOUSE=1`）时命令会直接拒绝（exit 5）。
 
 ### 3.2 PR
 

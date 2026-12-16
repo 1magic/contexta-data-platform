@@ -137,7 +137,7 @@ data-model/
 
 ## 未做 / 明确待验证
 
-1. **共享测试湖仓的 P0 隔离验证（2026-12-16 已通过）**：`verify/p0_sandbox_isolation.py` + `.github/workflows/sandbox-p0.yml` 在真实测试栈验证：prod 视图 18 行哈希在 dev 改模型与 dev restate 后不变，dev 视图落 `bronze__dev_p0`、独立物理表；SQLMesh 还拒绝 dev 对正被 prod 使用的版本做 restate。结论：模型变换沿用 SQLMesh 环境隔离，无需 per-dev schema 前缀；本地 `ctx dev ingest/parse` 的 raw 写入沙箱守卫仍待做。
+1. **共享测试湖仓的 P0 隔离验证（2026-12-16 已通过）**：`verify/p0_sandbox_isolation.py` + `.github/workflows/sandbox-p0.yml` 在真实测试栈验证：prod 视图 18 行哈希在 dev 改模型与 dev restate 后不变，dev 视图落 `bronze__dev_p0`、独立物理表；SQLMesh 还拒绝 dev 对正被 prod 使用的版本做 restate。结论：模型变换沿用 SQLMesh 环境隔离，无需 per-dev schema 前缀。共享 raw 写入守卫已落地：`ctx dev ingest/parse` 检测到共享湖仓（`CONTEXTA_SHARED_LAKEHOUSE=1` 或非本地 `CONTEXTA_CATALOG_URI`）时直接拒绝（exit 5），本地栈允许写入；若未来需要本地对共享湖仓写开发 raw，再实现 per-dev raw namespace 前缀。
 2. `manifest.yaml` 的 v1 字段与输出 schema 文件格式定稿。
 3. `ctx` CLI 命令集与临时工程合成实现；内部 wheel 与镜像发布流程。
 4. `verify/` 脚本拆分：哪些是模型行为测试（迁模型仓）、哪些是平台 DoD（留平台）。

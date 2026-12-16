@@ -189,7 +189,7 @@ m3 的同内容去重造数搬到模型测试，使模型仓不再依赖平台 f
 ## 6. 仍需外部配置 / 后续验证（2026-12-15）
 
 1. GitHub 仓库设置：为 `data-platform` 的 `test` / `prod` Environment 配置 required reviewers 与 secrets（`CONTEXTA_TEST_*` / `CONTEXTA_PROD_*`）；确认模型仓可调用平台 public 仓的可复用 workflow，并设置 required checks。
-2. 共享测试湖仓 P0（2026-12-16 通过，run 49701224829）：真实测试栈上 prod 视图 18 行哈希在 dev 改模型 + dev restate 后不变；dev 视图落 `bronze__dev_p0`，独立物理表；SQLMesh 拒绝 dev restate 正被 prod 使用的版本。结论：沿用 SQLMesh env，无需 per-dev schema 前缀。仍待做：本地 `ctx dev ingest/parse` 写共享 raw 的沙箱守卫（开发者共享 raw 只读，见 ADR D7）。
+2. 共享测试湖仓 P0（2026-12-16 通过，run 49701224829）：真实测试栈上 prod 视图 18 行哈希在 dev 改模型 + dev restate 后不变；dev 视图落 `bronze__dev_p0`，独立物理表；SQLMesh 拒绝 dev restate 正被 prod 使用的版本。结论：沿用 SQLMesh env，无需 per-dev schema 前缀。已落地共享 raw 写入守卫：`ctx dev ingest/parse` 在共享湖仓（非本地 `CONTEXTA_CATALOG_URI` 或 profile 显式 `CONTEXTA_SHARED_LAKEHOUSE=1`）直接拒绝（exit 5），只允许写本地栈；若未来需要从本地往共享湖仓写开发 raw，再做 per-dev raw namespace 前缀。
 3. CLI 打包：目前从平台仓以 `python -m cli` 运行；内部 wheel / 固定 digest 镜像发布尚未接入。
 4. 部署账本：已新增 `ops.model_deployment` 表；`ctx deploy` 优先写 PG（不可用时回退 JSONL）。需在目标环境跑 `make migrate` 并验证读写。
 5. 真实栈验证：本机 Docker 守护进程卡死，改由 GH Actions `sandbox-p0` 临时测试栈验证了 PG 迁移（含 0023 账本）、Iceberg 表、seed/ingest、SQLMesh prod apply 与 dev 沙箱隔离；但完整 `make verify`（parse/anchor/daemon 等）与本地 `ctx deploy` 演练仍未跑。
