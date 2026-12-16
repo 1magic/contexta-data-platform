@@ -123,12 +123,13 @@ health:          ## 四项连通性检查
 OBS_COMPOSE := $(PLATFORM)/observability/compose.yml
 OBS_CORE_SERVICES := prometheus grafana
 OBS_TRACE_SERVICES := otel-collector tempo
-OBS_SERVICES := $(OBS_CORE_SERVICES) alertmanager $(OBS_TRACE_SERVICES)
+OBS_LOG_SERVICES := loki promtail
+OBS_SERVICES := $(OBS_CORE_SERVICES) alertmanager $(OBS_TRACE_SERVICES) $(OBS_LOG_SERVICES)
 obs-up-core: $(STACK_PREREQS)  ## 起核心观测栈（Prometheus + Grafana；轻量本地）
 	@$(WITH_ENV) docker compose -f $(COMPOSE) -f $(OBS_COMPOSE) --env-file $(ENV_FILE) up -d $(OBS_CORE_SERVICES)
 	@echo "Prometheus http://localhost:9090  Grafana http://localhost:3001"
 
-obs-up: $(STACK_PREREQS)  ## 起完整观测栈（核心 + Alertmanager + Tempo + OTel Collector）
+obs-up: $(STACK_PREREQS)  ## 起完整观测栈（核心 + Alertmanager + Tempo/Collector + Loki/Promtail）
 	@$(WITH_ENV) docker compose -f $(COMPOSE) -f $(OBS_COMPOSE) --env-file $(ENV_FILE) up -d $(OBS_SERVICES)
 	@echo "Prometheus http://localhost:9090  Grafana http://localhost:3001  Alertmanager http://localhost:9093  Tempo http://localhost:3200"
 

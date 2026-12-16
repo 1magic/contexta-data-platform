@@ -46,6 +46,7 @@ FILENAME_RE = re.compile(r"^(\d{4})_([a-z0-9_]+)\.sql$")
 # 迁移文件里的密码占位符。写成常量而不是散在字符串里 —— 它同时决定「哪些字节算进 checksum」，
 # 漏改一处就会出现「有的迁移按模板算、有的按渲染算」，比不改更糟。
 PASSWORD_PLACEHOLDER = "__MODEL_PASSWORD__"
+OBSERVER_PASSWORD_PLACEHOLDER = "__OBSERVER_PASSWORD__"
 
 
 def db_params() -> dict[str, object]:
@@ -80,7 +81,8 @@ def render(sql: str) -> str:
     ⚠️ 渲染结果**只用来执行，不用来算 checksum**。见 `digest()`。
     """
     pwd = os.environ.get("MODEL_DB_PASSWORD", "contexta_model_dev")
-    return sql.replace(PASSWORD_PLACEHOLDER, pwd)
+    obs_pwd = os.environ.get("OBSERVER_DB_PASSWORD", "contexta_observer_dev")
+    return sql.replace(PASSWORD_PLACEHOLDER, pwd).replace(OBSERVER_PASSWORD_PLACEHOLDER, obs_pwd)
 
 
 def sha(text: str) -> str:

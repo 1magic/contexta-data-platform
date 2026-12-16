@@ -25,7 +25,7 @@ make -C infra obs-down STACK=test        # 停完整档
 | 档位 | 服务 | 适合场景 |
 | --- | --- | --- |
 | `obs-up-core` | Prometheus + Grafana | 本地开发、小规模：看指标与看板；告警用现有 Dagster failure webhook 兜底 |
-| `obs-up` | 核心 + Alertmanager + Tempo + OTel Collector | 需要告警路由/去重/静默、OTLP trace 排障的测试/生产环境 |
+| `obs-up` | 核心 + Alertmanager + Tempo + OTel Collector + Loki/Promtail | 需要告警路由、OTLP trace 与集中日志检索的测试/生产环境 |
 
 | 组件 | 地址 | 作用 |
 | --- | --- | --- |
@@ -34,6 +34,8 @@ make -C infra obs-down STACK=test        # 停完整档
 | Tempo | http://localhost:3200 | OTLP trace 存储（168h block retention） |
 | OTel Collector | 4317 (gRPC) / 4318 (HTTP) | 接收 OTLP traces → Tempo |
 | Grafana | http://localhost:3001 | 5 张看板（admin/admin，默认只读使用） |
+| Loki | http://localhost:3100 | 日志存储（Promtail 从 Docker socket 采集容器日志） |
+| Promtail | — | Docker → Loki 日志采集 |
 
 - Prometheus 抓取目标：`host.docker.internal:8000/metrics`（容器到宿主 API；如改了 API 端口需同步改
   `observability/prometheus/prometheus.yml`）。

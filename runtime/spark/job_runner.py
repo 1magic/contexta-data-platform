@@ -15,7 +15,10 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import os
 import sys
+import time
+import uuid
 from pathlib import Path
 
 PLATFORM = Path(__file__).resolve().parents[2]
@@ -39,6 +42,10 @@ def _exit_for(exc: Exception) -> tuple[int, str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from serve import logging_json, tracing
+
+    tracing.setup()
+    trace_id = os.environ.get("CONTEXTA_TRACE_ID") or uuid.uuid4().hex[:16]
     parser = argparse.ArgumentParser(description="Contexta Spark 作业运行器")
     parser.add_argument("--repo", required=True, help="模型仓根目录")
     parser.add_argument("--job", required=True, help="作业模块，例如 spark.clean_doc_asset")
@@ -54,26 +61,66 @@ def main(argv: list[str] | None = None) -> int:
     stats: dict | None = None
     code = 0
     sess = None
-    try:
-        module = importlib.import_module(args.job)
-        from lakehouse import mig_tables
+    started = time.perf_counter()
+    logging_json.log_event(
+        "spark.job.started",
+        service="contexta-spark",
+        component="job_runner",
+        job=args.job,
+        repo=str(repo),
+        dry_run=bool(args.dry_run),
+        trace_id=trace_id,
+    )
+    with tracing.span("spark.job", **{
+        tracing.TRACE_ID_ATTR: trace_id,
+        "spark.job": args.job,
+        "spark.dry_run": bool(args.dry_run),
+    }) as sp:
+        try:
+            module = importlib.import_module(args.job)
+            from lakehouse import mig_tables
 
-        mig_tables.ensure_all()
-        from runtime.spark.session import session
+            mig_tables.ensure_all()
+            from runtime.spark.session import session
 
-        sess = session(app_name="contexta-" + args.job.replace(".", "-"))
-        stats = module.run(sess, dry_run=args.dry_run)
-        payload = {"ok": True, **stats}
-    except Exception as exc:  # noqa: BLE001
-        code, stage = _exit_for(exc)
-        print(f"作业失败：{exc}", file=sys.stderr)
-        payload = {"ok": False, "stage": stage, "error": str(exc)}
-    finally:
-        if sess is not None:
-            try:
-                sess.stop()
-            except Exception:  # noqa: BLE001
-                pass
+            sess = session(app_name="contexta-" + args.job.replace(".", "-"))
+            stats = module.run(sess, dry_run=args.dry_run)
+            payload = {"ok": True, **stats}
+        except Exception as exc:  # noqa: BLE001
+            code, stage = _exit_for(exc)
+            print(f"作业失败：{exc}", file=sys.stderr)
+            payload = {"ok": False, "stage": stage, "error": str(exc)}
+            logging_json.log_event(
+                "spark.job.failed",
+                level="ERROR",
+                service="contexta-spark",
+                component="job_runner",
+                job=args.job,
+                exit_code=code,
+                stage=stage,
+                error_type=type(exc).__name__,
+                duration_ms=round((time.perf_counter() - started) * 1000, 2),
+                trace_id=trace_id,
+            )
+            tracing.mark_error(sp, f"{type(exc).__name__}: {exc}")
+        finally:
+            if sess is not None:
+                try:
+                    sess.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+    if code == 0:
+        logging_json.log_event(
+            "spark.job.completed",
+            service="contexta-spark",
+            component="job_runner",
+            job=args.job,
+            table=(stats or {}).get("table") if stats else None,
+            rows_written=(stats or {}).get("rows_written") if stats else None,
+            elapsed_ms=(stats or {}).get("elapsed_ms") if stats else None,
+            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+            trace_id=trace_id,
+        )
 
     if args.json_out:
         Path(args.json_out).write_text(

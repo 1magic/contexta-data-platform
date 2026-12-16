@@ -105,7 +105,58 @@ def main() -> int:
     check("带 trace_id", obj.get("trace_id") == "0123456789abcdef")
     check("带 service/component", obj.get("service") == "contexta-api" and obj.get("component") == "unit")
 
-    print("\n④ 失败告警可按责任路由")
+    print("\n④ 只读观测角色权限边界")
+    import os as _os
+
+    def _connect_role(user_env: str, pwd_env: str, default_user: str, default_pwd: str):
+        return psycopg.connect(
+            host=_os.environ.get("PG_HOST", "localhost"),
+            port=int(_os.environ.get("PG_PORT", "5432")),
+            user=_os.environ.get(user_env, default_user),
+            password=_os.environ.get(pwd_env, default_pwd),
+            dbname=_os.environ.get("PG_DATABASE", "contexta"),
+            autocommit=True,
+            connect_timeout=2,
+        )
+
+    try:
+        obs = _connect_role(
+            "OBSERVER_DB_USER", "OBSERVER_DB_PASSWORD",
+            "contexta_observer", "contexta_observer_dev",
+        )
+    except Exception as e:  # noqa: BLE001
+        obs = None
+        check("观测角色能连上业务库", False, f"{type(e).__name__}: {e}")
+    if obs is not None:
+        def _ok(sql: str) -> bool:
+            try:
+                obs.execute(sql)
+                return True
+            except psycopg.Error:
+                return False
+
+        def _denied(sql: str) -> bool:
+            try:
+                obs.execute(sql)
+                return False
+            except psycopg.Error as e:
+                return "permission denied" in str(e).lower()
+
+        check("能读 ops.ingest_state", _ok("SELECT count(*) FROM ops.ingest_state"))
+        check("能读 ops.run_evidence", _ok("SELECT count(*) FROM ops.run_evidence"))
+        check("能读 gov.contract_violation", _ok("SELECT count(*) FROM gov.contract_violation"))
+        check("能读 idx.index_release", _ok("SELECT count(*) FROM idx.index_release"))
+        check("不能写 ops.ingest_state",
+              _denied("INSERT INTO ops.ingest_state (source_id) VALUES ('obs-probe')"))
+        check("不能 DELETE ops.run_evidence",
+              _denied("DELETE FROM ops.run_evidence WHERE run_id='x'"))
+        check("不能 DDL（ops schema）",
+              _denied("CREATE TABLE ops.obs_probe (id int)"))
+        check("看不见 mig 迁移账本",
+              _denied("SELECT count(*) FROM mig.schema_migration"))
+        obs.close()
+
+    print("\n⑤ 失败告警可按责任路由")
     a = alerts.FailureAlert(run_id="obs-probe", job_name="probe")
     d = a.to_dict()
     check("告警带 owner / severity / runbook",
