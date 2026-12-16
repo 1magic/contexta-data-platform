@@ -1,0 +1,117 @@
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    name: API scrape 失败应触发 ContextaApiDown
+    input_series:
+      - series: 'up{job="contexta-api"}'
+        values: 0 0 0 0 0
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ContextaApiDown
+        exp_alerts:
+          - exp_labels:
+              severity: P1
+              owner: platform
+              alertname: ContextaApiDown
+              job: contexta-api
+            exp_annotations:
+              summary: "Contexta API 不可达（/metrics scrape 失败）"
+              runbook: "docs/runbooks/platform/api-health-degraded.md"
+
+  - interval: 1m
+    name: 业务指标采集失败应触发 ContextaMetricsCollectorFailed
+    input_series:
+      - series: 'contexta_metrics_collector_pg_ok{env="test"}'
+        values: 0 0 0 0 0 0
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ContextaMetricsCollectorFailed
+        exp_alerts:
+          - exp_labels:
+              severity: P1
+              owner: platform
+              alertname: ContextaMetricsCollectorFailed
+              env: test
+            exp_annotations:
+              summary: "API 业务指标采集失败（PG/Nessie 不可达或迁移未应用）"
+              runbook: "docs/runbooks/platform/api-health-degraded.md"
+
+  - interval: 1m
+    name: 索引数据不匹配应触发 ContextaIndexDataMismatch
+    input_series:
+      - series: 'contexta_index_data_pairing_ok{env="test"}'
+        values: 0 0 0 0 0
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ContextaIndexDataMismatch
+        exp_alerts:
+          - exp_labels:
+              severity: P1
+              owner: platform
+              alertname: ContextaIndexDataMismatch
+              env: test
+            exp_annotations:
+              summary: "索引 ready 批次的 data_release_id 与 Nessie main 不一致"
+              runbook: "docs/runbooks/platform/index-data-mismatch.md"
+
+  - interval: 1m
+    name: 模型部署失败应触发 ContextaModelDeploymentFailed
+    input_series:
+      - series: 'contexta_model_deployment_info{env="prod",status="failed"}'
+        values: 1 1 1
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ContextaModelDeploymentFailed
+        exp_alerts:
+          - exp_labels:
+              severity: P1
+              owner: platform
+              alertname: ContextaModelDeploymentFailed
+              env: prod
+              status: failed
+            exp_annotations:
+              summary: "最近一次模型部署失败（ops.model_deployment status=failed）"
+              runbook: "docs/runbooks/platform/prod-deploy-failed.md"
+
+  # 注：ContextaDataFreshnessStale 用 time() - timestamp 表达式，promtool 测试里 time() 行为
+  # 与真实运行不一致，先跳过；实际告警已在 alerts.yml 中保留。
+
+  - interval: 1m
+    name: 连续接入失败应触发 ContextaIngestFailures
+    input_series:
+      - series: 'contexta_ingest_failures{source="seed_ticket_apac"}'
+        values: 3 3 3 3 3 3 3 3 3 3 3
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ContextaIngestFailures
+        exp_alerts:
+          - exp_labels:
+              severity: P2
+              owner: data-ops
+              alertname: ContextaIngestFailures
+              source: seed_ticket_apac
+            exp_annotations:
+              summary: "源 seed_ticket_apac 连续失败计数 > 0"
+              runbook: "docs/runbooks/data-ops/ingest-stale.md"
+
+  - interval: 1m
+    name: 契约违规应触发 ContextaContractViolationsPresent
+    input_series:
+      - series: 'contexta_contract_violations_rows{source="seed_s3_apac"}'
+        values: 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ContextaContractViolationsPresent
+        exp_alerts:
+          - exp_labels:
+              severity: P3
+              owner: data-ops
+              alertname: ContextaContractViolationsPresent
+              source: seed_s3_apac
+            exp_annotations:
+              summary: "源 seed_s3_apac 存在未处理的契约违规记录"
+              runbook: "docs/runbooks/data-ops/contract-violation-spike.md"

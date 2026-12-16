@@ -140,9 +140,10 @@ obs-down: $(STACK_PREREQS)  ## 停完整观测栈
 obs-down-core: $(STACK_PREREQS)  ## 停核心观测栈（Prometheus + Grafana）
 	@$(WITH_ENV) docker compose -f $(COMPOSE) -f $(OBS_COMPOSE) --env-file $(ENV_FILE) stop $(OBS_CORE_SERVICES)
 
-obs-check: $(STACK_PREREQS)  ## 校验观测栈配置（compose + promtool + 单测）
+obs-check:	$(STACK_PREREQS)  ## 校验观测栈配置（compose + promtool + 单测）
 	@$(WITH_ENV) docker compose -f $(COMPOSE) -f $(OBS_COMPOSE) --env-file $(ENV_FILE) config -q
 	@docker run --rm --entrypoint /bin/promtool -v "$(PLATFORM)/observability/prometheus:/etc/prometheus:ro" prom/prometheus:v3.0.1 check config /etc/prometheus/prometheus.yml
+	@docker run --rm --entrypoint /bin/promtool -v "$(PLATFORM)/observability/prometheus:/etc/prometheus:ro" -w /etc/prometheus prom/prometheus:v3.0.1 test rules /etc/prometheus/alerts_test.yml
 	@$(PY) -m pytest -q $(PLATFORM)/tests/test_observability_config.py
 
 probe:           ## P0 探针：CREATE SCHEMA / TABLE / VIEW / 读回
