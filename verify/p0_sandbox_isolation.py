@@ -133,7 +133,7 @@ def main() -> int:
             return 4
 
         # 2) 先创建 dev_p0 环境（从 prod），再做 restate
-        rc, _ = plan(project, "dev_p0", "--auto-apply", "--no-prompts")
+        rc, _ = plan(project, "dev_p0", "--auto-apply", "--no-prompts", "--include-unmodified")
         if rc != 0:
             print("[FATAL] dev_p0 环境创建失败")
             return 5
