@@ -13,10 +13,9 @@ alerting:
 scrape_configs:
   - job_name: contexta-api
     metrics_path: /metrics
+    # env 标签由 API 指标自带（CONTEXTA_ENV）；不要在这里用 static labels 覆盖。
     static_configs:
       - targets: ["host.docker.internal:8000"]
-        labels:
-          env: local
   - job_name: prometheus
     static_configs:
       - targets: ["localhost:9090"]
