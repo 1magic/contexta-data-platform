@@ -10,9 +10,22 @@ cd ..
 CONTEXTA_API_HOST=0.0.0.0 python -m serve.api
 
 # 2. 另开终端起观测栈（首次需拉镜像；离线环境可先在能联网的机器拉好/导镜像）
+#    核心档：Prometheus + Grafana（本地/小规模够用）
+make -C infra obs-up-core STACK=test
+#    完整档：核心 + Alertmanager + Tempo + OTel Collector
 make -C infra obs-up STACK=test
-make -C infra obs-down STACK=test
+
+# 停止
+make -C infra obs-down-core STACK=test   # 只停核心两件
+make -C infra obs-down STACK=test        # 停完整档
 ```
+
+两档区别：
+
+| 档位 | 服务 | 适合场景 |
+| --- | --- | --- |
+| `obs-up-core` | Prometheus + Grafana | 本地开发、小规模：看指标与看板；告警用现有 Dagster failure webhook 兜底 |
+| `obs-up` | 核心 + Alertmanager + Tempo + OTel Collector | 需要告警路由/去重/静默、OTLP trace 排障的测试/生产环境 |
 
 | 组件 | 地址 | 作用 |
 | --- | --- | --- |

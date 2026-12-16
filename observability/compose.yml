@@ -63,9 +63,9 @@ services:
       - grafana_data:/var/lib/grafana
     ports:
       - "3001:3000"
+    # 核心档只起 Prometheus + Grafana；Tempo 作为可选 trace 数据源不强制一起起。
     depends_on:
       - prometheus
-      - tempo
 
 volumes:
   prometheus_data:

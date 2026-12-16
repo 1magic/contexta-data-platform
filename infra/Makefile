@@ -121,13 +121,22 @@ health:          ## 四项连通性检查
 	@docker compose -f $(COMPOSE) --env-file $(ENV_FILE) exec -T trino trino --execute 'SELECT 1' 2>&1 | tail -1
 
 OBS_COMPOSE := $(PLATFORM)/observability/compose.yml
-OBS_SERVICES := otel-collector tempo prometheus alertmanager grafana
-obs-up: $(STACK_PREREQS)  ## 起可选观测栈（Prometheus / Grafana / Tempo / Alertmanager）
-	@$(WITH_ENV) docker compose -f $(COMPOSE) -f $(OBS_COMPOSE) --env-file $(ENV_FILE) up -d $(OBS_SERVICES)
-	@echo "Prometheus http://localhost:9090  Grafana http://localhost:3001  Alertmanager http://localhost:9093"
+OBS_CORE_SERVICES := prometheus grafana
+OBS_TRACE_SERVICES := otel-collector tempo
+OBS_SERVICES := $(OBS_CORE_SERVICES) alertmanager $(OBS_TRACE_SERVICES)
+obs-up-core: $(STACK_PREREQS)  ## 起核心观测栈（Prometheus + Grafana；轻量本地）
+	@$(WITH_ENV) docker compose -f $(COMPOSE) -f $(OBS_COMPOSE) --env-file $(ENV_FILE) up -d $(OBS_CORE_SERVICES)
+	@echo "Prometheus http://localhost:9090  Grafana http://localhost:3001"
 
-obs-down: $(STACK_PREREQS)  ## 停可选观测栈
+obs-up: $(STACK_PREREQS)  ## 起完整观测栈（核心 + Alertmanager + Tempo + OTel Collector）
+	@$(WITH_ENV) docker compose -f $(COMPOSE) -f $(OBS_COMPOSE) --env-file $(ENV_FILE) up -d $(OBS_SERVICES)
+	@echo "Prometheus http://localhost:9090  Grafana http://localhost:3001  Alertmanager http://localhost:9093  Tempo http://localhost:3200"
+
+obs-down: $(STACK_PREREQS)  ## 停完整观测栈
 	@$(WITH_ENV) docker compose -f $(COMPOSE) -f $(OBS_COMPOSE) --env-file $(ENV_FILE) stop $(OBS_SERVICES)
+
+obs-down-core: $(STACK_PREREQS)  ## 停核心观测栈（Prometheus + Grafana）
+	@$(WITH_ENV) docker compose -f $(COMPOSE) -f $(OBS_COMPOSE) --env-file $(ENV_FILE) stop $(OBS_CORE_SERVICES)
 
 probe:           ## P0 探针：CREATE SCHEMA / TABLE / VIEW / 读回
 	@test -x $(PY) || (echo "先 make env"; exit 1)
