@@ -132,7 +132,11 @@ def main() -> int:
             print("[FATAL] prod 表是空的，P0 无法证明隔离（先保证测试数据已接入）")
             return 4
 
-        # 2) 沙箱环境 restate
+        # 2) 先创建 dev_p0 环境（从 prod），再做 restate
+        rc, _ = plan(project, "dev_p0", "--auto-apply", "--no-prompts")
+        if rc != 0:
+            print("[FATAL] dev_p0 环境创建失败")
+            return 5
         rc, _ = plan(
             project,
             "dev_p0",
