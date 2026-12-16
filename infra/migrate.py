@@ -47,6 +47,7 @@ FILENAME_RE = re.compile(r"^(\d{4})_([a-z0-9_]+)\.sql$")
 # 漏改一处就会出现「有的迁移按模板算、有的按渲染算」，比不改更糟。
 PASSWORD_PLACEHOLDER = "__MODEL_PASSWORD__"
 OBSERVER_PASSWORD_PLACEHOLDER = "__OBSERVER_PASSWORD__"
+QUERY_PASSWORD_PLACEHOLDER = "__QUERY_PASSWORD__"
 
 
 def db_params() -> dict[str, object]:
@@ -82,7 +83,12 @@ def render(sql: str) -> str:
     """
     pwd = os.environ.get("MODEL_DB_PASSWORD", "contexta_model_dev")
     obs_pwd = os.environ.get("OBSERVER_DB_PASSWORD", "contexta_observer_dev")
-    return sql.replace(PASSWORD_PLACEHOLDER, pwd).replace(OBSERVER_PASSWORD_PLACEHOLDER, obs_pwd)
+    query_pwd = os.environ.get("QUERY_DB_PASSWORD", "contexta_query_dev")
+    return (
+        sql.replace(PASSWORD_PLACEHOLDER, pwd)
+        .replace(OBSERVER_PASSWORD_PLACEHOLDER, obs_pwd)
+        .replace(QUERY_PASSWORD_PLACEHOLDER, query_pwd)
+    )
 
 
 def sha(text: str) -> str:

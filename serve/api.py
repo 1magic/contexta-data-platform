@@ -41,6 +41,7 @@ from serve import idempotency as idem  # noqa: E402
 from serve import rag
 from serve import logging_json  # noqa: E402
 from serve import metrics  # noqa: E402
+from serve import query_service  # noqa: E402
 from serve import release as rel_mod, tools  # noqa: E402
 from serve import tracing  # noqa: E402
 
@@ -53,6 +54,8 @@ app = FastAPI(
     version="0.1.0",
     description="P1 骨架：检索 → 引用校验 → 生成。mock provider 默认开启。",
 )
+
+app.include_router(query_service.router)
 
 
 @app.middleware("http")

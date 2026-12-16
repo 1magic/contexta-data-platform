@@ -292,12 +292,8 @@ def span(name: str, **attrs):
             if ctx and ctx.trace_id:
                 sp.set_attribute("contexta.otel_trace_id", format(ctx.trace_id, "032x"))
             yield sp
-    except Exception:  # noqa: BLE001
-        # 埋点自身出问题 → 当作没埋点，继续跑业务。
-        # **绝不 re-raise**：这里吞掉的异常如果上抛，就会变成一次 5xx，
-        # 而用户的问题本来是可以答的。
-        yield None
     finally:
+        # 业务异常必须继续向上传播；这里只负责清理 context。
         if _current_trace is not None and token is not None:
             _current_trace.reset(token)
 
