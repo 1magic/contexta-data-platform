@@ -43,6 +43,7 @@ def test_all_grafana_dashboards_parse_with_panels():
         "contexta-model-release",
         "contexta-rag-service",
         "contexta-eval-quality",
+        "contexta-logs",
     }
     for p in files:
         doc = json.loads(p.read_text(encoding="utf-8"))

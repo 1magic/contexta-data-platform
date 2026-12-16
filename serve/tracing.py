@@ -227,6 +227,20 @@ def current_trace() -> str:
     return _current_trace.get() if _current_trace is not None else ""
 
 
+def current_otel_trace_id() -> str:
+    """当前 OTel trace id（32 位 hex）；未启用 SDK/不在 span 中返回空串。
+    用于日志与 Tempo trace 的联动（Grafana 派生字段）。"""
+    try:
+        from opentelemetry import trace as _otel_trace
+
+        ctx = _otel_trace.get_current_span().get_span_context()
+        if ctx is not None and getattr(ctx, "is_valid", False):
+            return format(ctx.trace_id, "032x")
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
 @contextmanager
 def span(name: str, **attrs):
     """一段 span。**任何情况下都不抛异常**（观测不能成为单点故障）。

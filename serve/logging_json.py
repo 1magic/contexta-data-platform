@@ -44,6 +44,9 @@ def log_event(event: str, *, level: str = "INFO", **fields: Any) -> None:
             tid = tracing.current_trace()
             if tid:
                 payload["trace_id"] = tid
+            otel_tid = tracing.current_otel_trace_id()
+            if otel_tid:
+                payload["otel_trace_id"] = otel_tid
         except Exception:  # noqa: BLE001
             pass
         for key, value in fields.items():

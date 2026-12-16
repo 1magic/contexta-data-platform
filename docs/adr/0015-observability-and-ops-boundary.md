@@ -90,3 +90,5 @@ Contexta 的组件自带 UI（Swagger / Dagster UI / Trino UI / MinIO Console / 
 - 流水线埋点：`ctx deploy` 的 `deploy.plan` span + started/completed/failed 事件；Spark job_runner 的
   `spark.job` span + 事件（Dagster 将 run_id 作为 `CONTEXTA_TRACE_ID` 透传给子进程）；ingest.run 的
   `ingest.run` span + completed/failed 事件；parse.run 的 span + `parse.completed` 事件。
+- Grafana 6 张看板（新增 Logs）与 Loki→Tempo 派生字段（`otel_trace_id`）；`make obs-check` 校验
+  compose / promtool / 配置单测；可选 OTLP exporter 依赖在 `infra/requirements-observability.txt`。

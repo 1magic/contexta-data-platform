@@ -467,6 +467,12 @@ def _log(record: dict) -> None:
             unknown=len(record.get("unknown_citation_numbers") or []),
             top_score=record.get("top_score"),
         )
+    try:
+        otel_tid = tracing.current_otel_trace_id()
+        if otel_tid and "otel_trace_id" not in record:
+            record = {**record, "otel_trace_id": otel_tid}
+    except Exception:  # noqa: BLE001
+        pass
     line = json.dumps(record, ensure_ascii=False)
     print(line, file=sys.stdout, flush=True)
     if TRACE_LOG:

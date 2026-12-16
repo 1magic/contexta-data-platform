@@ -1,0 +1,4 @@
+# 可选观测依赖（ADR 0015）。只有启用 CONTEXTA_OTEL_EXPORT=otlp 时需要：
+#   pip install -r infra/requirements-observability.txt
+# 默认 file/console/no-op 模式不需要它。
+opentelemetry-exporter-otlp-proto-http>=1.27
