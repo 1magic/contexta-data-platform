@@ -16,6 +16,8 @@
 - 阶段 3 第三批（Spark / env / CLI / 模型仓收口）：`mig/{spark,submit}.py` → `runtime/spark/`，清洗作业改为 `data-model/spark/` 纯 `run(sess, dry_run)`，新增 `runtime/spark/job_runner.py`；Makefile 的 `WITH_MODEL_ENV` 改为从平台 `.env` 派生模型侧变量，删除 `data-model/.env*`；`cli` 增加 `profile / model test / model plan / dev ingest|parse / deploy`（部署锁 + 审批 + test SHA 门禁 + JSONL 审计）；模型布局校验改为默认强制；新增 `data-model/README.md`；
 - T0/T1（实跑）：三仓已推送到 main；`data-model` PR #3 经新 `model-check`（static + 测试栈 plan）通过并合入 main；`model-main-check` 反向检查通过；`data-platform` 创建 `test` / `prod` Environment（prod 需人工审批）；`data-model` ruleset required checks 已更新为新 workflow 名称；
 - T3（CLI 打包）：新增 `pyproject.toml`（`contexta-runtime`，console script `ctx`），`uv build --wheel` 产出 wheel 并在隔离目录安装验证 `ctx model check/compose` 通过；未构建容器镜像；
+- T5（部署账本落 PG）：新增 `infra/migrations/0023_model_deployment.sql`（`ops.model_deployment`）；`ctx deploy` 优先写 PG、失败回退 JSONL，test SHA 门禁从同一账本读取；真实 PG 迁移/写入待 Docker 可用时验证；
+- T0 补充：`data-model` 仓库变量 `CONTEXTA_TEST_PROMOTE_ENABLED` 控制本地阶段是否自动 promotion（默认跳过，避免 main CI 因无远程测试环境失败）；
 - 阶段 4：新增平台可复用 `model-check.yml`、平台反向检查 `model-main-check.yml`、模型仓薄 `ci.yml`（删除旧 `model-ci.yml`）；
 - 阶段 5：新增 `model-promote.yml`（模型 main 合并后 Test promotion）与 `deploy.yml`（prod Environment 手动审批）；更新 `WORKFLOW.md` / `CICD.md` / `README.md` / `USAGE.md` 边界说明；
 - 阶段 6：`contexta-docs` 同步路径已切换并在前序批次完成；概览架构图与关键概念页按 ADR 0014 更新；
@@ -189,6 +191,6 @@ m3 的同内容去重造数搬到模型测试，使模型仓不再依赖平台 f
 1. GitHub 仓库设置：为 `data-platform` 的 `test` / `prod` Environment 配置 required reviewers 与 secrets（`CONTEXTA_TEST_*` / `CONTEXTA_PROD_*`）；确认模型仓可调用平台 public 仓的可复用 workflow，并设置 required checks。
 2. 共享测试湖仓 P0：SQLMesh 环境视图下沙箱 restate 隔离验证；若通过则用 SQLMesh env，否则启用 per-dev schema 前缀；当前 `ctx dev` 使用 active profile env，尚未做沙箱前缀映射。
 3. CLI 打包：目前从平台仓以 `python -m cli` 运行；内部 wheel / 固定 digest 镜像发布尚未接入。
-4. 部署账本：`ctx deploy` 写 `CONTEXTA_DEPLOY_LOG`（默认 `data-platform/logs/deployments.jsonl`）；CI 需指向持久共享位置或后续落到 PG。
+4. 部署账本：已新增 `ops.model_deployment` 表；`ctx deploy` 优先写 PG（不可用时回退 JSONL）。需在目标环境跑 `make migrate` 并验证读写。
 5. 真实栈验证：Docker 不可用，`make verify` / `ctx model plan` / `ctx deploy` 的真实执行未跑。
 6. 模型 fixture 注入：m8 造数与 m3 同内容去重等仍由平台 verify/data 脚本驱动，待 `ctx` fixture 接口后彻底移入模型仓。

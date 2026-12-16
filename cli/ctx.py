@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -270,7 +271,20 @@ def _deployments_file() -> Path:
     return path
 
 
-def _deployment_records() -> list[dict]:
+def _pg_connect():
+    import psycopg
+
+    return psycopg.connect(
+        host=os.environ.get("PG_HOST", "localhost"),
+        port=int(os.environ.get("PG_PORT", "5432")),
+        user=os.environ.get("PG_USER", "contexta"),
+        password=os.environ.get("PG_PASSWORD", "contexta_dev"),
+        dbname=os.environ.get("PG_DATABASE", "contexta"),
+        autocommit=True,
+    )
+
+
+def _jsonl_records() -> list[dict]:
     path = _deployments_file()
     if not path.exists():
         return []
@@ -282,6 +296,26 @@ def _deployment_records() -> list[dict]:
             except json.JSONDecodeError:
                 continue
     return out
+
+
+def _deployment_records() -> list[dict]:
+    try:
+        with _pg_connect() as conn:
+            rows = conn.execute(
+                "SELECT deployment_id, environment, model_sha, status FROM "
+                "ops.model_deployment ORDER BY created_at"
+            ).fetchall()
+        return [
+            {
+                "deployment_id": r[0],
+                "environment": r[1],
+                "model_sha": r[2],
+                "status": r[3],
+            }
+            for r in rows
+        ]
+    except Exception:  # noqa: BLE001 —— 账本不可用时退回本地 JSONL
+        return _jsonl_records()
 
 
 def _git_value(repo: Path, *args: str) -> str | None:
@@ -326,10 +360,43 @@ def _deploy_lock():
             fh.close()
 
 
-def _record_deployment(record: dict) -> None:
-    path = _deployments_file()
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+def _record_deployment(record: dict) -> str:
+    record.setdefault("deployment_id", "dep_" + uuid.uuid4().hex[:16])
+    try:
+        with _pg_connect() as conn:
+            conn.execute(
+                """INSERT INTO ops.model_deployment (
+                       deployment_id, environment, model_repo, model_ref, model_sha,
+                       manifest_schema_version, runtime_image_digest, plan_digest,
+                       plan_only, status, exit_code, operator, approved, override_reason
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                (
+                    record["deployment_id"],
+                    record["environment"],
+                    record.get("repo", ""),
+                    record.get("model_ref", ""),
+                    record["model_sha"],
+                    record.get("manifest_schema_version") or 1,
+                    record.get("runtime_image_digest", "local"),
+                    record.get("plan_digest", ""),
+                    bool(record.get("plan_only", False)),
+                    record.get("status", "failed"),
+                    int(record.get("exit_code", 1)),
+                    record.get("operator", "unknown"),
+                    bool(record.get("approved", False)),
+                    record.get("override_reason") or None,
+                ),
+            )
+        return "pg"
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"  ! 部署账本写 PG 失败（{type(exc).__name__}: {exc}），回退 JSONL：{_deployments_file()}",
+            file=sys.stderr,
+        )
+        path = _deployments_file()
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        return "jsonl"
 
 
 def deploy(args: argparse.Namespace) -> int:
@@ -397,11 +464,13 @@ def deploy(args: argparse.Namespace) -> int:
             record["plan_only"] = bool(args.plan_only)
             record["status"] = "ok" if proc.returncode == 0 else "failed"
             record["exit_code"] = proc.returncode
-            _record_deployment(record)
+            ledger = _record_deployment(record)
             if proc.returncode != 0:
                 print(f"  ✗ 部署失败（退出码 {proc.returncode}）", file=sys.stderr)
+            elif ledger == "pg":
+                print(f"  ✓ 部署完成（审计记录已写入 ops.model_deployment：{record['deployment_id']}）")
             else:
-                print(f"  ✓ 部署完成（记录已写入 {_deployments_file()}）")
+                print(f"  ✓ 部署完成（审计记录已写入 {_deployments_file()}：{record['deployment_id']}）")
             return proc.returncode
     except TimeoutError as exc:
         print(f"  ✗ {exc}", file=sys.stderr)
