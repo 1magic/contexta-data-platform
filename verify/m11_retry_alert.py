@@ -236,6 +236,10 @@ def main() -> int:
                       bool(mine[-1].get("text")) and mine[-1].get("failed_steps")
                       and "text" in mine[-1],
                       str(mine[-1])[:160])
+                check("告警带 owner / severity / runbook（可按责任路由）",
+                      bool(mine[-1].get("owner")) and bool(mine[-1].get("severity"))
+                      and bool(mine[-1].get("runbook")),
+                      str({k: mine[-1].get(k) for k in ("owner", "severity", "runbook")}))
 
         print("\n④ 成功的 run 不产告警（同一个函数、同一个 instance）")
         ok_run = latest_run(conn, status="SUCCESS")

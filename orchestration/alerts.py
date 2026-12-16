@@ -61,6 +61,9 @@ class FailureAlert:
     started_at: str = ""
     ended_at: str = ""
     when: str = ""
+    owner: str = "data-ops"
+    severity: str = "P2"
+    runbook: str = "docs/runbooks/data-ops/asset-run-failed.md"
 
     def summary(self) -> str:
         steps = "、".join(self.failed_steps) if self.failed_steps else "(未记录到失败步骤)"
@@ -74,6 +77,8 @@ class FailureAlert:
             lines.append(f"原因：{first[:300]}")
         lines.append(f"run_id：{self.run_id}")
         lines.append(f"时间：{self.when}")
+        lines.append(f"负责人：{self.owner}｜级别：{self.severity}")
+        lines.append(f"runbook：{self.runbook}")
         return "\n".join(lines)
 
     def to_dict(self) -> dict:
@@ -145,6 +150,11 @@ def from_instance(instance, run_id: str) -> FailureAlert | None:
         started_at=_iso(start_ts),
         ended_at=_iso(end_ts),
         when=_iso(end_ts or start_ts),
+        owner=os.environ.get("CONTEXTA_ALERT_OWNER", "data-ops"),
+        severity=os.environ.get("CONTEXTA_ALERT_SEVERITY", "P2"),
+        runbook=os.environ.get(
+            "CONTEXTA_ALERT_RUNBOOK", "docs/runbooks/data-ops/asset-run-failed.md"
+        ),
     )
 
 
