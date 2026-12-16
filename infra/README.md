@@ -2668,6 +2668,14 @@ Nessie 在 `load_table` 响应里下发一份 client config，里面是**容器�
 顺带一条：Iceberg 里 `required` 的列，Arrow 侧必须 `nullable=False`，而 `schema.as_arrow()`
 一律生成 nullable。用 `arrow_schema_for()`，别自己拼。
 
+**Spark 也会吃 Nessie 下发的 `s3.endpoint`**：`RESTSessionCatalog.tableFileIO()` 用
+`RESTUtil.merge(properties(), config)`，服务端 config 覆盖客户端 Spark 配置。测试栈
+MinIO 宿主端口是 9100，若 Nessie 下发 `minio:9000`，宿主 Spark 经 JDK hosts 映射到
+127.0.0.1:9000 会连空端口（报 `NoHttpResponseException: The target server failed to respond`）。
+所以 compose 里 Nessie 下发 `http://host.docker.internal:${MINIO_PORT:-9000}`，Trino 配
+`extra_hosts: host.docker.internal:host-gateway`，宿主 Spark hosts 文件把
+`host.docker.internal` 指到 127.0.0.1。双栈（9000 / 9100）同时可用。
+
 ### 坑 4：Nessie 的引用 API 有三处反直觉（0.110.1 实测）
 
 写 `lakehouse/refs.py` 时逐条踩过：

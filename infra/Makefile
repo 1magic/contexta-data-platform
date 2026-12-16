@@ -146,9 +146,9 @@ spark-setup:     ## Spark 作业的一次性准备：下 Iceberg jar + 写宿主
 		$(SPARK_JAR_BASE)/iceberg-spark-runtime-$(SPARK_SCALA)/$(ICEBERG_VERSION)/iceberg-spark-runtime-$(SPARK_SCALA)-$(ICEBERG_VERSION).jar
 	@curl -fL --retry 3 -o $(SPARK_CACHE_DIR)/jars/iceberg-aws-bundle-$(ICEBERG_VERSION).jar \
 		$(SPARK_JAR_BASE)/iceberg-aws-bundle/$(ICEBERG_VERSION)/iceberg-aws-bundle-$(ICEBERG_VERSION).jar
-	@printf '127.0.0.1 localhost\n127.0.0.1 minio\n' > $(SPARK_CACHE_DIR)/hosts
+	@printf '127.0.0.1 localhost\n127.0.0.1 minio\n127.0.0.1 host.docker.internal\n' > $(SPARK_CACHE_DIR)/hosts
 	@echo "jar 就绪：$(SPARK_JARS)"
-	@echo "hosts 就绪：$(SPARK_CACHE_DIR)/hosts（minio → 127.0.0.1，只给宿主机用）"
+	@echo "hosts 就绪：$(SPARK_CACHE_DIR)/hosts（minio / host.docker.internal → 127.0.0.1，只给宿主机用）"
 
 # 探针为什么是**两个环境都要跑**，不是跑一个就算：宿主机和容器是两套网络
 # （宿主机得靠 hosts 文件把 minio 指到 127.0.0.1，容器里 minio 是真主机名），
@@ -295,7 +295,7 @@ compose-sqlmesh:  ## 把模型包合成到运行时 SQLMesh 工程（ADR 0014）
 
 plan: compose-sqlmesh $(STACK_PREREQS)  ## SQLMesh 只出计划不落库：看它打算做什么
 	@test -x $(SQLMESH_BIN) || (echo "先 make env"; exit 1)
-	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) plan prod --no-prompts --skip-backfill --log-file-dir /tmp/sqlmesh-logs
+	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) --log-file-dir /tmp/sqlmesh-logs plan prod --no-prompts --skip-backfill
 
 ## 在 **dev 环境**试跑：视图落 `<schema>__dev`，prod 读者（`silver.doc_chunk`）看不见它。
 ## 用来验「这段 SQL 语义对不对」，两个栈都能用，效果一样。
@@ -306,17 +306,17 @@ plan: compose-sqlmesh $(STACK_PREREQS)  ## SQLMesh 只出计划不落库：看�
 plan-dev: compose-sqlmesh $(STACK_PREREQS)  ## 在 dev 环境试跑（不落 prod 视图、不 apply）：改完 SQL 先看这个
 	@case " $(EXTRA) " in *"--restate-model"*) echo "[FATAL] dev 与 prod 共享物理表，plan-dev 禁止 --restate-model" >&2; exit 2;; esac
 	@test -x $(SQLMESH_BIN) || (echo "先 make env"; exit 1)
-	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) plan dev --no-prompts --skip-backfill --log-file-dir /tmp/sqlmesh-logs $(EXTRA)
+	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) --log-file-dir /tmp/sqlmesh-logs plan dev --no-prompts --skip-backfill $(EXTRA)
 
 transform: compose-sqlmesh $(STACK_PREREQS)  ## 重算 bronze（FULL 模型 + 外部表变了必须显式触发）；会连带重算下游
 	@test -x $(SQLMESH_BIN) || (echo "先 make env"; exit 1)
 	@# 第 1 步：应用模型定义变更（改过 .sql 才需要，没改就是一句 No changes）
-	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) plan prod --auto-apply --no-prompts --log-file-dir /tmp/sqlmesh-logs
+	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) --log-file-dir /tmp/sqlmesh-logs plan prod --auto-apply --no-prompts
 	@# 第 2 步：强制重算。EXTERNAL 表的内容变化 SQLMesh 看不见，只能显式 restate。
 	@# 两步缺一不可 —— 实测：带 --restate-model 的 plan **不做模型 diff**，
 	@# 所以改完 SQL 直接 restate 会静默沿用旧 snapshot，看起来跑了其实没生效。
 	@# 两张表都 restate：这是「手工兜底」入口，不该有「哦忘了它还有一张表」的余地。
-	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) plan prod --auto-apply --no-prompts --log-file-dir /tmp/sqlmesh-logs \
+	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) --log-file-dir /tmp/sqlmesh-logs plan prod --auto-apply --no-prompts \
 		--restate-model bronze.doc_asset --restate-model bronze.ticket_event
 
 audit: compose-sqlmesh $(STACK_PREREQS)  ## 跑 SQLMesh audits（prod；GitHub bot 不跑 audits）
@@ -373,9 +373,9 @@ mig-flex: compose-sqlmesh  ## flex 业务线：增量镜像 → SQLMesh Spark ga
 	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m ingest.mirror --source flex_order
 	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m ingest.mirror --source flex_order_renew
 	@# 第 1 步：把新模型加进 prod state（首次/模型定义变更时）。
-	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) plan prod --auto-apply --no-prompts --log-file-dir /tmp/sqlmesh-logs
+	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) --log-file-dir /tmp/sqlmesh-logs plan prod --auto-apply --no-prompts
 	@# 第 2 步：EXTERNAL 内容变化 SQLMesh 看不见，显式 restate flex 两张表。
-	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) plan prod --auto-apply --no-prompts --log-file-dir /tmp/sqlmesh-logs \
+	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) --log-file-dir /tmp/sqlmesh-logs plan prod --auto-apply --no-prompts \
 		--restate-model mig.flex_order_current --restate-model mig.flex_order_renew_current
 
 parse: compose-sqlmesh $(STACK_PREREQS)  ## 解析正文并重切：字节 → bronze.doc_text → silver.doc_chunk

@@ -140,7 +140,9 @@ services:
       NESSIE_CATALOG_DEFAULT_WAREHOUSE: warehouse
       NESSIE_CATALOG_WAREHOUSES_WAREHOUSE_LOCATION: s3://${S3_BUCKET:-contexta}/warehouse
       NESSIE_CATALOG_SERVICE_S3_DEFAULT_OPTIONS_REGION: us-east-1
-      NESSIE_CATALOG_SERVICE_S3_DEFAULT_OPTIONS_ENDPOINT: http://minio:9000
+      # 宿主 Spark（JDK hosts 把 host.docker.internal 指到 127.0.0.1）和容器都能访问；
+      # 用 MINIO_PORT 让 prod(9000) / test(9100) 双栈各自工作。
+      NESSIE_CATALOG_SERVICE_S3_DEFAULT_OPTIONS_ENDPOINT: http://host.docker.internal:${MINIO_PORT:-9000}
       NESSIE_CATALOG_SERVICE_S3_DEFAULT_OPTIONS_PATH_STYLE_ACCESS: "true"
       # 凭据不能直接写成 access-key.name=xxx（那是嵌套结构，env 映射不到），
       # 必须用 Nessie 的 secret 间接引用：access-key 指向 urn，真正的 name/secret 另配。
@@ -170,6 +172,8 @@ services:
         condition: service_healthy
     ports:
       - "${TRINO_PORT:-8080}:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
       S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin}
