@@ -66,6 +66,9 @@ jobs:
         run: make -C data-platform/infra spark-setup
 
       - name: 起测试栈（PG / MinIO / Nessie / Trino）
+        env:
+          PG_USER: contexta
+          PG_PASSWORD: contexta_dev
         run: |
           set -euo pipefail
           cp data-platform/infra/.env.test.example data-platform/infra/.env.test
@@ -131,6 +134,9 @@ jobs:
 
       - name: 失败时抓容器日志
         if: failure()
+        env:
+          PG_USER: contexta
+          PG_PASSWORD: contexta_dev
         run: |
           docker compose -f data-platform/infra/docker-compose.yml \
             --env-file data-platform/infra/.env.test -p contexta-test \
