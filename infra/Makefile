@@ -23,6 +23,7 @@ SQLMESH_BIN := $(CTX)/.venv/bin/sqlmesh
 SQLMESH  := $(PY) $(PLATFORM)/runtime/sqlmesh/sqlmesh_patched.py
 DAGSTER  := $(CTX)/.venv/bin/dagster
 DAGSTER_DAEMON := $(CTX)/.venv/bin/dagster-daemon
+DAGSTER_WEB := $(CTX)/.venv/bin/dagster-webserver
 RUNTIME_SQLMESH := $(PLATFORM)/.dagster/sqlmesh-project
 TRANSFORMS := $(RUNTIME_SQLMESH)
 ORCHESTRATION := $(PLATFORM)/orchestration
@@ -701,6 +702,10 @@ dagster: dagster-home  ## 起 Dagster UI：看 asset 图 / run 历史（默认 h
 	@# 从那儿起 Dagster 会警告「当前目录里的 dagster.yaml 不会被使用」——
 	@# 配置其实生效了（DAGSTER_HOME 里是指向同一份文件的软链），但那行警告足够把人带沟里。
 	@$(WITH_ENV) cd $(PLATFORM) && DAGSTER_HOME=$(DAGSTER_HOME) $(DAGSTER) dev -f orchestration/definitions.py
+
+dagster-ui: dagster-home  ## 起 Dagster UI（仅 webserver；与常驻容器 daemon 搭配，不重复启 daemon）
+	@test -x $(DAGSTER_WEB) || (echo "先 make env"; exit 1)
+	@$(WITH_ENV) cd $(PLATFORM) && DAGSTER_HOME=$(DAGSTER_HOME) $(DAGSTER_WEB) -h 127.0.0.1 -p 3000 -f orchestration/definitions.py
 
 dagster-daemon: dagster-home  ## 起 dagster-daemon：跑 schedule 与 run 队列（不开 UI，另开一个终端）
 	@test -x $(DAGSTER_DAEMON) || (echo "先 make env"; exit 1)
