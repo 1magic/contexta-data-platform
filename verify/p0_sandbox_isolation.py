@@ -132,12 +132,38 @@ def main() -> int:
             print("[FATAL] prod 表是空的，P0 无法证明隔离（先保证测试数据已接入）")
             return 4
 
-        # 2) 先创建 dev_p0 环境（从 prod），再做 restate
+        # 2) 创建 dev_p0 环境（从 prod）
         rc, _ = plan(project, "dev_p0", "--auto-apply", "--no-prompts", "--include-unmodified")
         if rc != 0:
             print("[FATAL] dev_p0 环境创建失败")
             return 5
-        rc, _ = plan(
+
+        # 3) 在 dev 环境改模型（LIMIT 5）→ 产生独立版本与新物理表
+        model_file = project / "sqlmesh" / "models" / "bronze" / "p0_sandbox_asset.sql"
+        model_file.write_text(
+            MODEL_SQL.replace(
+                "FROM iceberg.raw.doc_asset",
+                "FROM iceberg.raw.doc_asset\nORDER BY asset_id\nLIMIT 5",
+            ),
+            encoding="utf-8",
+        )
+        rc, _ = plan(project, "dev_p0", "--auto-apply", "--no-prompts")
+        if rc != 0:
+            print("[FATAL] dev_p0 改模型 plan 失败")
+            return 5
+
+        n_mid, h_mid = table_snapshot(TABLE)
+        print(f"prod after dev change: rows={n_mid} sha={h_mid}")
+        if (n_before, h_before) != (n_mid, h_mid):
+            print("[FAIL] dev 环境改模型改变了 prod 视图 —— 隔离不成立")
+            return 4
+        dev_count = query("SELECT count(*) FROM iceberg.bronze__dev_p0.p0_sandbox_asset")[0][0]
+        print(f"dev_p0 view rows={dev_count} (prod rows={n_before})")
+        if dev_count == n_before:
+            print("[WARN] dev_p0 视图与 prod 行数相同，可能没有真正隔离/生效")
+
+        # 4) 对 dev 新版本做 restate，prod 视图仍必须不变
+        rc, out = plan(
             project,
             "dev_p0",
             "--auto-apply",
@@ -148,8 +174,10 @@ def main() -> int:
         if rc != 0:
             print("[FATAL] dev_p0 restate 失败")
             return 5
+        if "Cannot restate model" in out:
+            print("[FAIL] SQLMesh 拒绝了 dev restate（与预期不符）")
+            return 5
 
-        # 3) prod 视图必须一字不变
         n_after, h_after = table_snapshot(TABLE)
         print(f"prod after dev restate: rows={n_after} sha={h_after}")
         if (n_before, h_before) != (n_after, h_after):
