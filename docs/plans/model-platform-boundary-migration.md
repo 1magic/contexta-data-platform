@@ -180,10 +180,10 @@ m3 的同内容去重造数搬到模型测试，使模型仓不再依赖平台 f
 ## 5. 完成判据
 
 - [x] `data-model` 只包含模型包内容，无平台配置/凭据/基础设施文件（`ctx model check` 默认强制布局）；
-- [ ] `data-platform` 能吸收模型仓并在沙箱/测试/生产三环境运行同一份模型代码（GH 测试栈上 plan/lint/plan_guard、PG 迁移、seed/ingest、SQLMesh prod apply 与 dev 沙箱隔离 P0 已跑通；本地 Docker / 完整 make verify / 生产未跑）
+- [ ] `data-platform` 能吸收模型仓并在沙箱/测试/生产三环境运行同一份模型代码（本地测试栈全量 DoD 已跑通；远程生产未跑）
 - [x] 本地 `ctx model check/plan` 与 CI 同源；PR check 由平台可复用 workflow 提供（workflow 文件已落，需仓库设置启用）；
 - [ ] 共享测试湖仓 `test` 稳定层由平台自动 promote，业务下游可读（workflow 已建，P0 环境隔离已通过；仍需远程测试环境 / Environment / secrets）；
-- [x] 生产发布有审批、SHA 记录、审计证据与回滚演练（`ctx deploy` + prod workflow + JSONL 账本；真实环境演练待做）；
+- [x] 生产发布有审批、SHA 记录、审计证据与回滚演练（`ctx deploy` + prod workflow + `ops.model_deployment` PG 账本；本地 test 栈演练通过，远程生产演练待做）；
 - [x] 文档站同步路径更新且 `mkdocs build --strict` 通过。
 
 ## 6. 仍需外部配置 / 后续验证（2026-12-15）
