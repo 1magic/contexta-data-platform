@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -32,12 +33,14 @@ if str(_PLATFORM) not in sys.path:
     sys.path.insert(0, str(_PLATFORM))
 
 from fastapi import FastAPI, Header, HTTPException, Request  # noqa: E402
-from fastapi.responses import JSONResponse  # noqa: E402
+from fastapi.responses import JSONResponse, PlainTextResponse  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
 from serve import badcase as bc  # noqa: E402
 from serve import idempotency as idem  # noqa: E402
 from serve import rag
+from serve import logging_json  # noqa: E402
+from serve import metrics  # noqa: E402
 from serve import release as rel_mod, tools  # noqa: E402
 from serve import tracing  # noqa: E402
 
@@ -70,17 +73,39 @@ async def _trace_middleware(request, call_next):
     """
     tid = request.headers.get("x-request-id") or rag.new_trace_id()
     request.state.trace_id = tid
+    started = time.perf_counter()
+    status = 500
+    route = request.url.path
     with tracing.span("http.request", **{
         tracing.TRACE_ID_ATTR: tid,
         "http.method": request.method,
         "http.path": request.url.path,
     }) as sp:
-        response = await call_next(request)
-        tracing.annotate(sp, **{"http.status_code": response.status_code})
-        # 响应头里回写同一个 id：客户端拿着它来对日志/台账，这是回捞的入口。
-        if "x-trace-id" not in {k.lower() for k in response.headers}:
-            response.headers["X-Trace-Id"] = tid
-        return response
+        try:
+            response = await call_next(request)
+            status = response.status_code
+            matched = request.scope.get("route")
+            route = getattr(matched, "path", route) or route
+            tracing.annotate(sp, **{"http.status_code": status})
+            # 响应头里回写同一个 id：客户端拿着它来对日志/台账，这是回捞的入口。
+            if "x-trace-id" not in {k.lower() for k in response.headers}:
+                response.headers["X-Trace-Id"] = tid
+            return response
+        finally:
+            elapsed = time.perf_counter() - started
+            if request.url.path != "/metrics":
+                metrics.record_http(request.method, route, status, elapsed)
+                logging_json.log_event(
+                    "http.request",
+                    service="contexta-api",
+                    component="http",
+                    method=request.method,
+                    path=request.url.path,
+                    route=route,
+                    status=status,
+                    duration_ms=round(elapsed * 1000, 2),
+                    trace_id=tid,
+                )
 
 
 def _tid(request) -> str | None:
@@ -197,6 +222,15 @@ def _published_release_id() -> str:
     except Exception:  # noqa: BLE001
         return ""
     return (cur or {}).get("release_id", "")
+
+
+@app.get("/metrics")
+def metrics_endpoint():
+    """Prometheus 文本暴露：进程内指标 + 从 PG/Nessie 缓存的业务 gauge（ADR 0015）。"""
+    return PlainTextResponse(
+        metrics.render(),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
 
 
 @app.get("/release/current")

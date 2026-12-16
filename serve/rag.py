@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -37,6 +38,7 @@ from serve import citations as ct
 from serve import fusion
 from serve import judge as jg
 from serve import lexical_index as lx
+from serve import metrics
 from serve import tracing
 from serve import vector_index as vx
 from serve.embedding import get_embedder
@@ -453,6 +455,18 @@ def retrieve(
 def _log(record: dict) -> None:
     """结构化一行 JSON。**故意不做花哨格式化** —— 它的消费者是 grep 和以后的日志采集，
     不是人。`CONTEXTA_TRACE_LOG` 指了文件就同时落盘（DoD 靠它断言「trace 真的贯穿」）。"""
+    if record.get("event") == "answer":
+        metrics.record_rag_answer(
+            mode=record.get("mode", ""),
+            strategy=record.get("strategy", ""),
+            refused=bool(record.get("refused")),
+            degraded=bool(record.get("degraded")),
+            elapsed_ms=record.get("elapsed_ms") or 0,
+            citations=int(record.get("citations") or 0),
+            dropped=int(record.get("dropped") or 0),
+            unknown=len(record.get("unknown_citation_numbers") or []),
+            top_score=record.get("top_score"),
+        )
     line = json.dumps(record, ensure_ascii=False)
     print(line, file=sys.stdout, flush=True)
     if TRACE_LOG:
@@ -557,6 +571,11 @@ def answer(
         # 「这个问句当时一条都没召回」正是最该被复现的一类坏例，
         # 而如果只在成功路径上拍，它恰恰是唯一拍不到的。
         snap = _snapshot(hits)
+        mode_used = mode or DEFAULT_MODE
+        top_score = (
+            max(float(h.get("score") or 0.0) for h in hits) if hits else None
+        )
+        q_hash = hashlib.sha256(question.encode("utf-8")).hexdigest()[:16]
 
         # ① 没命中：拒答。这里**先于** provider 判断 —— 没证据的时候连模型都不该调，
         #    否则会拿到一段像模像样的、完全无据的回答，而那正是 B8 要消灭的东西。
@@ -566,7 +585,8 @@ def answer(
             tracing.annotate(root, **{"answer.refused": True, "answer.refusal_reason": "no_hits",
                                       "answer.elapsed_ms": result.elapsed_ms})
             _log({"trace_id": tid, "event": "answer", "refused": True, "reason": "no_hits",
-                  "q": question[:80], "elapsed_ms": result.elapsed_ms})
+                  "mode": mode_used, "strategy": strategy, "top_score": top_score,
+                  "q_len": len(question), "q_hash": q_hash, "elapsed_ms": result.elapsed_ms})
             return result
 
         # ② 引用校验。抛 = 校验本身做不了 → 拒答（fail-closed，理由见 citations.py）。
@@ -584,7 +604,8 @@ def answer(
                                           "answer.refusal_reason": "anchor_check_unavailable"})
                 _log({"trace_id": tid, "event": "answer", "refused": True,
                       "reason": "anchor_check_unavailable",
-                      "detail": e.reason, "q": question[:80], "elapsed_ms": result.elapsed_ms})
+                      "mode": mode_used, "strategy": strategy, "top_score": top_score,
+                      "detail": e.reason, "q_len": len(question), "q_hash": q_hash, "elapsed_ms": result.elapsed_ms})
                 return result
             tracing.annotate(sp_val, **{
                 "citations.kept": len(validated.citations),
@@ -599,7 +620,8 @@ def answer(
             tracing.annotate(root, **{"answer.refused": True, "answer.refusal_reason": "unanchorable",
                                       "answer.dropped": len(validated.dropped)})
             _log({"trace_id": tid, "event": "answer", "refused": True, "reason": "unanchorable",
-                  "dropped": len(validated.dropped), "q": question[:80],
+                  "mode": mode_used, "strategy": strategy, "top_score": top_score,
+                  "dropped": len(validated.dropped), "q_len": len(question), "q_hash": q_hash,
                   "elapsed_ms": result.elapsed_ms})
             return result
 
@@ -634,7 +656,8 @@ def answer(
             _log({"trace_id": tid, "event": "answer", "refused": True,
                   "reason": "judge_unanswerable", "judge": verdict.judge,
                   "judge_reason": verdict.reason, "citations": len(validated.citations),
-                  "q": question[:80], "elapsed_ms": result.elapsed_ms})
+                  "mode": mode_used, "strategy": strategy, "top_score": top_score,
+                  "q_len": len(question), "q_hash": q_hash, "elapsed_ms": result.elapsed_ms})
             return result
 
         provider = llm.get_provider(provider_name)
@@ -692,7 +715,8 @@ def answer(
             "trace_id": tid, "event": "answer", "refused": False, "degraded": degraded,
             "degraded_reason": degraded_reason, "citations": len(validated.citations),
             "dropped": len(validated.dropped), "unknown_citation_numbers": unknown,
-            "release_id": result.release_id, "strategy": strategy, "q": question[:80],
+            "release_id": result.release_id, "strategy": strategy, "q_len": len(question), "q_hash": q_hash,
+            "mode": mode_used, "top_score": top_score,
             # 判定的两种「没工作」要能分开：`skipped` 为空 = 真判了。
             "judge": verdict.judge, "judge_skipped": verdict.skipped,
             "elapsed_ms": result.elapsed_ms,

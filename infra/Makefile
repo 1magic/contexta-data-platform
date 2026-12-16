@@ -455,6 +455,9 @@ verify-labelkit: ## DoD：标注辅助（fill 是文本手术不吞注释 / 拒�
 verify-retire:   ## DoD：退役清单（退役真的不进索引 / 可撤销 / 只扫测试源 / 理由必填）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m24_retire.py
 
+verify-observability:  ## DoD：可观测性基础（/metrics / 业务 gauge / 日志脱敏 / 告警路由）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m36_observability.py
+
 verify-fixture:  ## DoD：夹具层（回放缺了要响 / record 复用不覆盖 / 键跟着输入变 / 后缀只在报告口径）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m32_fixture.py
 
@@ -766,7 +769,7 @@ QUICK = purge-verify refresh-index verify-parse verify-anchor verify-index \
         verify-vector verify-hybrid verify-rag verify-eval verify-gate \
         verify-trace verify-labelkit verify-retire verify-state \
         verify-release-state verify-checklist verify-refgc verify-split \
-        verify-judge verify-fixture
+        verify-judge verify-fixture verify-observability
 
 VERIFY_ALL = purge-verify refresh-index verify-pg verify-raw verify-ingest verify-bronze \
              verify-silver verify-mig verify-shell verify-audit verify-parse verify-anchor verify-index verify-vector verify-hybrid \

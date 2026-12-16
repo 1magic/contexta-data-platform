@@ -71,3 +71,13 @@ Contexta 的组件自带 UI（Swagger / Dagster UI / Trino UI / MinIO Console / 
 - 指标/日志/链路接入是渐进式的：先 `/metrics` + JSON logs + RAG 指标，再补数据/发布/告警栈；
 - 未完成项：Prometheus/Tempo/Loki/Grafana/Alertmanager 可选 compose profile、完整指标覆盖率、
   runbook 与告警规则测试、只读观测 PG 角色、OTLP Collector 部署。
+
+## 实现进度（2026-12-16 阶段 A）
+
+已落地：
+- `serve/metrics.py`：无第三方依赖的 Prometheus 文本指标；HTTP / RAG 指标 + 从 PG/Nessie 缓存的业务 gauge
+  （index ready/pairing、release pointer、model deployment、ingest、run_evidence、contract violation、eval）；
+- `serve/logging_json.py`：结构化 JSON 日志 + trace_id + 敏感字段/问题文本脱敏；
+- `serve/api.py`：`GET /metrics`、HTTP 中间件记录请求指标与结构化请求日志；
+- `serve/rag.py`：RAG 请求/延迟/引用/最高分指标，日志中问题文本改为 `q_len/q_hash`；
+- `verify/m36_observability.py` + `make verify-observability`（已加入 `QUICK`）：17 项验收。
