@@ -27,7 +27,6 @@ if str(PLATFORM) not in sys.path:
     sys.path.insert(0, str(PLATFORM))
 
 from runtime.sqlmesh.compose import compose_project  # noqa: E402
-from runtime.sqlmesh.spark_env import DEFAULT_JARS  # noqa: E402,F401
 
 WRAPPER = PLATFORM / "runtime" / "sqlmesh" / "sqlmesh_patched.py"
 TABLE = "iceberg.bronze.doc_asset"
