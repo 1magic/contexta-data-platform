@@ -139,7 +139,7 @@ def main() -> int:
             return 5
 
         # 3) 在 dev 环境改模型（LIMIT 5）→ 产生独立版本与新物理表
-        model_file = project / "sqlmesh" / "models" / "bronze" / "p0_sandbox_asset.sql"
+        model_file = project / "models" / "bronze" / "p0_sandbox_asset.sql"
         model_file.write_text(
             MODEL_SQL.replace(
                 "FROM iceberg.raw.doc_asset",
