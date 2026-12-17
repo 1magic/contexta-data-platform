@@ -151,6 +151,8 @@ services:
       CTXS3_SECRET: ${S3_SECRET_KEY:-minioadmin}
     ports:
       - "${NESSIE_PORT:-19120}:19120"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:19120/api/v1/config || exit 1"]
       interval: 5s
