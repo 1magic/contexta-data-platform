@@ -194,7 +194,7 @@ class FeedbackRequest(BaseModel):
 
 @app.get("/healthz")
 @limiter.limit("100/minute")
-def healthz():
+def healthz(request: Request):
     """**不返回 500**。一个健康检查在依赖挂掉时返回 500，会让编排器以为容器死了，
     然后重启一个本来好好的进程 —— 而真正的问题是它依赖的东西。
 
@@ -249,7 +249,7 @@ def _published_release_id() -> str:
 
 @app.get("/metrics")
 @limiter.limit("100/minute")
-def metrics_endpoint():
+def metrics_endpoint(request: Request):
     """Prometheus 文本暴露：进程内指标 + 从 PG/Nessie 缓存的业务 gauge（ADR 0015）。"""
     return PlainTextResponse(
         metrics.render(),
@@ -340,7 +340,7 @@ def rag_answer(req: AnswerRequest, request: Request,
 
 @app.post("/feedback")
 @limiter.limit("30/minute")
-def feedback(req: FeedbackRequest):
+def feedback(req: FeedbackRequest, request: Request):
     """对一个 trace 表态。**只处理差评** —— 好评不产生待办。
 
     这不是偷懒。待办表的语义是「有人要动手」。一条好评要谁动手？没有人。
@@ -365,7 +365,7 @@ def feedback(req: FeedbackRequest):
 
 @app.get("/replay/{trace_id}")
 @limiter.limit("30/minute")
-def replay(trace_id: str):
+def replay(trace_id: str, request: Request):
     """用 trace_id 复现当次检索。四种结论见 badcase.replay 的 docstring。"""
     try:
         return bc.replay(trace_id)
@@ -375,7 +375,7 @@ def replay(trace_id: str):
 
 @app.get("/ops/summary")
 @limiter.limit("30/minute")
-def ops_summary(origin: str = "api", window: str = "7 days"):
+def ops_summary(request: Request, origin: str = "api", window: str = "7 days"):
     """C8 要的三个新指标：延迟 P95 / 覆盖率 / 单次成本。"""
     if origin not in bc.ORIGINS:
         raise HTTPException(status_code=400, detail=f"unknown_origin:{origin}")
@@ -456,7 +456,7 @@ def copilot_chat(req: ChatRequest, request: Request):
 
 @app.post("/tool/call")
 @limiter.limit("30/minute")
-def tool_call(req: ToolCallRequest):
+def tool_call(req: ToolCallRequest, request: Request):
     """只读工具调用。**带幂等键** —— 现在它只读，但接口形状要能撑住以后写的那一天。
 
     先按读接口设计、以后再加 key 是行不通的：那意味着所有客户端都要改调用方式，
