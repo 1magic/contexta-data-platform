@@ -62,7 +62,7 @@ def _flatten_doc_asset(record: dict) -> dict[str, Any]:
     }
 
 
-def _flatten_ticket_event(record: dict) -> dict[str, Any]:
+def _flatten_record_event(record: dict) -> dict[str, Any]:
     """payload（object）拍成一列 JSON 字符串。
 
     为什么存 JSON 而不是继续拍平：payload 是**事件自带的半结构化附加信息**，
@@ -76,7 +76,7 @@ def _flatten_ticket_event(record: dict) -> dict[str, Any]:
         "schema_version": record["schema_version"],
         "source_id": record["source_id"],
         "ingest_batch_id": record["ingest_batch_id"],
-        "ticket_id": record["ticket_id"],
+        "record_id": record["record_id"],
         "event_type": record["event_type"],
         "tenant_id": record["tenant_id"],
         "priority": record.get("priority"),
@@ -94,7 +94,7 @@ def _flatten_ticket_event(record: dict) -> dict[str, Any]:
 
 FLATTENERS: dict[str, Callable[[dict], dict[str, Any]]] = {
     "doc_asset": _flatten_doc_asset,
-    "ticket_event": _flatten_ticket_event,
+    "record_event": _flatten_record_event,
 }
 
 

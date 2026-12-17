@@ -3,8 +3,8 @@
 这一层现在只做分发，具体实现在 `ingest/connectors/`：
 
     s3       湖仓/落地的对象存储（造数、验收、现有 seed 源）
-    postgres 业务库（行 → ticket_event）
-    mysql    业务库（行 → ticket_event）
+    postgres 业务库（行 → record_event）
+    mysql    业务库（行 → record_event）
 
 为什么不把 if 写在这里：`gate` / `land` / `run` 只认 `FetchedObject`。
 加一种源应该只加一个 connector，不动接入主链路 —— 和「加一张表只动数据」同一个原则。

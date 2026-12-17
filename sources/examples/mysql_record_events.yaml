@@ -1,9 +1,9 @@
-# 示例：MySQL 业务库。**不会被加载**（见 postgres_ticket_events.yaml 的说明）。
+# 示例：MySQL 业务库。**不会被加载**（见 postgres_record_events.yaml 的说明）。
 
-source_id: example_mysql_ticket_events
-display_name: MySQL 工单事件（示例）
+source_id: example_mysql_record_events
+display_name: MySQL 记录事件（示例）
 
-contract: ticket_event@1.0.0
+contract: record_event@1.0.0
 
 serving: false
 
@@ -13,7 +13,7 @@ connector:
   #   或逐字段：_HOST / _PORT / _DATABASE / _USERNAME / _PASSWORD
   credential_ref: biz_mysql
   query: |
-    select event_id, ticket_id, event_type, tenant_id, priority,
+    select event_id, record_id, event_type, tenant_id, priority,
            payload, occurred_at, updated_at
       from support.events
      where updated_at > %(since)s

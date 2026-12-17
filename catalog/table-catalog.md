@@ -38,10 +38,10 @@
 | # | 计划表名 | 实际表名 | SQLMesh kind | 分区 | 写入者 | 状态 |
 |---|---|---|---|---|---|---|
 | 1 | `raw.raw_doc_asset` | `raw.doc_asset` | EXTERNAL | `ingest_date` | 接入作业（PyIceberg） | ✅ 已落地 |
-| 2 | `raw.raw_ticket_event` | `raw.ticket_event` | EXTERNAL | `event_date` | 接入作业（PyIceberg） | ✅ 已落地 |
+| 2 | `raw.raw_record_event` | `raw.record_event` | EXTERNAL | `event_date` | 接入作业（PyIceberg） | ✅ 已落地 |
 | 3 | `bronze.bronze_doc_asset` | `bronze.doc_asset` | FULL | — | SQLMesh | ✅ 已落地 |
-| 4 | `bronze.bronze_ticket_event` | `bronze.ticket_event` | FULL | — | SQLMesh | ✅ 已落地 |
-| 5 | `silver.silver_ticket_fact` | `silver.ticket_current` | INCREMENTAL_BY_UNIQUE_KEY | — | SQLMesh | ✅ 已落地（口径见 ADR 0001-D2） |
+| 4 | `bronze.bronze_record_event` | `bronze.record_event` | FULL | — | SQLMesh | ✅ 已落地 |
+| 5 | `silver.silver_record_fact` | `silver.record_current` | INCREMENTAL_BY_UNIQUE_KEY | — | SQLMesh | ✅ 已落地（口径见 ADR 0001-D2） |
 | 6 | `gold.gold_support_kpi` | — | FULL | `metric_date` | SQLMesh | ⬜ **待建**（不阻塞上层） |
 | 7 | `silver.silver_knowledge_section` | — | FULL | `doc_date` | SQLMesh | ⬜ **待建**（等 P2 标题树） |
 | 8 | `silver.silver_document_chunk` | `silver.doc_chunk` | FULL | — | SQLMesh | ✅ 已落地（窄版，见 ADR 0002-D4） |
@@ -181,7 +181,7 @@ schema 里。**不是我们设计的表，是工具托管的**——别手改、
 | 里程碑 | 要求的表 | 完成度 |
 |---|---|---|
 | M1（P0 地基） | raw×2 + ops/gov×5 | 5/7 |
-| M2（P1 薄切） | bronze×2 + silver_ticket_fact + gold×1 | 3/4 |
+| M2（P1 薄切） | bronze×2 + silver_record_fact + gold×1 | 3/4 |
 | M3（P2 加深） | section + chunk + anchor + idx×3 | 5/6 |
 | M4（P3 发布） | ops×4 | 2/4 |
 
@@ -212,10 +212,10 @@ P2 就要连着改四处**。现在拆完了，上层可以放心建。
 | 计划 | 实际 | 差异 | 裁法 |
 |---|---|---|---|
 | `raw.raw_doc_asset` | `raw.doc_asset` | 去掉了重复的 `raw_` 前缀 | 采用实际名（ADR 0001-D1） |
-| `raw.raw_ticket_event` | `raw.ticket_event` | 同上 | 采用实际名 |
+| `raw.raw_record_event` | `raw.record_event` | 同上 | 采用实际名 |
 | `bronze.bronze_doc_asset` | `bronze.doc_asset` | 同上 | 采用实际名 |
-| `bronze.bronze_ticket_event` | `bronze.ticket_event` | 同上 | 采用实际名 |
-| `silver.silver_ticket_fact` | `silver.ticket_current` | 名不同 + 口径不同 | 采用实际名，补列待 gold 时评估（ADR 0001-D2） |
+| `bronze.bronze_record_event` | `bronze.record_event` | 同上 | 采用实际名 |
+| `silver.silver_record_fact` | `silver.record_current` | 名不同 + 口径不同 | 采用实际名，补列待 gold 时评估（ADR 0001-D2） |
 | `silver.silver_document_chunk` | `silver.doc_chunk` | 缺 section_id / tokens | **暂不补**，等消费者出现（ADR 0002-D4） |
 
 命名规则（写进 ADR）：**namespace 已经表达了层，表名不再重复前缀。**

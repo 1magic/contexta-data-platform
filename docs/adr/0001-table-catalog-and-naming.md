@@ -33,18 +33,18 @@ asset key 命名写进 ADR」。前两项拖到现在才做，第三项一直没
 改了要动模型名、契约引用、verify 断言、编排层 asset key，而 `raw.doc_asset`
 在语义上和 `raw.raw_doc_asset` 完全等价。
 
-### D2：保留 `silver.ticket_current`，不用计划里的 `silver.ticket_fact`
+### D2：保留 `silver.record_current`，不用计划里的 `silver.record_fact`
 
-**选定**：表名保留 `ticket_current`；计划要求的关键列 `product_line` / `resolved_at`
+**选定**：表名保留 `record_current`；计划要求的关键列 `product_line` / `resolved_at`
 在补 gold 指标时一并评估。
 
-**理由**：`ticket_fact` 这个名字承诺了「事实表」的语义（一行一个业务事件、可累加），
-而这实做的是一工单一行**当前态**（迟到事件不回写、重开只更新状态）。名字叫 fact
+**理由**：`record_fact` 这个名字承诺了「事实表」的语义（一行一个业务事件、可累加），
+而这实做的是一记录一行**当前态**（迟到事件不回写、重开只更新状态）。名字叫 fact
 会让人以为可以按它做增量累加，那是错的。
 
 **代价**：和计划文档的名称不一致，靠 §四的映射表兜。
 
-**待办**：`gold_support_kpi` 需要按 `product_line` 分组，届时若 `ticket_current`
+**待办**：`gold_support_kpi` 需要按 `product_line` 分组，届时若 `record_current`
 没有这一列，要么从事件 payload 里抽、要么在 silver 里补。**现在不做**——
 gold 还没开始，现在补列等于猜它要什么。
 
@@ -64,7 +64,7 @@ gold 还没开始，现在补列等于猜它要什么。
 
 ### D4：bronze 用 `FULL`，偏离计划的 `INCREMENTAL_BY_TIME_RANGE`
 
-**选定**：`bronze.doc_asset` / `bronze.ticket_event` 保持 `kind FULL`。
+**选定**：`bronze.doc_asset` / `bronze.record_event` 保持 `kind FULL`。
 
 **理由**：bronze 干的活是「把 append-only 的 raw 收成一 asset 一行」——这是一个
 **跨分区的状态收敛**（取 `ingested_at` 最新），不是「处理某个时间区间的增量」。

@@ -137,10 +137,10 @@ def reap_stray_dagster(tag: str) -> int:
 # 这里红了两次 —— 一次因为编排真加了资产，一次因为加完没同步这份清单。两次都红得对。
 EXPECTED_ASSETS = {
     "raw_seed_s3_apac", "raw_seed_s3_emea",
-    "raw_seed_ticket_apac", "raw_seed_ticket_emea",
-    "bronze_doc_asset", "bronze_ticket_event",
-    "silver_doc_object", "silver_ticket_current",
-    # 解析与切片：只有文档链路有（工单是事件流，没有正文）
+    "raw_seed_record_apac", "raw_seed_record_emea",
+    "bronze_doc_asset", "bronze_record_event",
+    "silver_doc_object", "silver_record_current",
+    # 解析与切片：只有文档链路有（记录是事件流，没有正文）
     "parse_doc_asset", "silver_doc_chunk",
     # 索引：挂在链尾、**全局一个**（不按契约拆 —— idx.index_release 上那条
     # 「同时只有一个 ready」的唯一约束就是全局语义，拆开会让两批索引互相顶替）。
@@ -590,24 +590,24 @@ def _run() -> int:
         "SELECT count(*) - count(DISTINCT (source_id, asset_id)) FROM iceberg.bronze.doc_asset"
     )
     dup_evt = scalar(
-        "SELECT count(*) - count(DISTINCT (source_id, event_id)) FROM iceberg.bronze.ticket_event"
+        "SELECT count(*) - count(DISTINCT (source_id, event_id)) FROM iceberg.bronze.record_event"
     )
     dup_sil = scalar(
-        "SELECT count(*) - count(DISTINCT (source_id, tenant_id, ticket_id)) "
-        "FROM iceberg.silver.ticket_current"
+        "SELECT count(*) - count(DISTINCT (source_id, tenant_id, record_id)) "
+        "FROM iceberg.silver.record_current"
     )
     check("bronze.doc_asset 无重复 (source_id, asset_id)", dup_doc == "0", f"重复 {dup_doc} 行")
-    check("bronze.ticket_event 无重复 (source_id, event_id)", dup_evt == "0", f"重复 {dup_evt} 行")
-    check("silver.ticket_current 无重复工单", dup_sil == "0", f"重复 {dup_sil} 行")
+    check("bronze.record_event 无重复 (source_id, event_id)", dup_evt == "0", f"重复 {dup_evt} 行")
+    check("silver.record_current 无重复记录", dup_sil == "0", f"重复 {dup_sil} 行")
     # ⚠️ 这里必须数 (source_id, event_id) 而不是只数 event_id：
-    # event_id 由 (工单号, 事件类型, 发生时间) 派生，两个源喂同一批事件时**会算出相同的 id**
+    # event_id 由 (记录号, 事件类型, 发生时间) 派生，两个源喂同一批事件时**会算出相同的 id**
     # —— 那是契约要的。只数 event_id 会把跨源的同号事件合成一个，得到 76 vs 81 这种
     # 「bronze 比 raw 还多」的假警报（第一版就这么错的）。
     raw_evt = scalar(
-        "SELECT count(*) FROM (SELECT DISTINCT source_id, event_id FROM iceberg.raw.ticket_event)"
+        "SELECT count(*) FROM (SELECT DISTINCT source_id, event_id FROM iceberg.raw.record_event)"
     )
-    bro_evt = scalar("SELECT count(*) FROM iceberg.bronze.ticket_event")
-    check("bronze.ticket_event 行数 == raw 的 distinct event_id 数（重复接入被吃掉了）",
+    bro_evt = scalar("SELECT count(*) FROM iceberg.bronze.record_event")
+    check("bronze.record_event 行数 == raw 的 distinct event_id 数（重复接入被吃掉了）",
           raw_evt == bro_evt, f"raw distinct={raw_evt} / bronze={bro_evt}")
 
     # ---------- ⑦ 调度记忆不落本地 ----------

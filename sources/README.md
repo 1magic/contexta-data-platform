@@ -7,7 +7,7 @@
 
 ```yaml
 source_id: biz_events          # 必须等于文件名
-contract: ticket_event@1.0.0   # name@version
+contract: record_event@1.0.0   # name@version
 serving: true                  # 必填，没有默认值：这个源要不要进生产检索
 connector:                     # 连接方式（见下）
   ...
@@ -39,7 +39,7 @@ connector:
   type: postgres            # 或 mysql
   credential_ref: biz_pg
   query: |
-    select event_id, ticket_id, event_type, tenant_id, priority,
+    select event_id, record_id, event_type, tenant_id, priority,
            payload, occurred_at, updated_at
       from support.events
      where updated_at > %(since)s
@@ -51,7 +51,7 @@ connector:
   content_type: application/json
 ```
 
-- 一行 = 一条 `ticket_event`；`event_id` 由 gate 按业务键重算，不采信库里的列。
+- 一行 = 一条 `record_event`；`event_id` 由 gate 按业务键重算，不采信库里的列。
 - `%(since)s` 由连接器按 `ops.ingest_state` 的水位传入。
 - 只读角色、批式拉取；不做 CDC（见 ROADMAP §4）。
 

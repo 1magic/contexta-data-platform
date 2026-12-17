@@ -125,7 +125,7 @@ TIER_SAFE = "safe"
 TIER_AGED = "aged"
 
 # 接入锚点：`<源>.<batch_YYYYMMDDTHHMMZ>.<commit 前 8 位>`
-# 源的字符集不写死（`seed_s3_apac` / `seed_ticket_emea` 都合法），
+# 源的字符集不写死（`seed_s3_apac` / `seed_record_emea` 都合法），
 # 只钉住「中间那段 batch」和「末尾 8 位 hex」—— 这两样是 land.tag_name() 保证的。
 _INGEST = re.compile(r"^(?P<src>.+)\.(?P<batch>batch_(?P<d>\d{8})T(?P<hm>\d{4})Z)\.[0-9a-f]{8}$")
 

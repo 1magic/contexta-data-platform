@@ -348,7 +348,7 @@ transform: compose-sqlmesh $(STACK_PREREQS)  ## 重算 bronze（FULL 模型 + �
 	@# 所以改完 SQL 直接 restate 会静默沿用旧 snapshot，看起来跑了其实没生效。
 	@# 两张表都 restate：这是「手工兜底」入口，不该有「哦忘了它还有一张表」的余地。
 	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) --log-file-dir /tmp/sqlmesh-logs plan prod --auto-apply --no-prompts \
-		--restate-model bronze.doc_asset --restate-model bronze.ticket_event
+		--restate-model bronze.doc_asset --restate-model bronze.record_event
 
 audit: compose-sqlmesh $(STACK_PREREQS)  ## 跑 SQLMesh audits（prod；GitHub bot 不跑 audits）
 	@test -x $(SQLMESH_BIN) || (echo "先 make env"; exit 1)
@@ -394,8 +394,8 @@ verify-silver: compose-sqlmesh  ## DoD：silver 当前态（平台结构/upsert/
 verify-flex:	## DoD：flex 当前态（silver）vs raw 镜像最新态（双向 EXCEPT + 判别力自检）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/flex_order_current.py
 
-verify-ticket-activity:	## DoD：silver.ticket_activity 与 bronze/silver.ticket_current 一致
-	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/silver_ticket_activity.py
+verify-record-activity:	## DoD：silver.record_activity 与 bronze/silver.record_current 一致
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/silver_record_activity.py
 
 verify-shell:    ## DoD：视图不得指向空壳；未引用空壳数应为 0
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m35_shell.py
@@ -763,12 +763,12 @@ verify-orchestration: $(STACK_PREREQS)  ## DoD：依赖真 / 落库即触发 / �
 verify-multi:    ## DoD：多源（共存不覆盖/水位隔离/缺省按源/跨源同内容不互吃/下游不改 SQL）
 	@$(WITH_MODEL_ENV) $(PY) $(PLATFORM)/verify/data/m6_multi_source.py
 
-verify-ticket:   ## DoD：加一张表（结构/门禁/业务键幂等/bronze 对齐/旧表不动）
-	@$(WITH_MODEL_ENV) $(PY) $(PLATFORM)/verify/data/m7_ticket.py
+verify-record:   ## DoD：加一张表（结构/门禁/业务键幂等/bronze 对齐/旧表不动）
+	@$(WITH_MODEL_ENV) $(PY) $(PLATFORM)/verify/data/m7_record.py
 
-verify-ticket-silver: compose-sqlmesh  ## DoD：工单事实表（平台生命周期 fixture + 模型当前态口径）
-	@$(WITH_MODEL_ENV) $(PY) $(PLATFORM)/verify/data/m8_ticket_silver.py
-	@$(WITH_MODEL_ENV) CONTEXTA_SQLMESH_PROJECT=$(RUNTIME_SQLMESH) $(PY) $(DATA_MODEL)/tests/model/ticket_current.py
+verify-record-silver: compose-sqlmesh  ## DoD：记录事实表（平台生命周期 fixture + 模型当前态口径）
+	@$(WITH_MODEL_ENV) $(PY) $(PLATFORM)/verify/data/m8_record_silver.py
+	@$(WITH_MODEL_ENV) CONTEXTA_SQLMESH_PROJECT=$(RUNTIME_SQLMESH) $(PY) $(DATA_MODEL)/tests/model/record_current.py
 
 verify-state:    ## DoD：state 介质（在 PG 的独立库/跨进程记得住/双向权限边界/不混库）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m8_state_backend.py
@@ -805,13 +805,13 @@ QUICK = purge-verify refresh-index verify-parse verify-anchor verify-index \
         verify-judge verify-fixture verify-observability verify-query
 
 VERIFY_ALL = purge-verify refresh-index verify-pg verify-raw verify-ingest verify-bronze \
-             verify-silver verify-flex verify-ticket-activity verify-shell verify-audit verify-parse verify-anchor verify-index verify-vector verify-hybrid \
+             verify-silver verify-flex verify-record-activity verify-shell verify-audit verify-parse verify-anchor verify-index verify-vector verify-hybrid \
              verify-rebuild verify-release verify-release-state verify-checklist \
              verify-eval verify-ledger \
              verify-gate verify-trace \
              verify-labelkit verify-retire verify-rollback verify-recycle verify-refgc \
              verify-split verify-judge verify-rag \
-             verify-orchestration verify-multi verify-ticket verify-ticket-silver verify-state \
+             verify-orchestration verify-multi verify-record verify-record-silver verify-state \
              verify-run-storage verify-schedule verify-isolation verify-retry-alert verify-daemon verify-query
 
 verify:          ## 四十项 DoD 都跑（含 SLOW=1 / EVAL=1 两笔慢账）；跑完把生产状态退回去

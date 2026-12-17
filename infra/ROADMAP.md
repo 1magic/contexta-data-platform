@@ -103,7 +103,7 @@
 secret 不出现在 data-model 的任何文件里。
 **不做**：50+ 源广度；CDC / 流式接入（红线，见 §4）。
 
-**进展（2026-12-10）**：已落地 `s3` / `postgres` / `mysql`（业务库行 → `ticket_event`），
+**进展（2026-12-10）**：已落地 `s3` / `postgres` / `mysql`（业务库行 → `record_event`），
 `credential_ref` 走 `CONTEXTA_CRED_*` 环境变量；HTTP API / 文件上传待做。
 
 ### B-03 gold 层 + knowledge_section
@@ -351,7 +351,7 @@ P2（A 组）AI 友好能力（暂缓）
 |---|---|---|---|
 | O-01 | 模型所见即日志（prompt/evidence 全文进 `chat_log`） | 真有人要回放「当时模型看到什么」，或 dsh 对接落地 | `retrieval` 快照已支撑 `/replay` 四种结局判定；OTel 三段 span 已埋（默认丢弃）；`origin=api` 0 行。**原则先立**：写 ADR 一条——凡新增输入进模型，必须同步决定留不留痕，不留要写理由 |
 | O-05 | MCP 暴露面 | 真有 agent 任务要干 | 无 mcp 依赖、无 agent 消费者；现有 8 条路由契约已稳 |
-| O-06 | 沙箱 + 租户策略 | 开放任意工具调用之前 | 现在只有 `get_ticket` 一个固定只读工具，隔离成本大于收益 |
+| O-06 | 沙箱 + 租户策略 | 开放任意工具调用之前 | 现在只有 `get_record` 一个固定只读工具，隔离成本大于收益 |
 | O-07 | 异步 worker | 单节点 Dagster 真跑不动 | 现在单节点跑得动 |
 | F-01 | 多租户隔离与策略执行 | 真实多租户用户 | 没有用户就没有治理对象。**落点表**已提前到 B-04，这里只差执行 |
 | F-02 | 语义层 / 指标层 | 分析师要复用同一口径 | 只有 RAG 一个消费方，口径在契约和模型里 |
@@ -401,11 +401,11 @@ bug，不是配置错）；打补丁能救，但救回来的是「一个要长�
 | 空壳表（6 个模型各一张） | snapshots | files | 行数 |
 |---|---|---|---|
 | `sqlmesh__bronze.bronze__doc_asset__1095916582` | 0 | 0 | 0 |
-| `sqlmesh__bronze.bronze__ticket_event__1053320659` | 0 | 0 | 0 |
+| `sqlmesh__bronze.bronze__record_event__1053320659` | 0 | 0 | 0 |
 | `sqlmesh__silver.silver__doc_object__2330482255` | 0 | 0 | 0 |
 | `sqlmesh__silver.silver__doc_chunk__2337177128` | 0 | 0 | 0 |
 | `sqlmesh__silver.silver__evidence_anchor__706298314` | 0 | 0 | 0 |
-| `sqlmesh__silver.silver__ticket_current__1576029603` | 0 | 0 | 0 |
+| `sqlmesh__silver.silver__record_current__1576029603` | 0 | 0 | 0 |
 
 `snapshots=0` 且 `files=0` 意味着**从来没有任何一个字节被写进去**——不是「写了又删」，
 删除会留 expiry/tombstone。表是 `CREATE TABLE` 建出来的骨架：schema 齐全、能查、返回 0 行。
@@ -413,8 +413,8 @@ bug，不是配置错）；打补丁能救，但救回来的是「一个要长�
 所以真实影响是：**快照版本变化 → 建出新表名的空壳 → 视图指过去 → 生产读到 0 行。**
 老物理表原地未动、数据完好。**坏掉的是指针，不是数据。**
 
-复查时的生产行数（视图直读）：bronze.doc_asset 1029 / ticket_event 621 /
-silver.doc_object 950 / doc_chunk 925 / evidence_anchor 925 / ticket_current 58。
+复查时的生产行数（视图直读）：bronze.doc_asset 1029 / record_event 621 /
+silver.doc_object 950 / doc_chunk 925 / evidence_anchor 925 / record_current 58。
 其中 4 个比事件当天（1024 / 946 / 918 / 918）多，是期间新增数据与 plan 的结果，与本节结论无关。
 
 **根因：七环，每环都跑代码验证过**
@@ -515,24 +515,24 @@ metadata 文件号永远是 `00000`。`raw.doc_asset`（被接入作业 append �
 ② 因此 §5.3 根因部分那个判据依然成立，但要说准：写过 → `snapshots≥1` 且有 `$files`；
 没写过 → **`snapshots=0` 且 `files=0`**。空壳表的特征是**两个 0**，不是「行数为 0」。
 
-**第二个作业：`mig.clean_ticket_activity`（2026-12-10）—— 第一个 join**
+**第二个作业：`mig.clean_record_activity`（2026-12-10）—— 第一个 join**
 
-从「单表去重」升级到「事件流 LEFT JOIN 工单当前态」。旧平台那批清洗脚本大多是这个形态
+从「单表去重」升级到「事件流 LEFT JOIN 记录当前态」。旧平台那批清洗脚本大多是这个形态
 （流水 + 主档关联 + 派生），所以它比第一个更能代表真实迁移。
 
 对拍这次是**两个独立维度**，比第一个作业更强：
 
 | 对拍对象 | 比什么 | 抓什么错 |
 |---|---|---|
-| `raw.ticket_event`（13 列双向 EXCEPT） | join 有没有改变左侧 | 列被 CAST、别名覆盖、丢行 |
-| `silver.ticket_current`（DISTINCT 后 9 列双向） | 聚合口径有没有漂 | `GROUP BY` 漏 `tenant_id` → 跨租户串单 |
+| `raw.record_event`（13 列双向 EXCEPT） | join 有没有改变左侧 | 列被 CAST、别名覆盖、丢行 |
+| `silver.record_current`（DISTINCT 后 9 列双向） | 聚合口径有没有漂 | `GROUP BY` 漏 `tenant_id` → 跨租户串单 |
 
 | 判据 | 结果 |
 |---|---|
-| 行数 | raw 621 → 输出 621（LEFT JOIN 一工单一的维度不该改变行数） |
+| 行数 | raw 621 → 输出 621（LEFT JOIN 一记录一的维度不该改变行数） |
 | 事件侧 | 双向 `EXCEPT` 均 **0 行** |
-| 工单维度 | 双向 `EXCEPT` 均 **0 行**，覆盖 58 张工单 |
-| 派生列 | `event_seq` 连续、`is_latest_event` 每工单恰好 1 条，违规 0 |
+| 记录维度 | 双向 `EXCEPT` 均 **0 行**，覆盖 58 条记录 |
+| 派生列 | `event_seq` 连续、`is_latest_event` 每记录恰好 1 条，违规 0 |
 | 幂等 | 连跑三次（宿主机/经 Dagster/容器），每次都 621 行 |
 | 环境 | 宿主机 35s / 经 Dagster 37s / 容器 41s |
 

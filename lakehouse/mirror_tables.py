@@ -1,7 +1,7 @@
 """业务库镜像表定义：`raw.cm_flex_order` / `raw.cm_flex_order_renew`。
 
 和 `raw_tables.py` 的区别：
-    raw_tables 是**契约表**（doc_asset / ticket_event），字段由 JSON Schema 契约决定；
+    raw_tables 是**契约表**（doc_asset / record_event），字段由 JSON Schema 契约决定；
     这里是**业务库镜像**，字段由源表 DDL 决定。两者都落在 `raw` namespace，
     都靠 `land.append_rows` 的幂等键 + Nessie tag 保证可回滚。
 

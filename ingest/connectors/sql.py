@@ -1,15 +1,15 @@
 """业务库连接器（Postgres / MySQL）的共享部分。
 
-一行记录怎么变成 `ticket_event` 对象
+一行记录怎么变成 `record_event` 对象
 -----------------------------------
     fields.id          必填：行的幂等键（进 FetchedObject.key）
     fields.updated_at  必填：游标列（源侧最后修改时间，不是业务时间）
     body_column        可选：整条事件 JSON 存在某一列时用；不给则整行序列化
     content_type       可选：字面值，默认 application/json
 
-「整行序列化」是默认，因为事件契约的字段（ticket_id / event_type / tenant_id /
+「整行序列化」是默认，因为事件契约的字段（record_id / event_type / tenant_id /
 occurred_at / payload）本来就是行里的列。多出来的列（event_id / updated_at）会被
-`gate._build_ticket_event` 忽略 —— **源头多加字段不会把下游带崩**，这是设计。
+`gate._build_record_event` 忽略 —— **源头多加字段不会把下游带崩**，这是设计。
 
 两条边界
 --------

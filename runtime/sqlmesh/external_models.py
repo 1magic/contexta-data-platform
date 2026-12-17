@@ -17,7 +17,7 @@ from lakehouse.raw_tables import RAW_TABLES
 
 DESCRIPTIONS = {
     "raw.doc_asset": "接入作业写入的原始文档资产（append-only，同一 asset_id 可能多行）",
-    "raw.ticket_event": "接入作业写入的工单事件流（append-only，同一工单多行，按事件时间分区）",
+    "raw.record_event": "接入作业写入的记录事件流（append-only，同一记录多行，按事件时间分区）",
     "bronze.doc_text": "解析层出口：对象字节解码成的归一化文本（一个内容版本一行，append-only）",
     "raw.cm_flex_order": "灵活短租订单增量镜像（保留 modify_time 版本，供 silver 当前态模型读取）",
     "raw.cm_flex_order_renew": "灵活短租续租单增量镜像（保留 modify_time 版本，供 silver 当前态模型读取）",

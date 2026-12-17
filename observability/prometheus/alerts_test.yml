@@ -83,7 +83,7 @@ tests:
   - interval: 1m
     name: 连续接入失败应触发 ContextaIngestFailures
     input_series:
-      - series: 'contexta_ingest_failures{source="seed_ticket_apac"}'
+      - series: 'contexta_ingest_failures{source="seed_record_apac"}'
         values: 3 3 3 3 3 3 3 3 3 3 3
     alert_rule_test:
       - eval_time: 10m
@@ -93,9 +93,9 @@ tests:
               severity: P2
               owner: data-ops
               alertname: ContextaIngestFailures
-              source: seed_ticket_apac
+              source: seed_record_apac
             exp_annotations:
-              summary: "源 seed_ticket_apac 连续失败计数 > 0"
+              summary: "源 seed_record_apac 连续失败计数 > 0"
               runbook: "docs/runbooks/data-ops/ingest-stale.md"
 
   - interval: 1m

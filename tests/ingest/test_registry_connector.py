@@ -6,7 +6,7 @@ import pytest
 
 from ingest.registry import SourceSpecError, parse_spec
 
-BASE = {"source_id": "biz", "contract": "ticket_event@1.0.0", "serving": True}
+BASE = {"source_id": "biz", "contract": "record_event@1.0.0", "serving": True}
 
 
 def test_s3_spec() -> None:
@@ -130,7 +130,7 @@ def test_serving_is_required() -> None:
             "biz",
             {
                 "source_id": "biz",
-                "contract": "ticket_event@1.0.0",
+                "contract": "record_event@1.0.0",
                 "connector": {"type": "s3", "bucket": "b", "prefix": ""},
             },
         )

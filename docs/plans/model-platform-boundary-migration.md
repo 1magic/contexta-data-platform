@@ -9,7 +9,7 @@
 - 数据能力域迁入平台：`contracts/`、`sources/`、`ingest/`、`lakehouse/`、`parse/`、`seeds/`；
 - 契约 / 接入测试迁入 `data-platform/tests/`；`data-model/tests/` 保留运行时测试（Spark 提交、兼容层）；
 - 平台 DoD 脚本 `m1_raw_tables` 等 9 个迁入 `data-platform/verify/data/`；
-- `verify/` 拆分第一版完成：模型断言迁到 `data-model/tests/model/`（bronze / silver / ticket_current / chunk / evidence_anchor），平台侧保留 fixture 与运维 DoD，Makefile 串联调用（见 §2）；
+- `verify/` 拆分第一版完成：模型断言迁到 `data-model/tests/model/`（bronze / silver / record_current / chunk / evidence_anchor），平台侧保留 fixture 与运维 DoD，Makefile 串联调用（见 §2）；
 - 阶段 2 第一批（模型仓收敛）：`data-model/transforms/` → `data-model/sqlmesh/`；新增 `manifest.yaml`（MPC v1，8 outputs / 5 inputs）、`schemas/*.yaml`（由模型 columns 提取）、标准目录 `sqlmesh/{audits,tests,macros,seeds}/` 与 `docs/`；两仓代码路径、CI、Makefile、模型测试 harness 与文档站路径已同步更新；
 - 阶段 3 第一批（运行时与本地闭环骨架）：SQLMesh 兼容层/包装入口/`SPARK_COMPAT.md` 迁到 `data-platform/runtime/sqlmesh/`；新增 `runtime/sqlmesh/{spark_env,config_template,external_models,compose}.py` 与 `catalog/model-manifest.schema.json`；新增 `cli/ctx.py`（`ctx model check / compose / plan`）；模型仓 config.py / external_models.yaml / p0 / mig / .env* 仍为过渡期残留（`ctx model check` 会提示）；
 - 阶段 3 第二批（切换到合成工程）：Makefile（`compose-sqlmesh` + 运行时路径）、`orchestration/definitions.py`、`verify/{m13_lexical_index,m8_state_backend,race_probe,plan_guard,data/*}.py`、模型测试 harness 与 `model-ci.yml` 均切到 `ctx model compose` 生成的运行时工程；`sqlmesh/p0/` 迁到 `data-platform/runtime/sqlmesh/p0/`；模型仓删除 `sqlmesh/config.py`、`sqlmesh/external_models.yaml`、`sqlmesh/p0/`；
@@ -71,7 +71,7 @@
 | --- | --- |
 | `transforms/models/**/*.sql` | 移到 `sqlmesh/models/**/*.sql`（标准 SQLMesh 工程） |
 | `transforms/models/mig/*.sql` | 同上（Spark SQL 变换属于模型仓） |
-| `mig/clean_doc_asset.py`、`mig/clean_ticket_activity.py` | 移到 `spark/*.py`；去掉平台连接/提交细节，改为平台注入上下文；需先重构再迁 |
+| `mig/clean_doc_asset.py`、`mig/clean_record_activity.py` | 移到 `spark/*.py`；去掉平台连接/提交细节，改为平台注入上下文；需先重构再迁 |
 | （新增）`manifest.yaml` | MPC v1，声明 inputs/outputs/models/spark_jobs/tests |
 | （新增）`schemas/` | 输出契约（列、主键、分区）；从表清单/模型列整理 |
 | （新增）`sqlmesh/audits/`、`sqlmesh/tests/`、`sqlmesh/macros/`、`sqlmesh/seeds/` | 标准 SQLMesh 能力目录（按需填充） |
@@ -107,13 +107,13 @@
 | `m3_bronze.py` | 结构 / 同内容去重 / 状态库不重刷 | `bronze.py`：口径与唯一性 |
 | `m5_silver.py` | 结构 / upsert / 重建安全 | `silver.py`：口径与唯一性 |
 | `m6_multi_source.py` | 全部 | — |
-| `m7_ticket.py` | 全部（接入/门禁/幂等/旧表/跨引擎；bronze 对齐仍作集成断言） | — |
-| `m8_ticket_silver.py` | 生命周期 / 迟到 / 重开 / 跨租户 / 重建+老表 | `ticket_current.py`：稳定视图 / 口径 / 唯一性 |
+| `m7_record.py` | 全部（接入/门禁/幂等/旧表/跨引擎；bronze 对齐仍作集成断言） | — |
+| `m8_record_silver.py` | 生命周期 / 迟到 / 重开 / 跨租户 / 重建+老表 | `record_current.py`：稳定视图 / 口径 / 唯一性 |
 | `m9_parse_chunk.py` | 解析失败可见 / 解析幂等 / 归一化 / 新文档端到端 | `chunk.py`：block_count 同口径 / 锚点回指 / chunk_id 稳定 / 非 ok 不进切片 |
 | `m10_evidence_anchor.py` | —（已迁出） | `evidence_anchor.py`：整份迁入 |
 
 模型侧脚本只依赖 env 注入的连接信息 + SQLMesh CLI，不 import 平台模块；当前由平台
-Makefile 的 `verify-bronze / verify-silver / verify-ticket-silver / verify-parse / verify-anchor`
+Makefile 的 `verify-bronze / verify-silver / verify-record-silver / verify-parse / verify-anchor`
 串行调用（平台 fixture 在前、模型断言在后）。阶段 3 起改由 `ctx model test` 注入环境并统一调用。
 
 待后续（阶段 3，需要 `ctx` 的 fixture 注入接口）：把 m8 的生命周期/迟到/重开/跨租户造数、
@@ -192,5 +192,5 @@ m3 的同内容去重造数搬到模型测试，使模型仓不再依赖平台 f
 2. 共享测试湖仓 P0（2026-12-16 通过，run 49701224829）：真实测试栈上 prod 视图 18 行哈希在 dev 改模型 + dev restate 后不变；dev 视图落 `bronze__dev_p0`，独立物理表；SQLMesh 拒绝 dev restate 正被 prod 使用的版本。结论：沿用 SQLMesh env，无需 per-dev schema 前缀。已落地共享 raw 写入守卫：`ctx dev ingest/parse` 在共享湖仓（非本地 `CONTEXTA_CATALOG_URI` 或 profile 显式 `CONTEXTA_SHARED_LAKEHOUSE=1`）直接拒绝（exit 5），只允许写本地栈；若未来需要从本地往共享湖仓写开发 raw，再做 per-dev raw namespace 前缀。
 3. CLI 打包：目前从平台仓以 `python -m cli` 运行；内部 wheel / 固定 digest 镜像发布尚未接入。
 4. 部署账本：已新增 `ops.model_deployment` 表；`ctx deploy` 优先写 PG（不可用时回退 JSONL）。需在目标环境跑 `make migrate` 并验证读写。
-5. 真实栈验证：Docker 恢复后本地 `STACK=test` 实测：PG 迁移（含 0023）、`verify-pg`、`verify-raw`、`verify-ingest`、seed/ingest、`make transform`（含 Spark flex 模型；本地人为灌了 1 行 flex 镜像满足空表 audit）、`parse`、`verify-bronze`、`verify-silver`、`verify-parse`、`verify-anchor` 全部通过。期间修复：Makefile 6 处 `--log-file-dir` 移到顶层选项；测试栈 Spark 通过 Nessie 下发 `host.docker.internal:${MINIO_PORT}` + Trino extra_hosts 解决 9000/9100 端口失配。GH Actions `sandbox-p0` run 49703273129 也覆盖 verify-pg/raw/ingest + P0。2026-12-16 后续本地验证：`make verify-quick` 20/20 全部通过（index/vector/hybrid/rag/eval/gate/trace/labelkit/retire/state/release-state/checklist/refgc/split/judge/fixture；mock-hash 编码器下按显式 SKIP 的项已在输出留痕）；`verify-orchestration`、`verify-daemon`（19/19）通过；本地 `ctx deploy test` → `prod` 演练通过（PG 账本 3 条记录、未审批/未测 SHA 均被拒）。期间修复：WITH_ENV 补 TRINO 变体桥接；`--log-file-dir` 位置；测试栈 Spark S3 endpoint；verify-orchestration 漏环境注入；`_backfilled_rows` 兼容 SQLMesh 0.236.4 audits 后缀；`ctx deploy test` 首次建环境加 `--include-unmodified`；m24 硬编码 Trino 端口与 mock 编码器下 verify 断言适配。2026-12-16 继续补齐剩余 DoD：`verify-mig`、`verify-multi`、`verify-ticket`、`verify-ticket-silver`、`verify-rebuild`、`verify-release`、`verify-ledger`、`verify-rollback`、`verify-recycle`、`verify-run-storage`、`verify-schedule`、`verify-isolation`、`verify-retry-alert` 全部通过。期间修复：mig 资产需先跑 Spark 清洗（补 ticket 数据）；`verify-orchestration` 资产断言排除 `raw_mirror_*` 并兼容 SQLMesh audits 输出；m6 改 PG 容器前缀；`release.llm_provider` 空值回退复用 llm.provider_name()；m10 改 Dagster PG 环境变量、补期望资产；`CONTEXTA_MIRROR_ALLOW_MISSING_CRED=1` 让测试栈无 MySQL 凭据时镜像资产跳过（生产默认仍失败）；`build_index` 依赖所有写 Nessie 的资产（mig/flex），修复定时 run 后索引 data_release_id 落后于 main；m17 无发布指针时跳过指针链路检查。仍未跑：SLOW=1 1 万条向量基线、EVAL=1 5pt 评测与真实远程 test/prod 发布。
+5. 真实栈验证：Docker 恢复后本地 `STACK=test` 实测：PG 迁移（含 0023）、`verify-pg`、`verify-raw`、`verify-ingest`、seed/ingest、`make transform`（含 Spark flex 模型；本地人为灌了 1 行 flex 镜像满足空表 audit）、`parse`、`verify-bronze`、`verify-silver`、`verify-parse`、`verify-anchor` 全部通过。期间修复：Makefile 6 处 `--log-file-dir` 移到顶层选项；测试栈 Spark 通过 Nessie 下发 `host.docker.internal:${MINIO_PORT}` + Trino extra_hosts 解决 9000/9100 端口失配。GH Actions `sandbox-p0` run 49703273129 也覆盖 verify-pg/raw/ingest + P0。2026-12-16 后续本地验证：`make verify-quick` 20/20 全部通过（index/vector/hybrid/rag/eval/gate/trace/labelkit/retire/state/release-state/checklist/refgc/split/judge/fixture；mock-hash 编码器下按显式 SKIP 的项已在输出留痕）；`verify-orchestration`、`verify-daemon`（19/19）通过；本地 `ctx deploy test` → `prod` 演练通过（PG 账本 3 条记录、未审批/未测 SHA 均被拒）。期间修复：WITH_ENV 补 TRINO 变体桥接；`--log-file-dir` 位置；测试栈 Spark S3 endpoint；verify-orchestration 漏环境注入；`_backfilled_rows` 兼容 SQLMesh 0.236.4 audits 后缀；`ctx deploy test` 首次建环境加 `--include-unmodified`；m24 硬编码 Trino 端口与 mock 编码器下 verify 断言适配。2026-12-16 继续补齐剩余 DoD：`verify-mig`、`verify-multi`、`verify-record`、`verify-record-silver`、`verify-rebuild`、`verify-release`、`verify-ledger`、`verify-rollback`、`verify-recycle`、`verify-run-storage`、`verify-schedule`、`verify-isolation`、`verify-retry-alert` 全部通过。期间修复：mig 资产需先跑 Spark 清洗（补 record 数据）；`verify-orchestration` 资产断言排除 `raw_mirror_*` 并兼容 SQLMesh audits 输出；m6 改 PG 容器前缀；`release.llm_provider` 空值回退复用 llm.provider_name()；m10 改 Dagster PG 环境变量、补期望资产；`CONTEXTA_MIRROR_ALLOW_MISSING_CRED=1` 让测试栈无 MySQL 凭据时镜像资产跳过（生产默认仍失败）；`build_index` 依赖所有写 Nessie 的资产（mig/flex），修复定时 run 后索引 data_release_id 落后于 main；m17 无发布指针时跳过指针链路检查。仍未跑：SLOW=1 1 万条向量基线、EVAL=1 5pt 评测与真实远程 test/prod 发布。
 6. 模型 fixture 注入：m8 造数与 m3 同内容去重等仍由平台 verify/data 脚本驱动，待 `ctx` fixture 接口后彻底移入模型仓。

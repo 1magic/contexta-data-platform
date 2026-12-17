@@ -52,9 +52,9 @@
 | **编排** | ✅ 成立 | Dagster 把 raw → bronze → silver 串成依赖链：落了才触发、上游失败下游不跑、重跑不空转、传播只算一次。**每个源一条自己的链**（`raw_<source>`），可单独重跑 |
 | **Nessie 持久化** | ✅ 已修 | version store 换 JDBC（PG `nessie` 库）；`docker restart` 后 13 个引用 / 37 行 / 41 条 commit 全在，按 tag 仍能读回 18 行 |
 | **多源** | ✅ 成立 | 第二个源（欧非库）只加了一个 YAML：raw/bronze/silver 三层自动容纳、水位各走各的、缺省策略按源生效；跨源同内容不互相吃 |
-| **第二张表** | ✅ 成立 | `ticket_event` 契约 + `raw.ticket_event` + `bronze.ticket_event`：门禁拦得住 3 类坏事件、**幂等键是业务键不是文件指纹**（重导出落 0 行）、旧表一行没动 |
+| **第二张表** | ✅ 成立 | `record_event` 契约 + `raw.record_event` + `bronze.record_event`：门禁拦得住 3 类坏事件、**幂等键是业务键不是文件指纹**（重导出落 0 行）、旧表一行没动 |
 | **state 换 PG** | ✅ 成立 | 计算的记忆从 duckdb 文件搬到 PG 独立库 `sqlmesh`（`contexta_sqlmesh` 角色独占）：把 `.state/` 整个挪走仍认得 prod 是最新的、业务角色连不上 state 库、state 角色碰不到业务表；数据行数 224/224/215/35 一字未变 |
-| **工单事实表** | ✅ 成立 | `silver.ticket_current` 一工单一行：5 条事件收成 1 行、**迟到事件不回写当前态**（却前移创建时间）、关闭后重开会把 `closed_at` 变回 NULL、同号工单在 apac / emea 两租户下是两行、restate 后整表指纹不变 |
+| **记录事实表** | ✅ 成立 | `silver.record_current` 一记录一行：5 条事件收成 1 行、**迟到事件不回写当前态**（却前移创建时间）、关闭后重开会把 `closed_at` 变回 NULL、同号记录在 apac / emea 两租户下是两行、restate 后整表指纹不变 |
 | **失败之后** | ✅ 成立 | 三类 asset 都挂了重试（3 次机会 / 30s 封顶）：注入失败的 run 里 `attempts=3`、`event_logs` 里 `STEP_UP_FOR_RETRY` 出现 2 次；失败 run 产出一条带 failing step + 原因的告警（落 `.dagster/alerts/failures.jsonl`，可推 webhook），成功 run 一条不发；通道挂了不抛异常也不丢记录。**地址要真生效得在 compose 里透传**（坑 87：daemon 容器读不到 `.env`，少了那一行「配了但发不出去」且不红）；`make alert-test` 真发一条自检，三种结果三个退出码 |
 | **常驻** | ✅ 成立 | daemon 跑在容器里，`restart: unless-stopped`：从容器内部打死 PID 1 → 18 秒后自己回来（`RestartCount` 0→1）、心跳继续、仍连 PG；`docker stop` 之后**不**擅自拉起。容器里 run storage 仍是 PG（没退回 SQLite），`instigators` 里有 `ingest_all_hourly`。**2026-12-08 补上「容器里的 run 真跑得动」**（坑 92）：原先 compose 只配了 SQLMesh 网关那两条地址，而**直连 Trino 的步骤**（parse / 证据查询）读的是另外两个名字，且两个仓还不一样 —— 症状是宿主机 `make orchestrate` 全绿、容器整点 run 红在 `parse_doc_asset`，报 `Connection refused` 长得像数据问题。修后 run 384（容器内 `job launch`）11 个 step 全过、16:00 的 schedule 自己又跑了一次（run 385）也 SUCCESS；`m10 ⑧` 改成**从代码反推**该覆盖哪些变量（扫 `os.environ.get("X", "localhost")`），不再靠清单记忆 |
 | **run storage 换 PG** | ✅ 成立 | 控制面的记忆从 `.dagster/history/runs.db` 搬到 PG 独立库 `dagster`（`contexta_dagster` 角色独占）：CLI 跑的 run 真的进库、`history/` 整个挪走仍列得出历史、四向权限互斥、本地 SQLite 不再被写。顺带修了两个真 bug，见「控制面：run storage 从 SQLite 搬到 PG」 |
@@ -98,8 +98,8 @@ make ingest         # 跑一次接入：make ingest [SRC=...] [BATCH=...] [FULL=
 make sources        # 注册表里有哪些源
 make verify-ingest  # DoD：门禁 / 幂等 / 锚点 / 提交式推进 / 失败可见 / 跨引擎
 make verify-multi   # DoD：多源共存 / 水位隔离 / 缺省按源 / 跨源同内容不互吃
-make verify-ticket  # DoD：加一张表（结构 / 门禁 / 业务键幂等 / bronze 对齐 / 旧表不动）
-make verify-ticket-silver  # DoD：工单事实表（生命周期 / 迟到事件 / 重开 / 跨租户不合并 / 重建安全）
+make verify-record  # DoD：加一张表（结构 / 门禁 / 业务键幂等 / bronze 对齐 / 旧表不动）
+make verify-record-silver  # DoD：记录事实表（生命周期 / 迟到事件 / 重开 / 跨租户不合并 / 重建安全）
 make verify-state   # DoD：state 在 PG 独立库 / 跨进程记得住 / 双向权限边界 / 不混库
 make verify-run-storage  # DoD：run 在 PG / CLI 的 run 进库 / 本地 SQLite 已退休 / 四向权限
 make verify-schedule  # DoD：定时真会跑（定义 / 存储不退化 / 心跳进 PG / tick 产生 run / asset 集合对）
@@ -433,7 +433,7 @@ silver: 同样只剩 emea
 
 ## 第二张表：把「加一张表」拆开看
 
-第二个**契约**（`ticket_event`）加完了。它存在的意义不是「多一个业务表」，而是把
+第二个**契约**（`record_event`）加完了。它存在的意义不是「多一个业务表」，而是把
 **「加一个源」和「加一张表」彻底分开** —— 前者只改 YAML，后者一定要动代码。
 
 ```
@@ -468,7 +468,7 @@ SQLMesh 模型               ✗               ✔ 新写
 
 加表时最容易犯的错，是照着第一张表抄。这三处抄了就出事：
 
-| | `raw.doc_asset` | `raw.ticket_event` |
+| | `raw.doc_asset` | `raw.record_event` |
 |---|---|---|
 | **幂等键** | `(source_id, object_sha256)` 内容指纹 | `(source_id, event_id)` 业务键 |
 | **分区轴** | `days(ingested_at)` 接入时间 | `days(occurred_at)` 事件时间 |
@@ -477,7 +477,7 @@ SQLMesh 模型               ✗               ✔ 新写
 **幂等键**这一条最贵。「同一份文件重复接入必须得到同一个 id」对文档成立，对事件是**反的**：
 上游重新导出同一批事件（换缩进、多一个信封字段），字节变了、sha 变了，但事件没变。
 拿 sha 判重 → 同一事件落两行 → 按天对账重复计数，**而且完全静默**。
-所以 `event_id` 由 `(ticket_id, event_type, occurred_at)` 派生，且**不采信**上游自带的 id
+所以 `event_id` 由 `(record_id, event_type, occurred_at)` 派生，且**不采信**上游自带的 id
 （那不可复算）。`m7` ②③ 就是拿「重导出」这件事把它钉住的。
 
 **分区轴**这一条反直觉但重要：文档源的时间会迟到、补录、乱序，接入时间才是单调的；
@@ -486,7 +486,7 @@ SQLMesh 模型               ✗               ✔ 新写
 
 ### 这张表证明了什么
 
-- `raw.ticket_event` / `bronze.ticket_event` 建起来且口径对（`m7` ①④）
+- `raw.record_event` / `bronze.record_event` 建起来且口径对（`m7` ①④）
 - 3 类坏事件各自拦在正确字段：缺 `tenant_id` / `event_type` 不在白名单 / **正文不是 JSON**
   （最后一条验的是「坏一条不炸一批」——翻译失败判违规，不中断整批）
 - 重导出同一批事件 → 落 0 行、重复跳过 5 行（`m7` ③）
@@ -496,10 +496,10 @@ SQLMesh 模型               ✗               ✔ 新写
 最后那条不是客套：这次把 `land` 从 80 行硬编码改成契约驱动，**改的正是文档表那条路**。
 没有这条断言，改坏了要等下一个 DoD 才发作。
 
-> 没做的部分说清楚：`ticket_event` 只到 bronze，**没有 silver**。
-> 事件流的事实表是「按 ticket 主键 upsert 的当前态」，口径要用哪几个事件类型合成一条工单，
+> 没做的部分说清楚：`record_event` 只到 bronze，**没有 silver**。
+> 事件流的事实表是「按 record 主键 upsert 的当前态」，口径要用哪几个事件类型合成一条记录，
 > 是业务决策 —— 那是 gold/指标那轮的事，不该在这一步顺手定。`definitions.py` 的
-> `CONTRACTS` 里 `ticket_event: {"silver": None}` 就是把这个「暂时没有」写成显式配置。
+> `CONTRACTS` 里 `record_event: {"silver": None}` 就是把这个「暂时没有」写成显式配置。
 
 ---
 
@@ -509,7 +509,7 @@ SQLMesh 模型               ✗               ✔ 新写
 raw.doc_asset  ── SQLMesh (FULL) ──▶  bronze.doc_asset  ──▶  Trino / 下游读
 （接入作业写）                         （一 asset 一行）
 
-raw.ticket_event ── SQLMesh (FULL) ──▶  bronze.ticket_event ──▶  Trino / 下游读
+raw.record_event ── SQLMesh (FULL) ──▶  bronze.record_event ──▶  Trino / 下游读
 （同上；一 event 一行，按 (源, event_id) 收重复接入）
 ```
 
@@ -915,27 +915,27 @@ B14 说「索引必须可重建」。如果批次号带 uuid 或时间戳，「�
 
 ---
 
-## 工单事实表：同一套问题，换了个「流水」
+## 记录事实表：同一套问题，换了个「流水」
 
-`silver.doc_object` 做完之后，「事件流 → 工单当前态」是同一道题换了个形状：
+`silver.doc_object` 做完之后，「事件流 → 记录当前态」是同一道题换了个形状：
 **流水都是流水，当前态都是当前态**。所以它和上面那一节是**同构的**，
 差别只在两个地方 —— 主键是什么、以及「当前状态」由哪条事件说了算。
 
-| | bronze.ticket_event | silver.ticket_current |
+| | bronze.record_event | silver.record_current |
 |---|---|---|
-| 主键 | `(source_id, event_id)`，`event_id` 由 `(工单号, 事件类型, 发生时间)` 派生 | `(source_id, tenant_id, ticket_id)` |
-| 回答 | 「发生过哪些事件」 | 「这张工单现在什么状态」 |
-| 形态 | append-only 流水，一工单多行 | 一工单一行，新事件进来就更新那行 |
+| 主键 | `(source_id, event_id)`，`event_id` 由 `(记录号, 事件类型, 发生时间)` 派生 | `(source_id, tenant_id, record_id)` |
+| 回答 | 「发生过哪些事件」 | 「这条记录现在什么状态」 |
+| 形态 | append-only 流水，一记录多行 | 一记录一行，新事件进来就更新那行 |
 | 模型 | `FULL` | `INCREMENTAL_BY_UNIQUE_KEY` |
 
-### 「哪几种事件合成一条工单」= 全部四种，口径只有一条
+### 「哪几种事件合成一条记录」= 全部四种，口径只有一条
 
 这条口径是真要拍板的业务问题（README 里挂了很久的那个）。最后定的是：
 
 > **当前态只由 `occurred_at` 最大的那条事件决定。**
 
-不是「`ticket_created` 说了算」，也不是「最后一个 `ticket_closed` 说了算」——
-后者会让「关闭之后又收到一条评论」的工单永远显示已关闭，而那正是客服看板上最常见的卡点。
+不是「`record_created` 说了算」，也不是「最后一个 `record_closed` 说了算」——
+后者会让「关闭之后又收到一条评论」的记录永远显示已关闭，而那正是业务看板上最常见的卡点。
 
 排序键写全三档：`occurred_at DESC, ingested_at DESC, event_id DESC`。
 第二档管「同一时刻的两条不同事件」（补录撞车），第三档是**必须有的最终 tie-break**：
@@ -944,26 +944,26 @@ B14 说「索引必须可重建」。如果批次号带 uuid 或时间戳，「�
 
 ### 主键为什么是三层
 
-- `tenant_id`：契约只说 `ticket_id` 是 `TCK-\d{6}`，**没承诺全局唯一**。跨租户串数是这个项目
+- `tenant_id`：契约只说 `record_id` 是 `REC-\d{6}`，**没承诺全局唯一**。跨租户串数是这个项目
   最贵的一类事故，所以租户进键 —— 宁可多一行，不许合并。
 - `source_id`：沿用 bronze 那条用血换来的原则「跨源不合并」（见「第二个源」那节的破点二）。
-  两个工单系统里的同号工单是两张单，和 `silver.doc_object` 带 `source_id` 是同一个道理。
+  两个记录系统里的同号记录是两条记录，和 `silver.doc_object` 带 `source_id` 是同一个道理。
 
-为了**真能验到**这一条，加了第二个工单源 `sources/seed_ticket_emea.yaml`：
-造数用的 `ticket_id` 和 apac 完全一样，`tenant_id` 是 `emea`。加它只改了一个 YAML ——
+为了**真能验到**这一条，加了第二个记录源 `sources/seed_record_emea.yaml`：
+造数用的 `record_id` 和 apac 完全一样，`tenant_id` 是 `emea`。加它只改了一个 YAML ——
 因为契约已经在了，这正好又把「同一个契约下加源只改配置」验了一遍。
 
 ### `created_at` / `closed_at` 允许 NULL，而且 NULL 是有意义的
 
-- `created_at` **只**取真的存在 `ticket_created` 事件的最早时间。没有就是 NULL。
+- `created_at` **只**取真的存在 `record_created` 事件的最早时间。没有就是 NULL。
   不拿 `min(occurred_at)` 冒充 —— 那会把「创建事件漏采了」粉饰成「它有创建时间」，
   而漏采本来就是要被看见的事。
 - `closed_at` **只在当前处于终态时才填**，取最晚一条「关闭类」事件的时间；
   后来又来了把状态改回 `open` 的事件，这一格自动变回 NULL。
-  「关闭类」= `event_type = 'ticket_closed'` **或** `payload.status ∈ (resolved, closed)`。
-  为什么不只看 `event_type`：工单系统里 `status` 是业务真相、`event_type` 是动作类型，
-  一次 `ticket_updated` 也可能直接把状态改成 resolved。
-- `pii` **只升不降**：一张工单只要有一条事件是 `high`，整单按 `high` 对待。
+  「关闭类」= `event_type = 'record_closed'` **或** `payload.status ∈ (resolved, closed)`。
+  为什么不只看 `event_type`：记录系统里 `status` 是业务真相、`event_type` 是动作类型，
+  一次 `record_updated` 也可能直接把状态改成 resolved。
+- `pii` **只升不降**：一条记录只要有一条事件是 `high`，整条记录按 `high` 对待。
   降级必须是显式动作，不能因为「最后一条恰好是条评论」就自动降下来。
 
 ### 迟到事件：这才是这张表不能「只读新行」的原因
@@ -976,27 +976,27 @@ B14 说「索引必须可重建」。如果批次号带 uuid 或时间戳，「�
 也可能把 `created_at` 前移。只有整组重算才能同时满足这两条。用「只读新行」的增量做，
 迟到事件会被当成新状态写进去 —— 拿十天前的状态覆盖今天的状态，而且完全静默（表里永远有值）。
 
-`verify-ticket-silver` 的第 ④ 组就是造这个场景：5 条事件跑完（状态 closed、创建 09:00），
-再补一条 08:00 的 `ticket_created`，断言 `created_at` 前移到 08:00、`event_count` 从 5 变 6，
+`verify-record-silver` 的第 ④ 组就是造这个场景：5 条事件跑完（状态 closed、创建 09:00），
+再补一条 08:00 的 `record_created`，断言 `created_at` 前移到 08:00、`event_count` 从 5 变 6，
 而**状态 / 优先级 / 处理人 / 最后事件时间 / 关闭时间一格都没动**。
 
-### `verify-ticket-silver` 九组断言
+### `verify-record-silver` 九组断言
 
-`m8_ticket_silver.py`（data-model 仓的编号），19 项：
+`m8_record_silver.py`（data-model 仓的编号），19 项：
 
 | 组 | 断言 | 为什么值得单独一组 |
 |---|---|---|
 | ① | 对外开放是稳定 VIEW，物理表在 `sqlmesh__silver` | 下游只认名字，不认带版本号的物理表 |
-| ② | 造一个工单的完整生命周期（5 条事件，时间戳写死） | 时间戳写死 → `event_id` 稳定 → 每次跑都落 0 行，断言可以反复做 |
+| ② | 造一个记录的完整生命周期（5 条事件，时间戳写死） | 时间戳写死 → `event_id` 稳定 → 每次跑都落 0 行，断言可以反复做 |
 | ③ | 5 条事件 → 1 行，8 格逐格比对 | 状态取自最后一条、创建取最早 created、关闭取关闭那条 |
 | ④ | **迟到事件**：创建时间前移，当前态一格不动 | 见上一节，这是「必须读全量」的唯一理由 |
 | ⑤ | **重开**：关闭后再来事件 → `closed_at` 回 NULL | 防止「关闭时间一旦写上就永远留着」 |
-| ⑥ | **跨租户不合并**：同号工单 apac / emea 各一行 | 租户不进键时表看着一切正常，只是把两家合成了一张 |
-| ⑦ | 全表逐行：`current_event_id` == bronze 里该工单最晚那条（双向 EXCEPT） | 参照答案用另一条路径手写 SQL 算，不 import 模型定义 |
-| ⑧ | 一工单一行（主键唯一） | |
+| ⑥ | **跨租户不合并**：同号记录 apac / emea 各一行 | 租户不进键时表看着一切正常，只是把两家合成了一张 |
+| ⑦ | 全表逐行：`current_event_id` == bronze 里该记录最晚那条（双向 EXCEPT） | 参照答案用另一条路径手写 SQL 算，不 import 模型定义 |
+| ⑧ | 一记录一行（主键唯一） | |
 | ⑨ | restate 后整表指纹不变；`silver.doc_object` 一行没动 | 增量模型重建必须幂等；加表不许动老表 |
 
-探针工单号**每轮换一个**（`TCK-900000 + epoch 秒 % 100000`）：事件是 append-only 的，
+探针记录号**每轮换一个**（`REC-900000 + epoch 秒 % 100000`）：事件是 append-only 的，
 上一轮写进去的 7 条删不掉；固定号会让「第二轮跑到第 ③ 组时已经是 7 条事件、状态还被 ⑤ 改过」——
 第一版就是这么红的。这和 `verify-silver` 每轮换一个对象路径是同一个办法。
 
@@ -1046,7 +1046,7 @@ FATAL:  permission denied for database "sqlmesh"
 
 ```
 bronze.doc_asset      [full refresh (224 rows)]
-bronze.ticket_event   [full refresh (35 rows)]
+bronze.record_event   [full refresh (35 rows)]
 silver.doc_object     [insert/update rows (215 rows)]
 ```
 
@@ -1208,7 +1208,7 @@ UI 里看到的是同一个 asset 被物化了 N 次，分不出哪个源跑过�
 raw_seed_s3_apac  ┐
 raw_seed_s3_emea  ├─▶ bronze_doc_asset ─▶ silver_doc_object      （契约 doc_asset）
 raw_seed_verify   ┘
-raw_seed_ticket_apac ─▶ bronze_ticket_event                        （契约 ticket_event）
+raw_seed_record_apac ─▶ bronze_record_event                        （契约 record_event）
 ```
 
 两个决定：
@@ -1389,7 +1389,7 @@ run 历史和 state 只要有一个还躺在 `.dagster/` / `.duckdb` 里，daemo
 ### 「多久跑一次」= 每小时整点，这个数字从哪来
 
 不是技术参数，是业务口径：文档源是外部资料库，**小时级延迟可以接受**；
-工单事件流跟着一起跑（4 个源共用一次 run，单次约 40 秒，间隔 3600 秒，不会堆叠）。
+记录事件流跟着一起跑（4 个源共用一次 run，单次约 40 秒，间隔 3600 秒，不会堆叠）。
 要改就改 `definitions.py` 里那一行 —— 但改之前先回答「多久必须看见上游的变化」。
 
 时区写死 `Asia/Shanghai` 而不是留默认的 UTC：整点调度下两者本来就是同一时刻
@@ -2560,7 +2560,7 @@ OTel 的 trace_id 是 32 位 hex（`4bf92f3577b34da6a3ce929d0e0e4736`）。
 
 看起来该统一成 32 位，但没有——消费者的不同是硬的：
 
-- 16 位是**给人**的：一行一条、`grep` 好打、电话里念得出来、写进工单不烦。
+- 16 位是**给人**的：一行一条、`grep` 好打、电话里念得出来、写进记录不烦。
   32 位 hex 在口头沟通里基本不可用（念到第 12 位对方就丢了）。
 - 32 位是**给系统**的：跨服务关联、采样、后端索引。
 
@@ -2868,8 +2868,8 @@ sqlmesh plan prod --auto-apply --no-prompts --restate-model bronze.doc_asset   #
 `OSError: [Errno 22] Bad Request`，报错信息**完全不提桶名**，看着像权限或网络问题。
 
 真因：`fetch.discover()` 里 `key = path.split("/", 1)[1]` 已经把桶剥掉了，
-（`path` 是从 `fs.find()` 来的 `bucket/prefix/...`），所以 `key = seed_ticket_apac/evt_01.json`。
-拿它去 open，等于请求一个叫 `seed_ticket_apac` 的桶 —— 不存在。
+（`path` 是从 `fs.find()` 来的 `bucket/prefix/...`），所以 `key = seed_record_apac/evt_01.json`。
+拿它去 open，等于请求一个叫 `seed_record_apac` 的桶 —— 不存在。
 
 用 `obj.uri.removeprefix("s3://")` 才是 `bucket/key`。
 教训：**同一个对象有两个路径表示（key / uri），选错不报错的地方（比如 `_sha256_of` 用的是带桶的路径）
@@ -3016,16 +3016,16 @@ JSON *字符串值*，根节点不是对象，`$.status` 自然取不到。
 
 ### 坑 23：两个源喂同一批事件时 `event_id` 相同，`count(DISTINCT event_id)` 会少算
 
-`event_id` 由 `(ticket_id, event_type, occurred_at)` 派生 —— 这是契约要的（上游重新导出
+`event_id` 由 `(record_id, event_type, occurred_at)` 派生 —— 这是契约要的（上游重新导出
 同一批事件时 id 不能变）。副作用是：apac 和 emea 喂同一批假事件时，两边算出**完全相同**的
 `event_id`，区别只在 `source_id`。
 
-于是 `SELECT count(DISTINCT event_id) FROM raw.ticket_event` 得到 76，而
-`SELECT count(*) FROM bronze.ticket_event` 得到 81 —— 看起来像「bronze 比 raw 还多」的
+于是 `SELECT count(DISTINCT event_id) FROM raw.record_event` 得到 76，而
+`SELECT count(*) FROM bronze.record_event` 得到 81 —— 看起来像「bronze 比 raw 还多」的
 灵异现象，其实是断言口径错了。正确写法是数 `(source_id, event_id)`：
 
 ```sql
-SELECT count(*) FROM (SELECT DISTINCT source_id, event_id FROM iceberg.raw.ticket_event)
+SELECT count(*) FROM (SELECT DISTINCT source_id, event_id FROM iceberg.raw.record_event)
 ```
 
 同类教训还有一条：`verify-schedule` 的 ⑦ 组第一版断言「`.dagster/schedules/` 下没有
@@ -5410,7 +5410,7 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 │   │   ├── citations.py            # 命中 → 可点开的引用；锚点查不到就 fail-closed
 │   │   ├── llm.py                  # provider 抽象：mock（确定性抽取）/ failing（断网注入点）
 │   │   ├── idempotency.py          # 抢-执行-回填：唯一约束问题，不是日志问题
-│   │   ├── tools.py                # 只读工具（P1 只注册 get_ticket），白名单字段 + 不返 PII
+│   │   ├── tools.py                # 只读工具（P1 只注册 get_record），白名单字段 + 不返 PII
 │   │   ├── release.py              # 发布控制面：manifest 生成（拒绝优先）+ 指针切换
 │   │   ├── evaluate.py             # 评测 runner：三态判分、未标注不进分母、落库可被 release 引用
 │   │   ├── labelkit.py             # 标注辅助：suggest / check / fill（文本手术，不吞注释）
@@ -5447,12 +5447,12 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
 └── data-model/        (git)
     ├── contracts/data/
     │   ├── doc_asset.schema.json    # 八件套：版本+ID+溯源+本体+完整性+PII+owner+时间
-    │   └── ticket_event.schema.json # 事件：幂等键是业务键（ticket_id/type/occurred_at）
+    │   └── record_event.schema.json # 事件：幂等键是业务键（record_id/type/occurred_at）
     ├── sources/                      # 源注册表：加源只改这里
     │   ├── seed_s3_apac.yaml         # 假数据源（20 份，含 2 份坏样本，lang=zh）
     │   ├── seed_s3_emea.yaml         # 第二个源（同契约，lang=en / pii=none）—— 验「只改 YAML」
-    │   ├── seed_ticket_apac.yaml     # 第三个源，**换契约** —— 验「加一张表」
-    │   ├── seed_ticket_emea.yaml     # 第四个源，同契约换租户 —— 验「同号工单跨租户不合并」
+    │   ├── seed_record_apac.yaml     # 第三个源，**换契约** —— 验「加一张表」
+    │   ├── seed_record_emea.yaml     # 第四个源，同契约换租户 —— 验「同号记录跨租户不合并」
     │   └── seed_verify.yaml          # 探针专用源（不进定时任务）
     ├── ingest/                       # 接入作业
     │   ├── registry.py               # YAML → SourceSpec
@@ -5468,9 +5468,9 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     │   ├── external_models.yaml      # 三张外部表声明（2 raw + 1 bronze.doc_text）—— 跨仓只传表 + 列
     │   └── models/
     │       ├── bronze/doc_asset.sql     # FULL，一 asset 一行，按 ingested_at 取最新
-    │       ├── bronze/ticket_event.sql  # FULL，一 event 一行，按 (源, event_id) 收重复接入
+    │       ├── bronze/record_event.sql  # FULL，一 event 一行，按 (源, event_id) 收重复接入
     │       ├── silver/doc_object.sql    # 增量 upsert，一对象一行（业务键）
-    │       ├── silver/ticket_current.sql # 增量 upsert，一工单一行当前态（迟到事件不回写）
+    │       ├── silver/record_current.sql # 增量 upsert，一记录一行当前态（迟到事件不回写）
     │       ├── silver/doc_chunk.sql     # FULL，正文按空行切块 + char 区间（P1 薄切）
     │       └── silver/evidence_anchor.sql  # FULL，锚点独立成表：locator 是 JSON，resolved 真算
     ├── docs/
@@ -5488,15 +5488,15 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     │   ├── parsed_tables.py          # bronze.doc_text 定义（解析层的出口，EXTERNAL 给 SQLMesh）
     │   ├── rows.py                   # 契约报文 → raw 行（拍平 + 幂等键取值 + Arrow 组装）
     │   └── refs.py                   # tag / log / rollback —— 回看与回退只从这走
-    ├── tests/                        # 契约测试：doc_asset 1 正 6 反 / ticket_event 1 正 5 反
+    ├── tests/                        # 契约测试：doc_asset 1 正 6 反 / record_event 1 正 5 反
     ├── verify/
     │   ├── m1_raw_tables.py          # DoD：raw 层四项（结构断言遍历所有表）
     │   ├── m2_ingest.py              # DoD：接入作业六条
     │   ├── m3_bronze.py              # DoD：薄切下游六条
     │   ├── m5_silver.py              # DoD：silver 五组（含重建安全回归）
     │   ├── m6_multi_source.py        # DoD：多源六组（含跨源同内容不互吃的回归）
-    │   ├── m7_ticket.py              # DoD：加一张表六条（含「重导出不重复入库」）
-    │   ├── m8_ticket_silver.py       # DoD：工单事实表九组（迟到事件 / 重开 / 跨租户）
+    │   ├── m7_record.py              # DoD：加一张表六条（含「重导出不重复入库」）
+    │   ├── m8_record_silver.py       # DoD：记录事实表九组（迟到事件 / 重开 / 跨租户）
     │   ├── m9_parse_chunk.py         # DoD：解析与切片八组（失败可见 / 块数同口径 / 锚点逐字回指）
     │   └── m10_evidence_anchor.py    # DoD：证据锚点七组（双向覆盖 / resolved 判别力 / 跨实现）
 ```
@@ -5513,10 +5513,10 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
    顺带查出 bronze 跨源合并的真 bug。见「第二个源：把『只改 YAML』这句话拿去验」；
    ~~**剩下的尾巴：控制面还是单 asset**~~ —— **也已做（2026-12-03）**：每源一个 `raw_<source>`
    asset，扇入按契约，见「编排层 · 按源拆 asset」；
-3. ~~**第二个契约**~~ —— **已做（2026-12-03）**：`ticket_event` 从契约一路到 `bronze.ticket_event`。
+3. ~~**第二个契约**~~ —— **已做（2026-12-03）**：`record_event` 从契约一路到 `bronze.record_event`。
    见「第二张表：把『加一张表』拆开看」。
-   ~~**没做的是它的 silver**~~ —— **也已做（2026-12-03）**：`silver.ticket_current` 一工单一行，
-   口径是「只由 `occurred_at` 最大的那条事件决定」，见「工单事实表：同一套问题，换了个『流水』」；
+   ~~**没做的是它的 silver**~~ —— **也已做（2026-12-03）**：`silver.record_current` 一记录一行，
+   口径是「只由 `occurred_at` 最大的那条事件决定」，见「记录事实表：同一套问题，换了个『流水』」；
 4. ~~**调度**~~ —— **已做（2026-12-03）**：`ingest_all_hourly` 每小时整点跑 `ingest_all`
    （全部源一次 run，不含探针源）；`dagster-daemon` + PG 存储 + `max_concurrent_runs: 1`。
    见「调度：从『按需跑』变成『每小时自己跑』」。**没做的是 retry 与告警** ——
@@ -5533,7 +5533,7 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
    `contexta_dagster` 角色独占，CLI 与 UI 共用一份 run 记忆。见
    「控制面：run storage 从 SQLite 搬到 PG」。上 daemon 的两个前提（run storage 与 state
    都不在本地）现在都齐了；**并发量过了**，见「并发：量过了」，结论是一部分人报错、不是静默坏掉；
-8. ~~**silver for ticket**~~ —— **已做（2026-12-03）**：见第 3 条；
+8. ~~**silver for record**~~ —— **已做（2026-12-03）**：见第 3 条；
    ~~**调度**~~ —— 见第 4 条；
    ~~**run 失败没重试没通知**~~ —— **已做（2026-12-04）**：三类 asset 挂 `RetryPolicy`，
    失败写告警文件、可推 webhook。见「失败之后：重试与告警」；
@@ -5623,7 +5623,7 @@ Contexta/                          # ← 工作区根，不是 git 仓（除 .ve
     这条曾写着「目前**最大的**阻塞」，而它其实在 2026-12-07 就解除了 —— 只是没人回来改字。
     **①真语料**：`data-model/seeds/corpus/` 15 篇运维手册（支付错误码 / 网关重启 / 证书轮换 /
     限流 / 库切换 / 备份恢复 / 升级 / 发布回滚 / 消息积压 / 退款审批 / 租户隔离 / 数据保留 /
-    工单 SLA / 监控阈值 / 值班升级），每篇 12–19 段，走完整链路进湖仓。
+    记录 SLA / 监控阈值 / 值班升级），每篇 12–19 段，走完整链路进湖仓。
     **②评测集**：`evals/golden_v1.yaml` **41 条、100% 标注、0 条 unlabeled**
     （6 error_code / 10 procedure / 11 policy / 6 multi_hop / 8 no_answer），
     标注方式是「按 `object_uri` 查块列表、按内容挑锚点」—— **先标注再检索**，

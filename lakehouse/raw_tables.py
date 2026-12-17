@@ -3,7 +3,7 @@
 一张表 = 一条记录 = 结构 + 分区 + **幂等键**。三样缺一样，这张表就落不下去：
 下游（land.py）不看契约名硬编码，只看这张表说「按哪几列判重」。
 
-加一张表要动四处，一处都不能少（第二张表是拿 ticket_event 真验出来的）：
+加一张表要动四处，一处都不能少（第二张表是拿 record_event 真验出来的）：
     ① 契约            contracts/data/<name>.schema.json（+ 契约测试）
     ② 本文件一条记录   schema / spec / dedupe_key
     ③ 报文翻译器       lakehouse/rows.py 的 FLATTENERS（契约报文 → raw 行）
@@ -16,7 +16,7 @@
 分区键按「回填和对账拿哪根轴切」来选，两张表选的不是同一根轴：
     · raw.doc_asset  → days(ingested_at)（接入时间）
       文档源的时间会迟到、会补录、还会乱序，接入时间是单调的，按它切分区才对得上。
-    · raw.ticket_event → days(occurred_at)（事件时间）
+    · raw.record_event → days(occurred_at)（事件时间）
       事件流要按天对账，迟到事件必须落进**它本来属于的那一天**，否则「12 月 2 日的
       KPI」会因为上游补录而被改写两次。分区是数据归属，不是物理写入顺序 ——
       后写入的分区文件落在旧日期上是完全正常的。
@@ -100,8 +100,8 @@ def _doc_asset() -> RawTable:
     )
 
 
-def _ticket_event() -> RawTable:
-    """对应 contracts/data/ticket_event.schema.json。
+def _record_event() -> RawTable:
+    """对应 contracts/data/record_event.schema.json。
 
     和 doc_asset 最大的差别在**幂等键**，不在列：
         文档 → (source_id, object_sha256)  内容指纹，字节说了算
@@ -118,7 +118,7 @@ def _ticket_event() -> RawTable:
         NestedField(2, "schema_version", StringType(), required=True, doc="契约版本，如 1.0.0"),
         NestedField(3, "source_id", StringType(), required=True, doc="溯源：来自哪个源"),
         NestedField(4, "ingest_batch_id", StringType(), required=True, doc="溯源：哪一批，按批可回滚"),
-        NestedField(5, "ticket_id", StringType(), required=True, doc="业务键：工单号"),
+        NestedField(5, "record_id", StringType(), required=True, doc="业务键：记录号"),
         NestedField(6, "event_type", StringType(), required=True, doc="事件类型（白名单）"),
         NestedField(7, "tenant_id", StringType(), required=True, doc="租户；跨租户串数是灾难"),
         NestedField(8, "priority", StringType(), required=False, doc="p1..p4，可缺"),
@@ -137,18 +137,18 @@ def _ticket_event() -> RawTable:
         )
     )
     return RawTable(
-        name="ticket_event",
-        contract="ticket_event@1.0.0",
+        name="record_event",
+        contract="record_event@1.0.0",
         schema=schema,
         spec=spec,
-        comment="工单事件流（append-only）。写入者=data-model 接入作业；读者=bronze 与工单事实表。",
+        comment="记录事件流（append-only）。写入者=data-model 接入作业；读者=bronze 与记录事实表。",
         dedupe_key=("source_id", "event_id"),
     )
 
 
 RAW_TABLES: dict[str, RawTable] = {
     "doc_asset": _doc_asset(),
-    "ticket_event": _ticket_event(),
+    "record_event": _record_event(),
 }
 
 

@@ -63,7 +63,7 @@ POST /queries
 Content-Type: application/json
 
 {
-  "sql": "SELECT source_id, COUNT(*) FROM silver.ticket GROUP BY source_id LIMIT 100",
+  "sql": "SELECT source_id, COUNT(*) FROM silver.record GROUP BY source_id LIMIT 100",
   "timeout": 60,
   "max_rows": 10000
 }
@@ -91,7 +91,7 @@ GET /queries/{query_id}/results
 
 ```http
 GET /catalog/tables?schema=silver
-GET /catalog/tables/silver/ticket
+GET /catalog/tables/silver/record
 ```
 
 返回 Trino `information_schema` 中的表清单、字段、样例数据。

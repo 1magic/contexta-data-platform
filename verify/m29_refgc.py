@@ -129,7 +129,7 @@ def main() -> int:
     cases = [
         # (名字, kind, 期望类别, 期望时间前缀, 期望分组)
         ("seed_s3_apac.batch_20261203T0629Z.800a5ec6", "TAG", rg.INGEST, "2026-12-03T06:29", "seed_s3_apac"),
-        ("seed_ticket_emea.batch_20261205T2359Z.deadbeef", "TAG", rg.INGEST, "2026-12-05T23:59", "seed_ticket_emea"),
+        ("seed_record_emea.batch_20261205T2359Z.deadbeef", "TAG", rg.INGEST, "2026-12-05T23:59", "seed_record_emea"),
         ("pre_rollback_20261207T070158Z", "TAG", rg.SAFETY, "2026-12-07T07:01:58", rg.SAFETY),
         ("pre_align_20261207T070259Z", "TAG", rg.SAFETY, "2026-12-07T07:02:59", rg.SAFETY),
         ("release_20261207_1", "TAG", rg.RELEASE, None, rg.RELEASE),

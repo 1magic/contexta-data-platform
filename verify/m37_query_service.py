@@ -142,7 +142,7 @@ def main() -> int:
             check("results_have_columns_and_rows", False, "查询未完成，无法取结果")
 
         # 4. DDL/DML 被拒绝
-        status, _ = http_json("/queries", {"sql": "DROP TABLE silver.ticket_current"})
+        status, _ = http_json("/queries", {"sql": "DROP TABLE silver.record_current"})
         check("ddl_rejected_400", status == 400)
 
         # 5. 目录接口
@@ -150,7 +150,7 @@ def main() -> int:
         check("catalog_tables_200", status == 200)
         check("catalog_has_tables", isinstance(catalog.get("items"), list) and len(catalog["items"]) > 0)
 
-        status, table = http_json("/queries/catalog/tables/silver/ticket_current")
+        status, table = http_json("/queries/catalog/tables/silver/record_current")
         check("catalog_table_200", status == 200)
         check("catalog_table_has_columns", "columns" in table and len(table["columns"]) > 0)
 

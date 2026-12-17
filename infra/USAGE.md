@@ -117,7 +117,7 @@ make down     STACK=test        # 停掉测试栈（保留数据卷）
 ```sql
 -- 测试栈: localhost:8081   （生产栈: localhost:8080）
 SELECT * FROM iceberg.silver.doc_object;
-SELECT * FROM iceberg.silver.ticket_current;
+SELECT * FROM iceberg.silver.record_current;
 SELECT * FROM iceberg.silver.doc_chunk;
 ```
 
@@ -186,8 +186,8 @@ make sources
 ```
 seed_s3_apac     doc_asset@1.0.0      s3://contexta-landing/seed_s3_apac/     [生产]
 seed_s3_emea     doc_asset@1.0.0      s3://contexta-landing/seed_s3_emea/     [生产]
-seed_ticket_apac ticket_event@1.0.0   s3://contexta-landing/seed_ticket_apac/ [生产]
-seed_ticket_emea ticket_event@1.0.0   s3://contexta-landing/seed_ticket_emea/ [生产]
+seed_record_apac record_event@1.0.0   s3://contexta-landing/seed_record_apac/ [生产]
+seed_record_emea record_event@1.0.0   s3://contexta-landing/seed_record_emea/ [生产]
 seed_verify      doc_asset@1.0.0      s3://contexta-landing/_verify/          [测试]
 ```
 
@@ -259,7 +259,7 @@ make transform
 两步，缺一不可：
 
 1. `sqlmesh plan --auto-apply` —— 应用模型定义变更（没改就是一句 `No changes`）
-2. `sqlmesh plan --restate-model bronze.doc_asset --restate-model bronze.ticket_event` —— 强制重算
+2. `sqlmesh plan --restate-model bronze.doc_asset --restate-model bronze.record_event` —— 强制重算
 
 **为什么必须显式 restate**：`bronze` 的源是 EXTERNAL 表（raw 表），SQLMesh 看不见它的
 **内容**变化，只看得见定义变化。不 restate 就停在旧快照上，看起来跑了其实没生效。
@@ -327,7 +327,7 @@ make verify-anchor     # 双向覆盖 / resolved 有判别力 / locator 结构�
 
 ⚠️ `model_defaults.gateway` 看着和 `default_gateway` 完全是冗余，但**不能删**：它会被写进
 每个模型的 metadata（渲染 SQL 头部有一行 `gateway trino`），删掉会判为 breaking change。
-2026-12-10 实测：删了立刻报 `Directly Modified: silver.ticket_current (Breaking)`。
+2026-12-10 实测：删了立刻报 `Directly Modified: silver.record_current (Breaking)`。
 
 #### 验这个环境能不能跑 Spark 作业
 
@@ -453,22 +453,22 @@ curl -s "http://localhost:19120/api/v1/trees/tree/main/log?max-records=20"
 时间是查 Nessie commit，不是查 `$snapshots` —— 这也是 `lakehouse/refs.py` 里
 「换引用 = 换时间点」那句话的实际含义。
 
-#### 第二个作业，也是第一个 **join**：`mig.clean_ticket_activity`（2026-12-10）
+#### 第二个作业，也是第一个 **join**：`mig.clean_record_activity`（2026-12-10）
 
-样板升级：从「单表去重」到「事件流 LEFT JOIN 工单当前态」。旧平台那批清洗脚本
+样板升级：从「单表去重」到「事件流 LEFT JOIN 记录当前态」。旧平台那批清洗脚本
 大多长这样（流水 + 主档关联 + 派生指标），所以这个比第一个更能代表真实迁移。
 
 | 文件 | 职责 |
 |---|---|
-| `data-model/mig/clean_ticket_activity.py` | 作业本体：`raw.ticket_event` → `mig.ticket_activity` |
-| `data-model/lakehouse/mig_tables.py` | `_ticket_activity()`：27 列，四段结构 |
+| `data-model/mig/clean_record_activity.py` | 作业本体：`raw.record_event` → `mig.record_activity` |
+| `data-model/lakehouse/mig_tables.py` | `_record_activity()`：27 列，四段结构 |
 | `data-model/transforms/external_models.yaml` | SQLMesh 只读声明（27 列） |
-| `data-platform/orchestration/definitions.py` | `MIG_JOBS` 加一行 → 自动生成 `mig_ticket_event` asset |
+| `data-platform/orchestration/definitions.py` | `MIG_JOBS` 加一行 → 自动生成 `mig_record_event` asset |
 | `data-platform/verify/m34_mig.py` | `make verify-mig`：六项对拍 + 判别力自检 |
 
-**列分四段，顺序不是随意的**：1-13 事件本体（与 `raw.ticket_event` 同序 → 可 EXCEPT 对拍）、
-14-15 从 payload 解出（`event_status` / `event_assignee`）、16-24 工单维度
-（与 `silver.ticket_current` 同义 → DISTINCT 后逐列对拍）、25-27 派生
+**列分四段，顺序不是随意的**：1-13 事件本体（与 `raw.record_event` 同序 → 可 EXCEPT 对拍）、
+14-15 从 payload 解出（`event_status` / `event_assignee`）、16-24 记录维度
+（与 `silver.record_current` 同义 → DISTINCT 后逐列对拍）、25-27 派生
 （`event_seq` / `is_latest_event` / `seconds_since_created`）。
 分段是为了「哪一段出错一眼可辨」，混在一起只能靠肉眼。
 
@@ -476,8 +476,8 @@ curl -s "http://localhost:19120/api/v1/trees/tree/main/log?max-records=20"
 
 | 对拍 | 比什么 | 能抓到的错 |
 |---|---|---|
-| ↔ `raw.ticket_event`（13 列双向 EXCEPT） | join 有没有改变左侧 | 列被 CAST 掉、别名覆盖、丢行 |
-| ↔ `silver.ticket_current`（DISTINCT 后 9 列双向 EXCEPT） | 聚合口径有没有漂 | `GROUP BY` 漏 `tenant_id` → 跨租户串单 |
+| ↔ `raw.record_event`（13 列双向 EXCEPT） | join 有没有改变左侧 | 列被 CAST 掉、别名覆盖、丢行 |
+| ↔ `silver.record_current`（DISTINCT 后 9 列双向 EXCEPT） | 聚合口径有没有漂 | `GROUP BY` 漏 `tenant_id` → 跨租户串单 |
 
 ⚠️ **时间列：两边显示差 8 小时，这不是 bug，但会骗人**（实测结论）：
 
@@ -491,7 +491,7 @@ curl -s "http://localhost:19120/api/v1/trees/tree/main/log?max-records=20"
 显示；Trino 按 UTC 显示。**存储安全，比对危险** —— 所以 `verify-mig` 全部在 Trino 侧执行，
 两端落在同一个时钟上。别两边各看各的，会误判成「迁移整体偏移 8 小时」。
 
-实测结果（621 事件 / 58 工单）：
+实测结果（621 事件 / 58 记录）：
 
 | 环境 | 耗时 | 写入 |
 |---|---|---|
@@ -503,7 +503,7 @@ curl -s "http://localhost:19120/api/v1/trees/tree/main/log?max-records=20"
 
 ```
 ① mig.doc_asset：1029 行 / snapshots=1 / files=6
-   mig.ticket_activity：621 行 / snapshots=1 / files=43
+   mig.record_activity：621 行 / snapshots=1 / files=43
 ② 双向差集 mig→bronze=0、bronze→mig=0
 ③ 双向差集 mig→raw=0、raw→mig=0
 ④ 双向差集 mig→silver=0、silver→mig=0
@@ -516,10 +516,10 @@ curl -s "http://localhost:19120/api/v1/trees/tree/main/log?max-records=20"
 如果两边 SELECT 都因为某个条件返回空集，`EXCEPT` 两个空集恒等于 0，脚本会一直绿着
 但不工作 —— 恒真的断言比缺失的断言更坏。
 
-还有一条业务口径值得记住，从实测里看到的真实分布：**105 条关闭类事件，但只有 1 张工单
-当前处于终态**。也就是说绝大多数工单都是「关闭后被重开」，这些工单的 `ticket_closed_at`
-必须回到 NULL 而不是留着上次的关闭时间。这个口径和 `silver.ticket_current` 完全一致
-（④ 已经验过），也是这个 join 最有业务价值的一列：**事件发生时的状态 ≠ 工单当前状态**。
+还有一条业务口径值得记住，从实测里看到的真实分布：**105 条关闭类事件，但只有 1 条记录
+当前处于终态**。也就是说绝大多数记录都是「关闭后被重开」，这些记录的 `record_closed_at`
+必须回到 NULL 而不是留着上次的关闭时间。这个口径和 `silver.record_current` 完全一致
+（④ 已经验过），也是这个 join 最有业务价值的一列：**事件发生时的状态 ≠ 记录当前状态**。
 
 
 ---
@@ -595,7 +595,7 @@ make api PORT=9000        # 换端口
 | `/rag/search` | POST | 给**候选**，不校验引用 | 否 |
 | `/rag/answer` | POST | 给**结论**，每条带可点开的引用 | 否 |
 | `/copilot/chat` | POST | 单轮会话（answer + 会话外壳） | **必填** |
-| `/tool/call` | POST | 结构化工具（如查工单） | **必填** |
+| `/tool/call` | POST | 结构化工具（如查记录） | **必填** |
 | `/feedback` | POST | 对某次回答表态（只记差评） | — |
 | `/replay/{trace_id}` | GET | 用 trace_id 复现当次检索 | — |
 | `/ops/summary` | GET | 延迟 P95 / 覆盖率 / 单次成本 | — |
@@ -811,7 +811,7 @@ KEY="doc-demo-$(date +%s)"
 for i in 1 2; do
   curl -s -X POST http://127.0.0.1:8000/tool/call \
     -H 'Content-Type: application/json' \
-    -d "{\"tool\":\"get_ticket\",\"params\":{\"ticket_id\":\"T-1001\"},\"idempotency_key\":\"$KEY\"}"
+    -d "{\"tool\":\"get_record\",\"params\":{\"record_id\":\"T-1001\"},\"idempotency_key\":\"$KEY\"}"
   echo
 done
 ```

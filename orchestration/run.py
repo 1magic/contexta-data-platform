@@ -3,7 +3,7 @@
 用法：
     python orchestration/run.py --source seed_s3_apac
     python orchestration/run.py --source seed_verify --ignore-cursor
-    python orchestration/run.py --source seed_ticket_apac --batch-id batch_20261203T0730Z
+    python orchestration/run.py --source seed_record_apac --batch-id batch_20261203T0730Z
     python orchestration/run.py --flex        # flex 业务线：镜像 → Spark 当前态
 
 `--source` 现在**真的决定跑哪个 asset**（`raw_seed_s3_apac` 这个节点），

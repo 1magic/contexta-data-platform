@@ -4,7 +4,7 @@
 
     表定义（RAW_TABLES[契约名]） → 翻译（rows.flatten） → 判重（rows.dedupe_value） → append
 
-为什么为此专门重构一次：加第二张表（ticket_event）的时候，原版 land 里写着
+为什么为此专门重构一次：加第二张表（record_event）的时候，原版 land 里写着
 `TABLE = "doc_asset"`，`_to_arrow()` 一行一行手写 `r["object"]["uri"]`。结果是
 **「加一张表」实际要改的是「唯一写湖仓的地方」** —— 那是全仓最不该动的文件。
 现在换表只换数据（RAW_TABLES + FLATTENERS），代码不动。
@@ -54,7 +54,7 @@ class LandResult:
     rows_duplicated: int
     commit_hash: str
     tag: str | None
-    # 落到了哪张表。留个显式字段，是因为「我以为在写 doc_asset，其实写进 ticket_event」
+    # 落到了哪张表。留个显式字段，是因为「我以为在写 doc_asset，其实写进 record_event」
     # 这种错不会报任何异常 —— 表能写、行数也涨，只有数据全错。
     table: str = ""
 

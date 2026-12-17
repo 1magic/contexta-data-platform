@@ -1,23 +1,23 @@
 """M7 DoD：**「加一张表」到底要动什么，动了之后有没有把旧表带崩。**
 
-这张表（raw.ticket_event / bronze.ticket_event）存在的全部意义，是把两件事分开：
+这张表（raw.record_event / bronze.record_event）存在的全部意义，是把两件事分开：
 
     加一个源  → 只改 YAML（m6 验的就是这个，两个 doc 源共用一套代码）
     加一张表  → 契约 + raw 表定义 + 报文翻译器 + 模型 + 源 YAML（本脚本验这个）
 
-所以这里要证的不是「ticket_event 能跑」，而是六件会被证伪的事：
+所以这里要证的不是「record_event 能跑」，而是六件会被证伪的事：
 
-  ① 结构对     —— raw.ticket_event 的字段、必填列、分区轴与 raw_tables 定义一致
+  ① 结构对     —— raw.record_event 的字段、必填列、分区轴与 raw_tables 定义一致
   ② 门禁真拦   —— 3 类坏事件各自被拦在正确的字段上（缺 tenant / 非法 event_type / 正文不是 JSON）
   ③ 首次接入   —— 5 条好事件落盘，tag 打上，5 个 event_id 都能查回来
   ④ **幂等键是业务键，不是文件指纹** —— 上游重导出同一批事件（字节变、事件没变）→ 落 0 行
-  ⑤ bronze 对齐 —— bronze.ticket_event 一 event 一行，且集合等于 raw 的 distinct 集合
+  ⑤ bronze 对齐 —— bronze.record_event 一 event 一行，且集合等于 raw 的 distinct 集合
   ⑥ 旧表没事   —— raw.doc_asset / bronze.doc_asset 行数一行没动（加表不许动老表）
 
 第 ④ 条是核心。**事件表和文档表在这一点上是相反的**：
     文档：同一份文件重复接入 → 字节相同 → sha 相同 → 判重成立
     事件：同一事件重新导出 → 字节不同 → sha 不同 → 只能靠 event_id 判重
-如果哪天有人把 ticket_event 的 dedupe_key 改成 ("source_id","payload") 之类，
+如果哪天有人把 record_event 的 dedupe_key 改成 ("source_id","payload") 之类，
 第 ④ 条立刻红 —— 那正是要拦的「拿内容指纹当事件身份」。
 
 第 ⑥ 条同样重要、也同样容易被忽略：加表最典型的翻车方式不是新表错，而是
@@ -54,8 +54,8 @@ from runtime.sqlmesh.compose import ensure_project  # noqa: E402
 TRANSFORMS = ensure_project(DATA_MODEL)
 SQLMESH = Path(sys.executable).parent / "sqlmesh"
 
-SOURCE = "seed_ticket_apac"
-TABLE = "ticket_event"
+SOURCE = "seed_record_apac"
+TABLE = "record_event"
 RESULTS: list[tuple[str, bool, str]] = []
 
 
@@ -100,7 +100,7 @@ def objects_on_source(spec) -> dict[str, tuple[str, str]]:
         body = json.loads(fetch.read_bytes(obj))
         out[obj.key] = (
             obj.sha256,
-            gate.event_id_of(body.get("ticket_id"), body.get("event_type"), body.get("occurred_at")),
+            gate.event_id_of(body.get("record_id"), body.get("event_type"), body.get("occurred_at")),
         )
     return out
 
@@ -124,7 +124,7 @@ def main() -> int:
         return 3
 
     # ---------- ① 结构 ----------
-    print("① raw.ticket_event 结构")
+    print("① raw.record_event 结构")
     want = RAW_TABLES[TABLE]
     got_fields = {f.name for f in cat_table.schema().fields}
     want_fields = {f.name for f in want.schema.fields}
@@ -262,15 +262,15 @@ def main() -> int:
           f"落 {landed_n} 行 / 重复 {dup_n} 行")
 
     # ---------- ⑤ bronze 对齐 ----------
-    print("\n④ bronze.ticket_event：一 event 一行，集合等于 raw")
+    print("\n④ bronze.record_event：一 event 一行，集合等于 raw")
     code3, out = plan(restate=True)
     if code3 != 0:
-        check("SQLMesh 物化 bronze.ticket_event", False, out[-600:])
+        check("SQLMesh 物化 bronze.record_event", False, out[-600:])
         return 3
     raw_distinct = scalar(
-        f"SELECT count(DISTINCT event_id) FROM iceberg.raw.ticket_event WHERE source_id = '{SOURCE}'"
+        f"SELECT count(DISTINCT event_id) FROM iceberg.raw.record_event WHERE source_id = '{SOURCE}'"
     )
-    bronze_rows = scalar(f"SELECT count(*) FROM iceberg.bronze.ticket_event WHERE source_id = '{SOURCE}'")
+    bronze_rows = scalar(f"SELECT count(*) FROM iceberg.bronze.record_event WHERE source_id = '{SOURCE}'")
     check(
         "bronze 一 event 一行（行数 == raw 的 distinct event_id 数）",
         raw_distinct is not None and raw_distinct == bronze_rows,
@@ -279,7 +279,7 @@ def main() -> int:
     check(
         "bronze 里能查到本批这 5 条事件",
         scalar(
-            "SELECT count(*) FROM iceberg.bronze.ticket_event WHERE event_id IN ("
+            "SELECT count(*) FROM iceberg.bronze.record_event WHERE event_id IN ("
             + ",".join(f"'{e}'" for e in sorted(expected_ids))
             + ")"
         ) == "5",
@@ -304,9 +304,9 @@ def main() -> int:
     # ---------- ⑦ 跨引擎 ----------
     print("\n⑥ Trino 读得到（跨引擎）")
     check(
-        "Trino 能查 raw.ticket_event 且按事件时间分区可见",
-        int(scalar(f"SELECT count(*) FROM iceberg.raw.ticket_event WHERE source_id = '{SOURCE}'") or 0) >= 5,
-        f"实际 {scalar(f'SELECT count(*) FROM iceberg.raw.ticket_event')}",
+        "Trino 能查 raw.record_event 且按事件时间分区可见",
+        int(scalar(f"SELECT count(*) FROM iceberg.raw.record_event WHERE source_id = '{SOURCE}'") or 0) >= 5,
+        f"实际 {scalar(f'SELECT count(*) FROM iceberg.raw.record_event')}",
     )
 
     failed = [r for r in RESULTS if not r[1]]

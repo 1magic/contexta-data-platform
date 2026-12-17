@@ -1,23 +1,23 @@
-"""M8 DoD：**工单事实表**（平台 fixture + 生命周期/迟到/重开/跨租户，ADR 0014）。
+"""M8 DoD：**记录事实表**（平台 fixture + 生命周期/迟到/重开/跨租户，ADR 0014）。
 
-稳定视图 / 口径 / 唯一性断言已迁到 `data-model/tests/model/ticket_current.py`；
+稳定视图 / 口径 / 唯一性断言已迁到 `data-model/tests/model/record_current.py`；
 原编号 ①/⑦/⑧ 不在本脚本中，②-⑥/⑨ 保留原编号便于对照。
 
-bronze.ticket_event 是 append-only 事件流：一张工单会有 created / updated /
-comment_added / closed 多条。silver.ticket_current 回答的是另一件事：
-**这张工单现在是什么状态**。两者关系与 doc_asset → doc_object 同构。
+bronze.record_event 是 append-only 事件流：一条记录会有 created / updated /
+comment_added / closed 多条。silver.record_current 回答的是另一件事：
+**这条记录现在是什么状态**。两者关系与 doc_asset → doc_object 同构。
 
 要证的九件事，按执行顺序排（前半段造数据，后半段在最终状态上做全局对账）：
 
-  ① 结构对     —— silver.ticket_current 是对外的稳定 VIEW，物理表在 sqlmesh__silver
-  ② 造探针     —— 往独享源 seed_ticket_emea/probe/ 写一组固定时间戳的生命周期事件，接入 + restate
+  ① 结构对     —— silver.record_current 是对外的稳定 VIEW，物理表在 sqlmesh__silver
+  ② 造探针     —— 往独享源 seed_record_emea/probe/ 写一组固定时间戳的生命周期事件，接入 + restate
   ③ 生命周期   —— 5 条事件收成 1 行：状态/创建时间/关闭时间/事件数都对
   ④ **迟到事件** —— 补录一条更早的 created：created_at 前移、event_count +1，
                    **当前态一格都不许改**（这才是「按 occurred_at 取最新」的意义）
   ⑤ 重开       —— closed 之后来一条 open：closed_at 自动回到 NULL（不是永远留着关闭时间）
-  ⑥ **跨租户不合并** —— 同一 ticket_id 在 apac / emea 两个租户下必须是两行
-  ⑦ 口径对     —— 全表逐行：current_event_id == bronze 里该工单 occurred_at 最大的那条（双向 EXCEPT）
-  ⑧ 主键唯一   —— 无重复 (source_id, tenant_id, ticket_id)
+  ⑥ **跨租户不合并** —— 同一 record_id 在 apac / emea 两个租户下必须是两行
+  ⑦ 口径对     —— 全表逐行：current_event_id == bronze 里该记录 occurred_at 最大的那条（双向 EXCEPT）
+  ⑧ 主键唯一   —— 无重复 (source_id, tenant_id, record_id)
   ⑨ 重建安全   —— restate 之后整张表的指纹不变；顺带老表 silver.doc_object 一行没动
 
 第 ④ 和第 ⑥ 是这次的核心，理由各不相同：
@@ -27,7 +27,7 @@ comment_added / closed 多条。silver.ticket_current 回答的是另一件事�
      必须整组重算才对。
 
   ⑥ 是契约里「跨租户串数是这个项目最贵的一类事故」那句的落地。租户不进键的模型看起来
-     一切正常 —— 只是把两家的工单合成了一张，而且合并后事件数还翻倍，像「数据更全了」。
+     一切正常 —— 只是把两家的记录合成了一张，而且合并后事件数还翻倍，像「数据更全了」。
 
 退出码：
   0  全过
@@ -57,23 +57,23 @@ from runtime.sqlmesh.compose import ensure_project  # noqa: E402
 TRANSFORMS = ensure_project(DATA_MODEL)
 SQLMESH = Path(sys.executable).parent / "sqlmesh"
 
-SILVER = "iceberg.silver.ticket_current"
-BRONZE = "iceberg.bronze.ticket_event"
+SILVER = "iceberg.silver.record_current"
+BRONZE = "iceberg.bronze.record_event"
 PHYSICAL_SCHEMA = "sqlmesh__silver"
 
-# 探针源：root 独享（seed_ticket_emea/），往里写东西不会污染正常数据。
-# 选它不是随便挑的 —— 这个源本身就是「第二个工单源」，⑥ 直接用它。
-PROBE_SOURCE = "seed_ticket_emea"
+# 探针源：root 独享（seed_record_emea/），往里写东西不会污染正常数据。
+# 选它不是随便挑的 —— 这个源本身就是「第二个记录源」，⑥ 直接用它。
+PROBE_SOURCE = "seed_record_emea"
 
-# 探针工单号**每轮换一个**，不落在造数的 TCK-10427x 那一批里。
+# 探针记录号**每轮换一个**，不落在造数的 REC-10427x 那一批里。
 # 两个理由叠在一起：
 #   · ③ 断言的是精确条数，混进历史事件就永远对不齐；
 #   · 事件是 append-only 的，上一轮写进去的 7 条事件删不掉。用固定号会让「第二轮跑到
 #     ③ 时已经是 7 条事件、状态还被 ⑤ 改过」——第一版就是这么红的。
-# 所以按 m5 的老办法：每轮用一块新地（m5 每轮换对象路径，这里换工单号）。
-# 号段 TCK-900000–TCK-999999，取 epoch 秒的后 5 位 —— 两次撞上要隔 27.8 小时。
-def fresh_probe_ticket() -> str:
-    return f"TCK-{900000 + int(time.time()) % 100000:06d}"
+# 所以按 m5 的老办法：每轮用一块新地（m5 每轮换对象路径，这里换记录号）。
+# 号段 REC-900000–REC-999999，取 epoch 秒的后 5 位 —— 两次撞上要隔 27.8 小时。
+def fresh_probe_record() -> str:
+    return f"REC-{900000 + int(time.time()) % 100000:06d}"
 
 results: list[tuple[str, bool, str]] = []
 
@@ -118,19 +118,19 @@ def fmt(ts: str) -> str:
     return f"format_datetime({ts}, 'yyyy-MM-dd HH:mm:ss')"
 
 
-def probe_row(ticket: str) -> list[str]:
-    """把探针工单当前态的几列取成一行字符串，逐格比对。"""
+def probe_row(record: str) -> list[str]:
+    """把探针记录当前态的几列取成一行字符串，逐格比对。"""
     sql = (
         "SELECT current_status, coalesce(current_priority, '-'), coalesce(current_assignee, '-'), "
         f"coalesce({fmt('created_at')}, 'NULL'), coalesce({fmt('closed_at')}, 'NULL'), "
         f"{fmt('last_event_at')}, last_event_type, CAST(event_count AS VARCHAR) "
-        f"FROM {SILVER} WHERE ticket_id = '{ticket}' AND source_id = '{PROBE_SOURCE}'"
+        f"FROM {SILVER} WHERE record_id = '{record}' AND source_id = '{PROBE_SOURCE}'"
     )
     got = rows(sql)
     return got[0] if len(got) == 1 else []
 
 
-def put_event(key: str, *, ticket: str, event_type: str, occurred_at: str,
+def put_event(key: str, *, record: str, event_type: str, occurred_at: str,
               status: str, priority: str, assignee: str, note: str) -> None:
     """写一条事件对象到 landing 桶。
 
@@ -139,7 +139,7 @@ def put_event(key: str, *, ticket: str, event_type: str, occurred_at: str,
     """
     spec = registry.load(PROBE_SOURCE)
     body = {
-        "ticket_id": ticket,
+        "record_id": record,
         "event_type": event_type,
         "tenant_id": spec.defaults["tenant"],
         "priority": priority,
@@ -163,7 +163,7 @@ def ingest_and_restate(batch: str) -> bool:
     if code != 0:
         print(f"  [FATAL] 接入失败（批次 {batch}），退出码 {code}")
         return False
-    rc, out = apply_sqlmesh("--restate-model", "bronze.ticket_event")
+    rc, out = apply_sqlmesh("--restate-model", "bronze.record_event")
     if rc != 0:
         print(f"  [FATAL] restate 失败：\n{out[-1200:]}")
         return False
@@ -181,7 +181,7 @@ def fingerprint() -> str | None:
     而 `concat_ws` 更糟 —— 它直接跳过 NULL，把列错位吃掉。
     """
     raw_cols = [
-        "source_id", "tenant_id", "ticket_id",
+        "source_id", "tenant_id", "record_id",
         "current_status", "current_priority", "current_assignee",
         "CAST(created_at AS VARCHAR)", "CAST(closed_at AS VARCHAR)",
         "CAST(last_event_at AS VARCHAR)", "last_event_type", "current_event_id",
@@ -194,7 +194,7 @@ def fingerprint() -> str | None:
     #   · md5 返回 varbinary → 再 to_hex 才可比
     sql = (
         "SELECT CAST(count(*) AS VARCHAR) || '/' || coalesce(to_hex(md5(to_utf8("
-        f"array_join(array_agg(concat({cols}) ORDER BY source_id, tenant_id, ticket_id), '#')))), "
+        f"array_join(array_agg(concat({cols}) ORDER BY source_id, tenant_id, record_id), '#')))), "
         "'empty') "
         f"FROM {SILVER}"
     )
@@ -203,7 +203,7 @@ def fingerprint() -> str | None:
 
 def main() -> int:
     print("=" * 62)
-    print("M8 DoD：事件流 → 工单当前态（一工单一行）")
+    print("M8 DoD：事件流 → 记录当前态（一记录一行）")
 
     # ---------- ⓪ 预检 ----------
     print("\n⓪ 预检")
@@ -220,47 +220,47 @@ def main() -> int:
     check("SQLMesh CLI 在、Trino 连得上、bronze 读得到", True,
           f"顺手记下老表 baseline：silver.doc_object = {doc_before} 行")
 
-    # ---------- ② 造探针：一个工单的完整生命周期 ----------
-    print("\n② 造一个工单的完整生命周期（5 条事件，时间戳写死）")
-    ticket = fresh_probe_ticket()
-    # 时间戳写死是关键：event_id 由 (ticket_id, event_type, occurred_at) 派生，
+    # ---------- ② 造探针：一个记录的完整生命周期 ----------
+    print("\n② 造一个记录的完整生命周期（5 条事件，时间戳写死）")
+    record = fresh_probe_record()
+    # 时间戳写死是关键：event_id 由 (record_id, event_type, occurred_at) 派生，
     # 写死 → 每次跑 DoD 都是同一批事件 → 落 0 行 → ③ 的精确条数可以反复断言。
     lifecycle = [
-        ("created.json", "ticket_created", "2026-11-20T09:00:00Z", "new", "p2", "E99001", "建单"),
-        ("updated1.json", "ticket_updated", "2026-11-20T09:10:00Z", "open", "p3", "E99002", "改分类"),
+        ("created.json", "record_created", "2026-11-20T09:00:00Z", "new", "p2", "E99001", "建单"),
+        ("updated1.json", "record_updated", "2026-11-20T09:10:00Z", "open", "p3", "E99002", "改分类"),
         ("comment.json", "comment_added", "2026-11-20T09:20:00Z", "pending", "p3", "E99003", "等客户回复"),
-        ("updated2.json", "ticket_updated", "2026-11-20T09:30:00Z", "open", "p4", "E99004", "客户回复"),
-        ("closed.json", "ticket_closed", "2026-11-20T09:40:00Z", "closed", "p1", "E99005", "关闭"),
+        ("updated2.json", "record_updated", "2026-11-20T09:30:00Z", "open", "p4", "E99004", "客户回复"),
+        ("closed.json", "record_closed", "2026-11-20T09:40:00Z", "closed", "p1", "E99005", "关闭"),
     ]
     for key, etype, ts, status, prio, assignee, note in lifecycle:
-        put_event(key, ticket=ticket, event_type=etype, occurred_at=ts,
+        put_event(key, record=record, event_type=etype, occurred_at=ts,
                   status=status, priority=prio, assignee=assignee, note=note)
     if not ingest_and_restate("batch_20261120T0950Z"):
         return 5
-    check(f"5 条事件已接入并重算到下表层（本轮探针工单 {ticket}）", True)
+    check(f"5 条事件已接入并重算到下表层（本轮探针记录 {record}）", True)
 
     # ---------- ③ 生命周期收成一行 ----------
     print("\n③ 5 条事件 → 1 行，当前态取自 occurred_at 最大的那条")
-    got = probe_row(ticket)
+    got = probe_row(record)
     want = ["closed", "p1", "E99005", "2026-11-20 09:00:00", "2026-11-20 09:40:00",
-            "2026-11-20 09:40:00", "ticket_closed", "5"]
+            "2026-11-20 09:40:00", "record_closed", "5"]
     cols = ["状态", "优先级", "处理人", "创建时间", "关闭时间", "最后事件时间", "最后事件类型", "事件数"]
     if not got:
-        check("探针工单在 silver 里有且只有一行", False, "行数不是 1 —— 后面几格没法比")
+        check("探针记录在 silver 里有且只有一行", False, "行数不是 1 —— 后面几格没法比")
     else:
-        check("探针工单在 silver 里有且只有一行", True)
+        check("探针记录在 silver 里有且只有一行", True)
         bad = [f"{c}: {g}（期望 {w}）" for c, g, w in zip(cols, got, want) if g != w]
         check("状态/优先级/处理人取自最后一条事件，创建取最早 created，关闭取关闭那条",
               not bad, "；".join(bad) if bad else "；".join(f"{c}={g}" for c, g in zip(cols, got)))
 
     # ---------- ④ 迟到事件 ----------
     print("\n④ 补录一条更早的 created：创建时间前移，但当前态一格都不许动")
-    put_event("late_created.json", ticket=ticket, event_type="ticket_created",
+    put_event("late_created.json", record=record, event_type="record_created",
               occurred_at="2026-11-20T08:00:00Z", status="new", priority="p2",
               assignee="E99000", note="补录：上游漏传的建单事件")
     if not ingest_and_restate("batch_20261120T0951Z"):
         return 5
-    late = probe_row(ticket)
+    late = probe_row(record)
     check(
         "created_at 前移到补录那条（08:00），不是保持原来的 09:00",
         len(late) > 3 and late[3] == "2026-11-20 08:00:00",
@@ -276,21 +276,21 @@ def main() -> int:
         late[:3] == ["closed", "p1", "E99005"]
         and late[4] == "2026-11-20 09:40:00"
         and late[5] == "2026-11-20 09:40:00"
-        and late[6] == "ticket_closed",
+        and late[6] == "record_closed",
         f"实际 {late[:7]}",
     )
 
     # ---------- ⑤ 重开 ----------
     print("\n⑤ 关闭之后又来了新事件：closed_at 必须回到 NULL")
-    put_event("reopen.json", ticket=ticket, event_type="ticket_updated",
+    put_event("reopen.json", record=record, event_type="record_updated",
               occurred_at="2026-11-20T10:00:00Z", status="open", priority="p4",
               assignee="E99006", note="客户说没解决，重开")
     if not ingest_and_restate("batch_20261120T0952Z"):
         return 5
-    reopened = probe_row(ticket)
+    reopened = probe_row(record)
     check(
-        "当前状态变回 open、last_event_type 是 ticket_updated",
-        len(reopened) > 6 and reopened[0] == "open" and reopened[6] == "ticket_updated",
+        "当前状态变回 open、last_event_type 是 record_updated",
+        len(reopened) > 6 and reopened[0] == "open" and reopened[6] == "record_updated",
         f"实际 {reopened[:7]}",
     )
     check(
@@ -305,31 +305,31 @@ def main() -> int:
     )
 
     # ---------- ⑥ 跨租户不合并 ----------
-    print("\n⑥ 同号工单在两个租户下必须是两行")
+    print("\n⑥ 同号记录在两个租户下必须是两行")
     emea_spec = registry.load(PROBE_SOURCE)
     make_seed.upload(emea_spec, good=5, tag="")
     if runner.run(PROBE_SOURCE, batch_id="batch_20261120T0953Z", ignore_cursor=True, quiet=True) != 0:
         print("  [FATAL] 接入 emea 标准批次失败")
         return 5
-    rc, out = apply_sqlmesh("--restate-model", "bronze.ticket_event")
+    rc, out = apply_sqlmesh("--restate-model", "bronze.record_event")
     if rc != 0:
         print(f"  [FATAL] restate 失败：\n{out[-1200:]}")
         return 5
 
     per_tenant = rows(
-        f"SELECT tenant_id, count(*) FROM {SILVER} WHERE ticket_id = 'TCK-104271' "
+        f"SELECT tenant_id, count(*) FROM {SILVER} WHERE record_id = 'REC-104271' "
         "GROUP BY 1 ORDER BY 1"
     )
     got_map = {t: int(n) for t, n in per_tenant}
     check(
-        "TCK-104271 在 apac 与 emea 各有一行（跨租户没有被合并成一行）",
+        "REC-104271 在 apac 与 emea 各有一行（跨租户没有被合并成一行）",
         got_map.get("apac") == 1 and got_map.get("emea") == 1,
         f"实际 {got_map}",
     )
     check(
         "两行的 source_id 也不同（跨源不合并，与 bronze 的同一条原则）",
         scalar(
-            f"SELECT count(DISTINCT source_id) FROM {SILVER} WHERE ticket_id = 'TCK-104271'"
+            f"SELECT count(DISTINCT source_id) FROM {SILVER} WHERE record_id = 'REC-104271'"
         ) == "2",
         "",
     )
@@ -337,7 +337,7 @@ def main() -> int:
     # ---------- ⑨ 重建安全 + 老表不动 ----------
     print("\n⑨ restate 之后结果不变；老表一行没动")
     before = fingerprint()
-    rc, out = apply_sqlmesh("--restate-model", "silver.ticket_current")
+    rc, out = apply_sqlmesh("--restate-model", "silver.record_current")
     if rc != 0:
         print(f"  [FATAL] restate silver 失败：\n{out[-1200:]}")
         return 5

@@ -145,32 +145,32 @@ def _build_doc_asset(
     return record
 
 
-def event_id_of(ticket_id: str, event_type: str, occurred_at: str | None) -> str:
-    """事件 id = (工单号, 事件类型, 发生时间) 的指纹。
+def event_id_of(record_id: str, event_type: str, occurred_at: str | None) -> str:
+    """事件 id = (记录号, 事件类型, 发生时间) 的指纹。
 
     **这是全链路唯一的派生处**：DoD 也 import 它来算「本批应该有哪些 event_id」。
     派生化比存储好 —— 上游说什么不重要，我们按业务键重算，重导出一次也不会漂。
     """
-    identity = f"{ticket_id}|{event_type}|{occurred_at}"
+    identity = f"{record_id}|{event_type}|{occurred_at}"
     return "evt_" + hashlib.sha256(identity.encode()).hexdigest()[:16]
 
 
-def _build_ticket_event(
+def _build_record_event(
     obj: FetchedObject,
     spec: SourceSpec,
     batch_id: str,
     ingested_at: datetime,
 ) -> dict:
-    """ticket_event：事件本体在**对象正文**里，必须读一次。
+    """record_event：事件本体在**对象正文**里，必须读一次。
 
     与文档契约的两处根本差别（这两条才是「加一张表」真正贵的地方）：
 
-    ① **要读正文**。文档表靠元数据就能拼出八件套；事件表不行 —— 工单号、事件类型、
+    ① **要读正文**。文档表靠元数据就能拼出八件套；事件表不行 —— 记录号、事件类型、
        发生时间都在 JSON 里。所以 fetch 多了 read_bytes()，也就多了「正文坏了怎么办」
        这条分支（由 decide 兜住，坏对象判违规，不许炸整批）。
 
     ② **id 用业务键派生，不用内容指纹**。上游重新导出同一批事件（换缩进、补个字段）
-       时字节会变，sha 会变；但 (工单号, 事件类型, 发生时间) 不变。
+       时字节会变，sha 会变；但 (记录号, 事件类型, 发生时间) 不变。
        拿 sha 派生 id，同一事件会被落两遍，之后按天对账重复计数 —— 而且完全静默。
        所以这里**不采信**上游自带的 event_id（那不可复算），一律自己按业务键重算。
 
@@ -189,14 +189,14 @@ def _build_ticket_event(
     # 必须得到同一个 event_id，否则"同一事件不同写法"会变成两条。
     occurred_raw = body.get("occurred_at")
     occurred = iso_utc(datetime.fromisoformat(str(occurred_raw).replace("Z", "+00:00"))) if occurred_raw else None
-    event_id = event_id_of(body.get("ticket_id"), body.get("event_type"), occurred)
+    event_id = event_id_of(body.get("record_id"), body.get("event_type"), occurred)
 
     record: dict = {
         "schema_version": spec.contract_version,
         "event_id": event_id,
         "source_id": spec.source_id,
         "ingest_batch_id": batch_id,
-        "ticket_id": body.get("ticket_id"),
+        "record_id": body.get("record_id"),
         "event_type": body.get("event_type"),
         "tenant_id": body.get("tenant_id"),
         "occurred_at": occurred,
@@ -215,7 +215,7 @@ def _build_ticket_event(
 
 _BUILDERS = {
     "doc_asset": _build_doc_asset,
-    "ticket_event": _build_ticket_event,
+    "record_event": _build_record_event,
 }
 
 

@@ -22,7 +22,7 @@
 用法：
     python -m seeds.make_seed                      # 造 seed_s3_apac 的 20 份
     python -m seeds.make_seed --source seed_verify --tag 20261203T1200
-    python -m seeds.make_seed --source seed_ticket_apac --good 5
+    python -m seeds.make_seed --source seed_record_apac --good 5
 """
 
 from __future__ import annotations
@@ -49,9 +49,9 @@ LAYOUT = (
     + [("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")] * 2
 )
 
-# 事件源的固定排布：五张工单 × 五种事件类型，够覆盖枚举全值。
-TICKET_IDS = [f"TCK-{n}" for n in range(104271, 104276)]
-EVENT_TYPES = ["ticket_created", "ticket_updated", "comment_added", "ticket_updated", "ticket_closed"]
+# 事件源的固定排布：五条记录 × 五种事件类型，够覆盖枚举全值。
+RECORD_IDS = [f"REC-{n}" for n in range(104271, 104276)]
+EVENT_TYPES = ["record_created", "record_updated", "comment_added", "record_updated", "record_closed"]
 PRIORITIES = ["p2", "p3", "p1", "p2", "p4"]
 
 
@@ -86,7 +86,7 @@ def upload(spec: SourceSpec, *, good: int = 18, bad: int = 2, tag: str = "") -> 
 
     对调用方保持一个入口：DoD 脚本只关心「给这个源造一批新的」，不关心是文档还是事件。
     """
-    if spec.contract_name == "ticket_event":
+    if spec.contract_name == "record_event":
         return upload_events(spec, good=good, bad=bad, tag=tag)
     return upload_docs(spec, good=good, bad=bad, tag=tag)
 
@@ -213,7 +213,7 @@ def upload_corpus(spec: SourceSpec, *, only: str = "", root: str = "handbook/") 
 def make_event(seq: int, tag: str, tenant: str) -> dict:
     """一条事件的业务本体。**事件身份只由三个字段决定**：
 
-        (ticket_id, event_type, occurred_at)  →  event_id
+        (record_id, event_type, occurred_at)  →  event_id
 
     于是 tag 必须满足两条互相拉扯的要求：
 
@@ -223,16 +223,16 @@ def make_event(seq: int, tag: str, tenant: str) -> dict:
     做法：tag 参与发生时间的偏移（整批一起平移），而不是随 seq 乱变。
     同一 tag → 同一组时间戳 → 同一组 event_id；换 tag → 整批变成另一组事件。
     """
-    idx = seq % len(TICKET_IDS)
+    idx = seq % len(RECORD_IDS)
     # tag 决定整批的整体平移量（分钟）。没有 tag 就是基准日，造出来的数据永远一样。
     shift = int(hashlib.sha256(tag.encode()).hexdigest()[:6], 16) % 100_000 if tag else 0
     return {
-        "ticket_id": TICKET_IDS[idx],
+        "record_id": RECORD_IDS[idx],
         "event_type": EVENT_TYPES[idx],
         "tenant_id": tenant,
         "priority": PRIORITIES[idx],
         "payload": {
-            "status": "resolved" if EVENT_TYPES[idx] == "ticket_closed" else "open",
+            "status": "resolved" if EVENT_TYPES[idx] == "record_closed" else "open",
             "assignee": f"E{10000 + idx}",
             "note": f"seed {tag or 'fixed'} #{seq:02d}",
         },
@@ -257,7 +257,7 @@ def upload_events(
     所以「按 event_id 判重」的接入应该落 0 行；「按 sha 判重」的会落 N 行。
 
     为什么信封里可以多字段而契约不必扩：契约校验的是**翻译后的报文**，不是源侧原文。
-    翻译器（gate._build_ticket_event）只取它认识的键，多余字段进不了湖仓 ——
+    翻译器（gate._build_record_event）只取它认识的键，多余字段进不了湖仓 ——
     这既是隔离，也是「源头随便加字段不会把下游带崩」的保证。
     """
     fs = client()
@@ -292,7 +292,7 @@ def upload_events(
 
     # 坏样本 ②：event_type 不在白名单
     b = make_event(12, tag, tenant)
-    b["event_type"] = "ticket_reopened"
+    b["event_type"] = "record_reopened"
     fs.pipe(f"{folder}bad_event_type.json", json.dumps(b, ensure_ascii=False).encode(),
             ContentType="application/json", Metadata={"owner": "support-platform@contexta"})
     keys.append(f"{folder}bad_event_type.json")
@@ -343,7 +343,7 @@ def main(argv: list[str]) -> int:
 
     keys = upload(spec, good=args.good, bad=args.bad, tag=args.tag)
     print(f"已造 {len(keys)} 个对象 → s3://{spec.root}{args.tag + '/' if args.tag else ''}")
-    if spec.contract_name == "ticket_event":
+    if spec.contract_name == "record_event":
         print(f"  好事件 {args.good} 条；坏样本 3 条（缺 tenant / 非法 event_type / 正文不是 JSON）")
     else:
         print(f"  好数据 {args.good} 份；坏样本 2 份（非法 content_type / 缺 owner）")

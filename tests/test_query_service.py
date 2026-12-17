@@ -135,7 +135,7 @@ def test_submit_valid_query(client, fake_conn):  # noqa: ARG001
 
 
 def test_submit_invalid_dml(client):
-    resp = client.post("/queries", json={"sql": "DELETE FROM silver.ticket"})
+    resp = client.post("/queries", json={"sql": "DELETE FROM silver.record_current"})
     assert resp.status_code == 400
     assert "DELETE" in resp.json()["detail"]
 

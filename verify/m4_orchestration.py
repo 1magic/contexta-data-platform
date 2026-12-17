@@ -73,7 +73,7 @@ def run_graph(source: str, **cfg):
     """跑一遍该源自己的链（raw → bronze → silver）。返回 Dagster 的 result。
 
     注意选的是 `chain_for(source)`，不是「三个写死的 asset」——链的长短现在由契约决定
-    （ticket_event 目前没有 silver，链就短一节）。DoD 跟着链走，不跟着假设走。
+    （record_event 目前没有 silver，链就短一节）。DoD 跟着链走，不跟着假设走。
 
     `raise_on_error=False` 是必须的：默认 True 会在 step 失败时直接抛异常，
     拿不到 result，也就没法断言「失败了」和「下游没进」——而这两条正是本 DoD 的核心。
@@ -127,7 +127,7 @@ def main() -> int:
     )
 
     bronze_up = {k.to_user_string() for k in orc.BRONZE_ASSETS["doc_asset"].dependency_keys}
-    # 扇入集合要比的是「本契约下的源」，不是「全部源」—— ticket_event 的源不该出现在这里，
+    # 扇入集合要比的是「本契约下的源」，不是「全部源」—— record_event 的源不该出现在这里，
     # 它属于另一个 bronze。（第一版比的就是全部源，于是这条永远红。）
     doc_sources = {f"raw_{s}" for s in orc._SOURCES_BY_CONTRACT["doc_asset"]}
     check(
@@ -136,8 +136,8 @@ def main() -> int:
         f"bronze 上游 = {sorted(bronze_up)} / 期望 = {sorted(doc_sources)}",
     )
     check(
-        "bronze 的上游里没有别的契约的源（ticket 的源不许挂到 doc 的 bronze 上）",
-        not (bronze_up & {f"raw_{s}" for s in orc._SOURCES_BY_CONTRACT["ticket_event"]}),
+        "bronze 的上游里没有别的契约的源（record 的源不许挂到 doc 的 bronze 上）",
+        not (bronze_up & {f"raw_{s}" for s in orc._SOURCES_BY_CONTRACT["record_event"]}),
         f"实际 {sorted(bronze_up)}",
     )
     silver_up = {k.to_user_string() for k in orc.SILVER_ASSETS["doc_asset"].dependency_keys}
@@ -146,14 +146,14 @@ def main() -> int:
           f"raw 上游 = {orc.RAW_ASSETS[SOURCE].dependency_keys}")
 
     # 链长由契约决定：契约登记了 silver 就是三节，登记了 chunks 再加两节（解析 + 切片）。
-    # 2026-12-03 起两个契约都有 silver 了（补的是 silver.ticket_current），所以两边都是三节 ——
-    # 这条以前断言「ticket 是两节」，它红过一次，红得对：契约变了，链就该变。
+    # 2026-12-03 起两个契约都有 silver 了（补的是 silver.record_current），所以两边都是三节 ——
+    # 这条以前断言「record 是两节」，它红过一次，红得对：契约变了，链就该变。
     # 2026-12-04 加了解析与切片（只有 doc_asset 有），这里跟着契约走，不写死链长。
-    for src, contract in (("seed_s3_apac", "doc_asset"), ("seed_ticket_apac", "ticket_event")):
+    for src, contract in (("seed_s3_apac", "doc_asset"), ("seed_record_apac", "record_event")):
         want = [orc.raw_asset_name(src), orc.bronze_asset_name(contract)]
         if orc.CONTRACTS[contract]["silver"]:
             want.append(orc.silver_asset_name(contract))
-        # 工单是事件流，没有正文可切 —— 所以这一段只有文档契约才有。
+        # 记录是事件流，没有正文可切 —— 所以这一段只有文档契约才有。
         if orc.CONTRACTS[contract].get("chunks"):
             want.append(f"parse_{contract}")
             want.append(orc.CONTRACTS[contract]["chunks"].replace(".", "_"))

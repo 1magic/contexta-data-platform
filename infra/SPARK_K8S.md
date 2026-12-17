@@ -85,5 +85,5 @@ make -C data-platform/infra verify-mig-flex   # 仍然是 6083 / 311 的对拍
   IAM/实例角色或自定义 `CredentialsProvider`，不要把 key 写进 YAML。
 - client 模式的 driver 在 Dagster pod；cluster 模式 / SparkApplication 需要
   `spark.kubernetes.file.upload.path`（S3）和结果落 S3，属于下一步。
-- 本方案只改了 flex 的提交路径；`mig.clean_doc_asset` / `clean_ticket_activity`
+- 本方案只改了 flex 的提交路径；`mig.clean_doc_asset` / `clean_record_activity`
   仍走原来的本地子进程，后续可复用同一个 `mig.submit`。

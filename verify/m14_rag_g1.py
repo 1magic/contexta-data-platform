@@ -348,7 +348,7 @@ def main() -> int:
         # ── ⑥ 幂等只生效一次 ───────────────────────────────────────────
         print("\n⑥ 幂等键（B9）")
         key = f"idem_verify_{int(time.time())}"
-        payload = {"tool": "get_ticket", "params": {"ticket_id": "TCK-990230"}, "idempotency_key": key}
+        payload = {"tool": "get_record", "params": {"record_id": "REC-990230"}, "idempotency_key": key}
         c1, r1 = http_json("/tool/call", payload)
         c2, r2 = http_json("/tool/call", payload)
         check("两次调用都回 200", c1 == 200 and c2 == 200, f"{c1}/{c2}")
@@ -369,7 +369,7 @@ def main() -> int:
         check("库里这个 key 只有 1 行（计数验证，不是看日志）", rows_n is not None and rows_n["status"] == "done",
               str(rows_n))
 
-        c3, r3 = http_json("/tool/call", {**payload, "params": {"ticket_id": "TCK-104272"}})
+        c3, r3 = http_json("/tool/call", {**payload, "params": {"record_id": "REC-104272"}})
         check("同 key 不同请求体 → 409（不返回上一次的结果）", c3 == 409, f"http={c3}")
         check("409 的理由是 payload_mismatch", (r3.get("detail") or {}).get("code") == "payload_mismatch",
               str(r3.get("detail")))

@@ -135,7 +135,7 @@ def main() -> int:
 
     # ---------- ① 结构（**遍历所有表**，不是只看 doc_asset） ----------
     # 为什么改成循环：这里原来只验 doc_asset。加第二张表之后，那段断言对
-    # raw.ticket_event 一个字都没说 —— 一个「建表成功但分区轴错了」的表能全身而退。
+    # raw.record_event 一个字都没说 —— 一个「建表成功但分区轴错了」的表能全身而退。
     # 结构断言必须由定义驱动：RAW_TABLES 里有几张，这里就验几张。
     print(f"① raw 层结构（{len(RAW_TABLES)} 张表）")
     for name, definition in RAW_TABLES.items():

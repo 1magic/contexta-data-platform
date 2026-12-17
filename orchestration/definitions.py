@@ -13,9 +13,9 @@
                                                               ▼
                                                     build_index（PG 两路，全局一个）
 
-    raw_seed_ticket_apac ┐
-                         ├─▶ bronze_ticket_event ─▶ silver_ticket_current
-    raw_seed_ticket_emea ┘        （契约 ticket_event）
+    raw_seed_record_apac ┐
+                         ├─▶ bronze_record_event ─▶ silver_record_current
+    raw_seed_record_emea ┘        （契约 record_event）
 
     每小时的 schedule 跑「除探针源之外的全部」，见文件末尾「定时」那节。
 
@@ -170,10 +170,10 @@ SQLMESH_BIN = Path(sys.executable).parent / "sqlmesh"
 # 以及下游该拿哪个模型的输出当证据。契约没登记在这里 = 有源声明了它但编排不知道怎么跑，
 # 下面 _contract_sources() 会当场报错（不静默跳过）。
 # silver 为 None 表示这个契约暂时只到 bronze —— 现在两个契约都到底了。
-# chunks 只有文档才有：工单是事件流，没有「正文」可切。缺这个键 = 这个契约没有解析/切片两节。
+# chunks 只有文档才有：记录是事件流，没有「正文」可切。缺这个键 = 这个契约没有解析/切片两节。
 CONTRACTS: dict[str, dict[str, str | None]] = {
     "doc_asset": {"silver": "silver.doc_object", "chunks": "silver.doc_chunk"},
-    "ticket_event": {"silver": "silver.ticket_current"},
+    "record_event": {"silver": "silver.record_current"},
 }
 
 
@@ -723,7 +723,7 @@ def _make_chunk_asset(contract: str, parse_asset_name: str, chunk_model: str):
 # 和 seed 源的区别：
 #   · raw_mirror_* 是「增量镜像」，保留 modify_time 版本；
 #   · silver_flex_order_current 是 SQLMesh 取的当前态（每个 id 最新、is_delete=0）；
-#   · 不参与 CONTRACTS/bronze，因为业务库表没有 doc_asset/ticket_event 契约。
+#   · 不参与 CONTRACTS/bronze，因为业务库表没有 doc_asset/record_event 契约。
 def _make_flex_mirror_asset(source_id: str):
     @asset(name=f"raw_mirror_{source_id}", group_name="raw", compute_kind="python",
            retry_policy=RETRY_POLICY)
@@ -853,7 +853,7 @@ SILVER_ASSETS = {
     if CONTRACTS[contract]["silver"]
 }
 
-# 解析与切片只给「有 chunks 的契约」（现在是 doc_asset）。工单是事件流，没有正文可切。
+# 解析与切片只给「有 chunks 的契约」（现在是 doc_asset）。记录是事件流，没有正文可切。
 PARSE_ASSETS = {
     contract: _make_parse_asset(contract, f"bronze_{contract}")
     for contract in _SOURCES_BY_CONTRACT
@@ -1018,7 +1018,7 @@ ingest_all_job = define_asset_job(
 )
 
 # 调度周期。**这是业务口径，不是技术参数**：文档源是外部资料库，小时级延迟可以接受；
-# 工单事件流跟着一起跑（4 个源共用一次 run，单次约 40 秒，间隔 3600 秒不会堆叠）。
+# 记录事件流跟着一起跑（4 个源共用一次 run，单次约 40 秒，间隔 3600 秒不会堆叠）。
 # 要改就改这里 —— 但先想清楚「多久必须看见上游的变化」，那才是这个数字的来源。
 #
 # 时区写死 Asia/Shanghai 而不是留默认的 UTC：整点调度下两者本来就是同一个时刻

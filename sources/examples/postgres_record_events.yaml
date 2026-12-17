@@ -1,11 +1,11 @@
-# 示例：从业务库拉工单事件。
+# 示例：从业务库拉记录事件。
 # **不会被加载**：registry.list_sources() 只 glob sources/*.yaml，不递归 examples/。
 # 复制到 sources/<source_id>.yaml 并改 query 才会生效。
 
-source_id: example_pg_ticket_events
-display_name: 业务库工单事件（示例）
+source_id: example_pg_record_events
+display_name: 业务库记录事件（示例）
 
-contract: ticket_event@1.0.0
+contract: record_event@1.0.0
 
 serving: false
 
@@ -18,7 +18,7 @@ connector:
   # 游标是 updated_at（源侧最后修改时间），不是 occurred_at（业务时间）。
   # %(since)s 由连接器按 ingest_state 的水位传入；第一次跑是 1970-01-01。
   query: |
-    select event_id, ticket_id, event_type, tenant_id, priority,
+    select event_id, record_id, event_type, tenant_id, priority,
            payload, occurred_at, updated_at
       from support.events
      where updated_at > %(since)s
@@ -33,6 +33,6 @@ defaults:
   owner: support-platform@contexta
 
 notes: |
-  一行 = 一条事件；整行序列化成 JSON 交给 gate 的 ticket_event 翻译器。
-  event_id 仍由 (ticket_id, event_type, occurred_at) 重算 —— 不采信库里那一列，
+  一行 = 一条事件；整行序列化成 JSON 交给 gate 的 record_event 翻译器。
+  event_id 仍由 (record_id, event_type, occurred_at) 重算 —— 不采信库里那一列，
   否则「上游重新导出一遍」时同一事件会落两行。

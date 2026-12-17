@@ -472,10 +472,10 @@ def tool_call(req: ToolCallRequest, request: Request):
 
     def execute() -> dict:
         try:
-            out = tools.get_ticket(**{p: req.params[p] for p in spec.params})
+            out = tools.get_record(**{p: req.params[p] for p in spec.params})
         except tools.ToolUnavailable as e:
             # 降级成结构化错误而不是 500：调用方（copilot）要能继续对话，
-            # 说「工单系统暂时不可用」比整轮失败好。
+            # 说「记录服务暂时不可用」比整轮失败好。
             out = {"found": False, "error": "tool_unavailable", "detail": str(e)}
         return {
             "tool": spec.name,

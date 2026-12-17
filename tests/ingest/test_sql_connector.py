@@ -1,4 +1,4 @@
-"""业务库行 → ticket_event 对象的映射（不连真库）。"""
+"""业务库行 → record_event 对象的映射（不连真库）。"""
 
 from __future__ import annotations
 
@@ -37,8 +37,8 @@ def _spec(**connector: object) -> SimpleNamespace:
 def test_row_becomes_json_object() -> None:
     row = {
         "event_id": "e1",
-        "ticket_id": "T-1",
-        "event_type": "ticket_created",
+        "record_id": "T-1",
+        "event_type": "record_created",
         "tenant_id": "t",
         "occurred_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
         "updated_at": datetime(2026, 1, 2, tzinfo=timezone.utc),
@@ -48,7 +48,7 @@ def test_row_becomes_json_object() -> None:
     assert objs[0].key == "e1"
     assert objs[0].uri == "db://biz/e1"
     assert objs[0].connector == "dummy"
-    assert b"ticket_id" in objs[0].payload
+    assert b"record_id" in objs[0].payload
     assert objs[0].content_type == "application/json"
 
 
@@ -66,10 +66,10 @@ def test_body_column_parses_json() -> None:
     row = {
         "event_id": "e1",
         "updated_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
-        "body": '{"ticket_id":"T-1"}',
+        "body": '{"record_id":"T-1"}',
     }
     objs = Dummy([row]).discover(_spec(body_column="body"), None)
-    assert b'"ticket_id"' in objs[0].payload
+    assert b'"record_id"' in objs[0].payload
 
 
 def test_as_utc_accepts_str_and_naive() -> None:

@@ -193,7 +193,7 @@ def main() -> int:
         return 3
 
     before = run_count(conn)
-    rc, tail = run_pipeline("seed_ticket_apac")
+    rc, tail = run_pipeline("seed_record_apac")
     after = run_count(conn)
 
     check(
@@ -224,7 +224,7 @@ def main() -> int:
     if local_db.exists():
         stat_before = (local_db.stat().st_mtime_ns, local_db.stat().st_size)
         # 再跑一次，看它会不会被写。SQLite 时代每跑一次都会更新这个文件。
-        run_pipeline("seed_ticket_apac")
+        run_pipeline("seed_record_apac")
         stat_after = (local_db.stat().st_mtime_ns, local_db.stat().st_size)
         check(
             "旧 SQLite runs.db 不再被写（mtime / size 未变）",
