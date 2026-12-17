@@ -158,9 +158,10 @@ jobs:
       - name: 建 Iceberg 表（raw / bronze.doc_text / mirror）
         working-directory: data-platform
         run: |
-          python -m lakehouse.raw_tables ensure
-          python -m lakehouse.parsed_tables ensure
-          python -m lakehouse.mirror_tables ensure
+          set -e
+          python -m lakehouse.raw_tables ensure || { echo "::error::raw_tables ensure failed"; exit 1; }
+          python -m lakehouse.parsed_tables ensure || { echo "::error::parsed_tables ensure failed"; exit 1; }
+          python -m lakehouse.mirror_tables ensure || { echo "::error::mirror_tables ensure failed"; exit 1; }
 
       - name: 合成 SQLMesh 运行时工程
         working-directory: data-platform
