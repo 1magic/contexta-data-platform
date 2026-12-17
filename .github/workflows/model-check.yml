@@ -159,7 +159,11 @@ jobs:
         working-directory: data-platform
         run: |
           set -e
-          python -m lakehouse.raw_tables ensure || { echo "::error::raw_tables ensure failed"; exit 1; }
+          out=$(python -m lakehouse.raw_tables ensure 2>&1) || {
+            echo "$out"
+            echo "::error::raw_tables ensure failed: $(printf '%s' "$out" | tail -12 | tr '\n' ' ')"
+            exit 1
+          }
           python -m lakehouse.parsed_tables ensure || { echo "::error::parsed_tables ensure failed"; exit 1; }
           python -m lakehouse.mirror_tables ensure || { echo "::error::mirror_tables ensure failed"; exit 1; }
 
