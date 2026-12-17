@@ -106,7 +106,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install "sqlmesh[github,trino]" "pyspark>=3.5.10,<3.6" \
-            "pyiceberg[pyarrow,s3fs]" psycopg2-binary "psycopg[binary]" pyyaml jsonschema
+            "pyiceberg[pyarrow,s3fs]" psycopg2-binary "psycopg[binary]" pyyaml jsonschema \
+            slowapi fastapi httpx
 
       - name: 准备 Spark/Iceberg jars
         run: make -C data-platform/infra spark-setup
@@ -148,8 +149,13 @@ jobs:
             sleep 3
           done
           curl -sf http://localhost:8081/v1/info >/dev/null
+          for _ in $(seq 1 60); do
+            curl -sf http://localhost:19121/api/v1/config >/dev/null && break
+            sleep 2
+          done
+          curl -sf http://localhost:19121/api/v1/config >/dev/null
 
-      - name: 建 Iceberg 表（raw / bronze.doc_text / mig / mirror）
+      - name: 建 Iceberg 表（raw / bronze.doc_text / mirror）
         working-directory: data-platform
         run: |
           python -m lakehouse.raw_tables ensure
