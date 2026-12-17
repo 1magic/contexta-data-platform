@@ -60,7 +60,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install "sqlmesh[trino]" "pyspark>=3.5.10,<3.6" \
             "pyiceberg[pyarrow,s3fs,pyiceberg-core]" psycopg2-binary "psycopg[binary]" pymysql \
-            pyyaml jsonschema trino slowapi
+            pyyaml jsonschema trino slowapi fastapi httpx
 
       - name: 准备 Spark/Iceberg jars
         run: make -C data-platform/infra spark-setup
