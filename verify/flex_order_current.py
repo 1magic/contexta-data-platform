@@ -1,10 +1,10 @@
-"""DoD：flex 当前态（Spark 产出）与 raw 镜像的最新态一致。
+"""DoD：flex 当前态（silver）与 raw 镜像的最新态一致。
 
 这不是与旧平台 change 表的等价对拍——测试库没有 binlog/change 表，当前只能做
 **基表当前态 sanity**。它证明的是：
 
   ① 表被真写过：`$snapshots` / `$files` 都非 0，不是只看 `COUNT(*)`；
-  ② `mig` 当前态 == `raw` 里每个 `(source_id, id)` 的最新版本（`is_delete=0`）；
+  ② `silver` 当前态 == `raw` 里每个 `(source_id, id)` 的最新版本（`is_delete=0`）；
   ③ 行数一致（不是「两边都空」的假绿）；
   ④ 判别力自检：把一个数值列 +1，对拍必须报差异。
 
@@ -24,7 +24,7 @@ import sys
 
 CATALOG = "iceberg"
 
-# (mig 表, raw 表, 用来做判别力自检的数值列)
+# (silver 表, raw 表, 用来做判别力自检的数值列)
 TABLES = (
     ("flex_order_current", "cm_flex_order", "is_terraces"),
     ("flex_order_renew_current", "cm_flex_order_renew", "is_finish"),
@@ -85,24 +85,24 @@ def latest_sql(raw_table: str, cols: str) -> str:
     """
 
 
-def check_table(t: Trino, mig_table: str, raw_table: str, tamper_col: str) -> bool:
-    print(f"\n{mig_table} ↔ raw.{raw_table}")
-    cols = columns(t, "mig", mig_table)
+def check_table(t: Trino, silver_table: str, raw_table: str, tamper_col: str) -> bool:
+    print(f"\n{silver_table} ↔ raw.{raw_table}")
+    cols = columns(t, "silver", silver_table)
 
-    # prod 下 mig.<model> 是 SQLMesh 的 view；物理表在 sqlmesh__mig 下，
-    # 名字是 mig__<model>__<hash>。快照/文件数必须看物理表。
+    # prod 下 silver.<model> 是 SQLMesh 的 view；物理表在 sqlmesh__silver 下，
+    # 名字是 silver__<model>__<hash>。快照/文件数必须看物理表。
     physical = t.one(f"""
         SELECT table_name FROM {CATALOG}.information_schema.tables
-        WHERE table_schema = 'sqlmesh__mig'
-          AND table_name LIKE 'mig__{mig_table}__%'
+        WHERE table_schema = 'sqlmesh__silver'
+          AND table_name LIKE 'silver__{silver_table}__%'
         ORDER BY table_name DESC LIMIT 1
     """)
     if physical:
         snaps = t.scalar(
-            f'SELECT COUNT(*) FROM {CATALOG}.sqlmesh__mig."{physical}$snapshots"'
+            f'SELECT COUNT(*) FROM {CATALOG}.sqlmesh__silver."{physical}$snapshots"'
         )
         files = t.scalar(
-            f'SELECT COUNT(*) FROM {CATALOG}.sqlmesh__mig."{physical}$files"'
+            f'SELECT COUNT(*) FROM {CATALOG}.sqlmesh__silver."{physical}$files"'
         )
     else:
         snaps = files = 0
@@ -112,27 +112,28 @@ def check_table(t: Trino, mig_table: str, raw_table: str, tamper_col: str) -> bo
         return False
 
     latest = latest_sql(raw_table, cols)
-    mig_count = t.scalar(f"SELECT COUNT(*) FROM {CATALOG}.mig.{mig_table}")
+    silver_count = t.scalar(f"SELECT COUNT(*) FROM {CATALOG}.silver.{silver_table}")
     latest_count = t.scalar(f"SELECT COUNT(*) FROM ({latest})")
-    counts_ok = mig_count == latest_count and mig_count > 0
-    ok(f"行数一致（mig={mig_count}, raw 最新态={latest_count}）", counts_ok)
+    counts_ok = silver_count == latest_count and silver_count > 0
+    ok(f"行数一致（silver={silver_count}, raw 最新态={latest_count}）", counts_ok)
 
-    mig_minus = t.scalar(
-        f"SELECT COUNT(*) FROM (SELECT {cols} FROM {CATALOG}.mig.{mig_table} "
+    silver_minus = t.scalar(
+        f"SELECT COUNT(*) FROM (SELECT {cols} FROM {CATALOG}.silver.{silver_table} "
         f"EXCEPT {latest})"
     )
     raw_minus = t.scalar(
-        f"SELECT COUNT(*) FROM ({latest} EXCEPT SELECT {cols} FROM {CATALOG}.mig.{mig_table})"
+        f"SELECT COUNT(*) FROM ({latest} EXCEPT SELECT {cols} FROM {CATALOG}.silver.{silver_table})"
     )
-    diff_ok = mig_minus == 0 and raw_minus == 0
-    ok(f"双向 EXCEPT（mig→raw={mig_minus}, raw→mig={raw_minus}）", diff_ok)
+    diff_ok = silver_minus == 0 and raw_minus == 0
+    ok(f"双向 EXCEPT（silver→raw={silver_minus}, raw→silver={raw_minus}）", diff_ok)
 
     # 判别力自检：篡改一个数值列，必须比出差异。防「两边都空/都一个样」的假绿。
+    # 测试数据里这些列可能全是 NULL，所以用 COALESCE(col, 0) + 1，确保一定有变化。
     tampered = ", ".join(
-        f"{c} + 1" if c == tamper_col else c for c in cols.split(", ")
+        f"COALESCE({c}, 0) + 1" if c == tamper_col else c for c in cols.split(", ")
     )
     tamper_diff = t.scalar(
-        f"SELECT COUNT(*) FROM (SELECT {tampered} FROM {CATALOG}.mig.{mig_table} "
+        f"SELECT COUNT(*) FROM (SELECT {tampered} FROM {CATALOG}.silver.{silver_table} "
         f"EXCEPT {latest})"
     )
     ok(
@@ -145,7 +146,7 @@ def check_table(t: Trino, mig_table: str, raw_table: str, tamper_col: str) -> bo
 
 def main() -> int:
     print("=" * 72)
-    print("flex 当前态 DoD：Spark 产出 vs raw 镜像最新态")
+    print("flex 当前态 DoD：silver 产出 vs raw 镜像最新态")
     print("=" * 72)
 
     try:
@@ -157,11 +158,11 @@ def main() -> int:
         return 3
 
     results = []
-    for mig_table, raw_table, tamper_col in TABLES:
+    for silver_table, raw_table, tamper_col in TABLES:
         try:
-            results.append(check_table(t, mig_table, raw_table, tamper_col))
+            results.append(check_table(t, silver_table, raw_table, tamper_col))
         except Exception as exc:  # noqa: BLE001 - 表不存在/列取不到
-            print(f"  [FATAL] {mig_table}: {type(exc).__name__}: {exc}")
+            print(f"  [FATAL] {silver_table}: {type(exc).__name__}: {exc}")
             return 4
 
     print()

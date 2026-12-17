@@ -154,7 +154,6 @@ jobs:
         run: |
           python -m lakehouse.raw_tables ensure
           python -m lakehouse.parsed_tables ensure
-          python -m lakehouse.mig_tables ensure
           python -m lakehouse.mirror_tables ensure
 
       - name: 合成 SQLMesh 运行时工程

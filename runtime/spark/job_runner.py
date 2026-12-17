@@ -2,11 +2,10 @@
 
 模型仓的 Spark 作业只暴露 `run(sess, dry_run=False) -> dict`：
 - SparkSession 由平台创建（local / k8s 都由这里进入）；
-- 目标表 ensure 由平台负责（mig_tables）；
 - 参数解析、--json-out、退出码也由平台统一处理。
 
 用法：
-    python -m runtime.spark.job_runner --repo <model-repo> --job spark.clean_doc_asset \
+    python -m runtime.spark.job_runner --repo <model-repo> --job spark.my_job \
         [--dry-run] [--json-out PATH]
 """
 
@@ -112,9 +111,6 @@ def main(argv: list[str] | None = None) -> int:
     }) as sp:
         try:
             module = importlib.import_module(args.job)
-            from lakehouse import mig_tables
-
-            mig_tables.ensure_all()
             from runtime.spark.session import session
 
             sess = session(app_name="contexta-" + args.job.replace(".", "-"))

@@ -391,11 +391,11 @@ verify-silver: compose-sqlmesh  ## DoD：silver 当前态（平台结构/upsert/
 	@$(WITH_MODEL_ENV) $(PY) $(PLATFORM)/verify/data/m5_silver.py
 	@$(WITH_MODEL_ENV) CONTEXTA_SQLMESH_PROJECT=$(RUNTIME_SQLMESH) $(PY) $(DATA_MODEL)/tests/model/silver.py
 
-verify-mig:      ## DoD：mig 层（Spark 作业）产出与独立对照物一致 —— 含空壳判据（0 snapshot/0 file）
-	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m34_mig.py
+verify-flex:	## DoD：flex 当前态（silver）vs raw 镜像最新态（双向 EXCEPT + 判别力自检）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/flex_order_current.py
 
-verify-mig-flex:  ## DoD：flex 当前态（Spark）vs raw 镜像最新态（双向 EXCEPT + 判别力自检）
-	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/mig_flex_order.py
+verify-ticket-activity:	## DoD：silver.ticket_activity 与 bronze/silver.ticket_current 一致
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/silver_ticket_activity.py
 
 verify-shell:    ## DoD：视图不得指向空壳；未引用空壳数应为 0
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m35_shell.py
@@ -805,7 +805,7 @@ QUICK = purge-verify refresh-index verify-parse verify-anchor verify-index \
         verify-judge verify-fixture verify-observability verify-query
 
 VERIFY_ALL = purge-verify refresh-index verify-pg verify-raw verify-ingest verify-bronze \
-             verify-silver verify-mig verify-shell verify-audit verify-parse verify-anchor verify-index verify-vector verify-hybrid \
+             verify-silver verify-flex verify-ticket-activity verify-shell verify-audit verify-parse verify-anchor verify-index verify-vector verify-hybrid \
              verify-rebuild verify-release verify-release-state verify-checklist \
              verify-eval verify-ledger \
              verify-gate verify-trace \

@@ -114,7 +114,6 @@ jobs:
         run: |
           python -m lakehouse.raw_tables ensure
           python -m lakehouse.parsed_tables ensure
-          python -m lakehouse.mig_tables ensure
           python -m lakehouse.mirror_tables ensure
 
       - name: PG 迁移（管理员角色）

@@ -126,7 +126,6 @@ def run_static() -> int:
     try:
         if str(PLATFORM) not in sys.path:
             sys.path.insert(0, str(PLATFORM))
-        from lakehouse.mig_tables import MIG_TABLES
         from lakehouse.mirror_tables import MIRROR_TABLES
         from lakehouse.parsed_tables import doc_text_schema
         from lakehouse.raw_tables import RAW_TABLES
@@ -153,9 +152,6 @@ def run_static() -> int:
             )
         if schema == "bronze" and table == "doc_text":
             return doc_text_schema(), None
-        if schema == "mig":
-            t = MIG_TABLES.get(table)
-            return (t.schema, None) if t else (None, f"mig_tables.py 里没有 {table}")
         return None, None  # 别的写入者管的表，不在这里比对
 
     errors: list[str] = []

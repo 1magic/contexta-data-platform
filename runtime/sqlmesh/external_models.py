@@ -11,7 +11,6 @@ from typing import Any
 import yaml
 from pyiceberg import types as t
 
-from lakehouse.mig_tables import MIG_TABLES
 from lakehouse.mirror_tables import MIRROR_TABLES
 from lakehouse.parsed_tables import doc_text_schema
 from lakehouse.raw_tables import RAW_TABLES
@@ -20,10 +19,8 @@ DESCRIPTIONS = {
     "raw.doc_asset": "接入作业写入的原始文档资产（append-only，同一 asset_id 可能多行）",
     "raw.ticket_event": "接入作业写入的工单事件流（append-only，同一工单多行，按事件时间分区）",
     "bronze.doc_text": "解析层出口：对象字节解码成的归一化文本（一个内容版本一行，append-only）",
-    "mig.doc_asset": "Spark 清洗作业产出的当前有效文档资产（与 bronze.doc_asset 同结构，可逐行对拍）",
-    "mig.ticket_activity": "工单活动明细：事件流 LEFT JOIN 工单当前态（Spark 清洗产出，可与 silver.ticket_current 对拍）",
-    "raw.cm_flex_order": "灵活短租订单增量镜像（保留 modify_time 版本，供 mig 当前态模型读取）",
-    "raw.cm_flex_order_renew": "灵活短租续租单增量镜像（保留 modify_time 版本，供 mig 当前态模型读取）",
+    "raw.cm_flex_order": "灵活短租订单增量镜像（保留 modify_time 版本，供 silver 当前态模型读取）",
+    "raw.cm_flex_order_renew": "灵活短租续租单增量镜像（保留 modify_time 版本，供 silver 当前态模型读取）",
 }
 
 
@@ -59,8 +56,6 @@ def _schema_for(logical: str):
             return mirrors[table].schema
     if logical == "bronze.doc_text":
         return doc_text_schema()
-    if schema == "mig" and table in MIG_TABLES:
-        return MIG_TABLES[table].schema
     raise KeyError(f"catalog 中没有外部表 {logical}")
 
 
