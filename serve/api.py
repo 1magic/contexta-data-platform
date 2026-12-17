@@ -33,8 +33,12 @@ if str(_PLATFORM) not in sys.path:
     sys.path.insert(0, str(_PLATFORM))
 
 from fastapi import FastAPI, Header, HTTPException, Request  # noqa: E402
+from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import JSONResponse, PlainTextResponse  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
+from slowapi import Limiter, _rate_limit_exceeded_handler  # noqa: E402
+from slowapi.errors import RateLimitExceeded  # noqa: E402
+from slowapi.util import get_remote_address  # noqa: E402
 
 from serve import badcase as bc  # noqa: E402
 from serve import idempotency as idem  # noqa: E402
@@ -49,12 +53,27 @@ from serve import tracing  # noqa: E402
 # 真接 Tempo 那天只需在 `main()` 里多传一个 exporter，调用点一行不改。
 TRACING_ON = tracing.setup()
 
+# API 限流：默认按客户端 IP，60 次/分钟。
+# 生产环境应换成 RedisStorage 以便多实例共享配额。
+limiter = Limiter(key_func=get_remote_address, default_limits=["60/minute"])
+
 app = FastAPI(
     title="Contexta API",
     version="0.1.0",
     description="P1 骨架：检索 → 引用校验 → 生成。mock provider 默认开启。",
 )
 
+# CORS：未配置时不允许任何跨域来源；通过 CONTEXTA_API_CORS_ORIGINS 覆盖。
+_cors_origins = [o.strip() for o in (os.environ.get("CONTEXTA_API_CORS_ORIGINS") or "").split(",") if o.strip()]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 app.include_router(query_service.router)
 
 
@@ -174,6 +193,7 @@ class FeedbackRequest(BaseModel):
 # ────────────────────────────────────────────────────────── 健康与自述
 
 @app.get("/healthz")
+@limiter.limit("100/minute")
 def healthz():
     """**不返回 500**。一个健康检查在依赖挂掉时返回 500，会让编排器以为容器死了，
     然后重启一个本来好好的进程 —— 而真正的问题是它依赖的东西。
@@ -228,6 +248,7 @@ def _published_release_id() -> str:
 
 
 @app.get("/metrics")
+@limiter.limit("100/minute")
 def metrics_endpoint():
     """Prometheus 文本暴露：进程内指标 + 从 PG/Nessie 缓存的业务 gauge（ADR 0015）。"""
     return PlainTextResponse(
@@ -255,6 +276,7 @@ def list_tools():
 # ────────────────────────────────────────────────────────── 检索
 
 @app.post("/rag/search")
+@limiter.limit("30/minute")
 def rag_search(req: SearchRequest, request: Request,
                x_request_id: str | None = Header(default=None)):
     """返回候选。**带 resolved 提示但不做校验** —— 见 citations.py 的「承诺越重，校验越严」。"""
@@ -292,6 +314,7 @@ def rag_search(req: SearchRequest, request: Request,
 # ────────────────────────────────────────────────────────── 问答
 
 @app.post("/rag/answer")
+@limiter.limit("30/minute")
 def rag_answer(req: AnswerRequest, request: Request,
                x_request_id: str | None = Header(default=None)):
     """五字段回答。拒答也是 200 —— 它不是错误，是一个**有理由的结果**。
@@ -316,6 +339,7 @@ def rag_answer(req: AnswerRequest, request: Request,
 # ────────────────────────────────────────────────────────── 反馈 / 台账
 
 @app.post("/feedback")
+@limiter.limit("30/minute")
 def feedback(req: FeedbackRequest):
     """对一个 trace 表态。**只处理差评** —— 好评不产生待办。
 
@@ -340,6 +364,7 @@ def feedback(req: FeedbackRequest):
 
 
 @app.get("/replay/{trace_id}")
+@limiter.limit("30/minute")
 def replay(trace_id: str):
     """用 trace_id 复现当次检索。四种结论见 badcase.replay 的 docstring。"""
     try:
@@ -349,6 +374,7 @@ def replay(trace_id: str):
 
 
 @app.get("/ops/summary")
+@limiter.limit("30/minute")
 def ops_summary(origin: str = "api", window: str = "7 days"):
     """C8 要的三个新指标：延迟 P95 / 覆盖率 / 单次成本。"""
     if origin not in bc.ORIGINS:
@@ -388,6 +414,7 @@ def _record(question: str, result, top_k: int, mode: str | None) -> None:
 # ────────────────────────────────────────────────────────── 会话（单轮）
 
 @app.post("/copilot/chat")
+@limiter.limit("30/minute")
 def copilot_chat(req: ChatRequest, request: Request):
     """最小会话：单轮。
 
@@ -428,6 +455,7 @@ def copilot_chat(req: ChatRequest, request: Request):
 # ────────────────────────────────────────────────────────── 工具
 
 @app.post("/tool/call")
+@limiter.limit("30/minute")
 def tool_call(req: ToolCallRequest):
     """只读工具调用。**带幂等键** —— 现在它只读，但接口形状要能撑住以后写的那一天。
 

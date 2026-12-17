@@ -50,8 +50,29 @@ _ALLOWED_FIRST = {"SELECT", "WITH"}
 # 结果直接存 PG 的大小阈值；超过则写 S3/MinIO
 _RESULT_INLINE_BYTES = int(os.environ.get("CONTEXTA_QUERY_INLINE_BYTES", "1048576"))
 
+# 单次提交 SQL 的最大长度
+_MAX_SQL_LENGTH = int(os.environ.get("CONTEXTA_QUERY_MAX_SQL_LENGTH", "10000"))
+
 
 # ────────────────────────────────────────────────────────── 工具
+
+
+def _is_safe_identifier(name: str) -> bool:
+    """校验 name 是合法的 SQL 标识符且不含危险字符。"""
+    if not name:
+        return False
+    # 只允许字母、数字、下划线；首字符不能是数字
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+        return False
+    # 额外拒绝 SQL 关键字作为标识符
+    if name.upper() in _FORBIDDEN | _ALLOWED_FIRST:
+        return False
+    return True
+
+
+def _quote_identifier(name: str) -> str:
+    """返回双引号包裹的标识符，调用前须先通过 _is_safe_identifier 校验。"""
+    return '"' + name.replace('"', '""') + '"'
 
 
 def _now() -> str:
@@ -73,6 +94,8 @@ def _validate_sql(sql: str) -> None:
     """只接受 SELECT / WITH 查询。抛 ValueError 表示拒绝。"""
     if not sql or not isinstance(sql, str):
         raise ValueError("SQL 不能为空")
+    if len(sql) > _MAX_SQL_LENGTH:
+        raise ValueError(f"SQL 长度超过 {_MAX_SQL_LENGTH}")
     # 去掉行内注释，取第一个 token 判断
     cleaned = re.sub(r"--.*", "", sql)
     first = cleaned.split(None, 1)[0].upper()
@@ -231,7 +254,7 @@ def _run_query(query_id: str, sql: str, max_rows: int, timeout: int) -> None:
 
 
 class QuerySubmit(BaseModel):
-    sql: str = Field(min_length=1)
+    sql: str = Field(min_length=1, max_length=_MAX_SQL_LENGTH)
     timeout: int = Field(default=60, ge=1, le=600)
     max_rows: int = Field(default=10000, ge=1, le=100000)
 
@@ -389,6 +412,10 @@ def list_tables(schema: str | None = None):
 @router.get("/catalog/tables/{schema}/{table}")
 def get_table(schema: str, table: str):
     """返回表字段和最多 10 条样例。"""
+    if not _is_safe_identifier(schema):
+        raise HTTPException(status_code=400, detail="invalid_schema_identifier")
+    if not _is_safe_identifier(table):
+        raise HTTPException(status_code=400, detail="invalid_table_identifier")
     conn = _trino_conn(timeout=10)
     cur = conn.cursor()
     cur.execute(
@@ -399,7 +426,9 @@ def get_table(schema: str, table: str):
     columns = [{"name": r[0], "type": r[1], "nullable": r[2]} for r in cur]
     sample: list[dict] = []
     try:
-        cur.execute(f"SELECT * FROM iceberg.{schema}.{table} LIMIT 10")
+        quoted_schema = _quote_identifier(schema)
+        quoted_table = _quote_identifier(table)
+        cur.execute(f"SELECT * FROM iceberg.{quoted_schema}.{quoted_table} LIMIT 10")
         cols = [desc[0] for desc in cur.description]
         sample = [{col: _jsonable(val) for col, val in zip(cols, r)} for r in cur]
     except Exception:  # noqa: BLE001
