@@ -65,7 +65,9 @@ class SqlConnector:
     def rows(self, creds: dict[str, str], cfg: dict, query: str, params: dict) -> list[dict]:
         raise NotImplementedError
 
-    def discover(self, spec, since: datetime | None) -> list[FetchedObject]:
+    def discover(
+        self, spec, since: datetime | None, cursor_token: str | None = None
+    ) -> list[FetchedObject]:
         cfg = spec.connector
         fields = cfg.get("fields") or {}
         id_col = fields.get("id")

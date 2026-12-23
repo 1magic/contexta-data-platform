@@ -22,6 +22,9 @@ psycopg2-binary>=2.9
 # MySQL 连接器用纯 Python 驱动，不依赖 libmysqlclient。
 # 源 YAML 只写 credential_ref，账号密码从环境变量注入（见 ingest/credentials.py）。
 pymysql>=1.1
+# CDC producer：定时消费 MySQL binlog（ROW 格式）→ landing JSONL。
+# 纯 Python 的 binlog 解析，不依赖 Kafka/Debezium/Flink 常驻服务。
+mysql-replication>=1.0
 
 # ── data-model（湖仓侧：写 Iceberg + 接入作业 + 契约测试） ─────────
 jsonschema>=4.21

@@ -53,7 +53,48 @@ connector:
 
 - 一行 = 一条 `record_event`；`event_id` 由 gate 按业务键重算，不采信库里的列。
 - `%(since)s` 由连接器按 `ops.ingest_state` 的水位传入。
-- 只读角色、批式拉取；不做 CDC（见 ROADMAP §4）。
+- 只读角色、批式拉取；不做实时流式（CDC 走下面的 `cdc` 连接器，冷链路微批）。
+
+### cdc（CDC 落地文件，冷链路微批）
+
+```yaml
+connector:
+  type: cdc
+  bucket: ${S3_LANDING_BUCKET:-contexta-landing}
+  prefix: _cdc/flex_order/
+  format: jsonl
+  fields:
+    id: id
+```
+
+producer 把变更事件写成对象存储上的 JSONL（建议路径 `_cdc/<source_id>/dt=YYYY-MM-DD/part-*.jsonl`，文件名按时间零填充保证字典序），每行一个 JSON 对象：
+
+```json
+{"op":"c|u|d|r","change_seq":123,"change_ts":"2026-12-17T01:02:03Z",
+ "table":"cm_flex_order","row":{"id":"...", "...": "..."}}
+```
+
+- `change_seq`：同源单调递增整数（producer 用 binlog 位点 / LSN 编码），用于排序与幂等。
+- `op=d` 是墓碑，`row` 至少带主键。
+- 平台用 `python -m ingest.cdc --source <source_id>`（`make mig-flex`）消费：按文件 key 顺序、同批按 `id` 折叠取最大 `change_seq`，落 `raw.<change 表>`（`op`/`change_seq`），游标 token 记在 `ops.ingest_state.cursor_token`。
+- 每个落地文件视为原子微批；文件 key 必须全局有序，未处理的文件保持 `key > cursor_token`。
+
+producer 侧配置（`ingest.cdc_producer`，Dagster 日程/手动 `make cdc-produce SRC=<source_id>`）：
+
+```yaml
+producer:
+  type: mysql_binlog
+  credential_ref: cdc_flex     # 需要用环境变量注入的 MySQL 复制账号
+  database: platform_boyu_contractmanage  # 可选：DSN 默认库不是目标库时指定
+  table: cm_flex_order
+  server_id: 2049101           # 复制客户端 id，每个 producer 唯一
+```
+
+- 前提：源库 MySQL 5.6+、`log_bin=ON`、`binlog_format=ROW`；账号需 `REPLICATION SLAVE`、`REPLICATION CLIENT`、`SELECT`。
+- 首次运行自动做全量快照（`op=r`）并记录 `SHOW MASTER STATUS` 位点；之后按保存的 binlog file/pos 增量读取。
+- producer 位点（`log_file` / `log_pos`）存在 PG `ops.cdc_producer_state`，跨宿主机/容器共享；与消费侧的 `ops.ingest_state.cursor_token` 是两层游标。
+- 源库 binlog 过期或位点回退时，producer 自动重做全量快照（也可手工 `--snapshot`）。
+- 只输出 change 表 schema 里声明的业务列（未声明的 PII 列会被过滤，不进落地文件）。
 
 ## 凭据：只写引用名
 

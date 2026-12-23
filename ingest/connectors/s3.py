@@ -76,7 +76,7 @@ class S3Connector:
             client_kwargs={"endpoint_url": endpoint, "region_name": region},
         )
 
-    def discover(self, spec, since) -> list[FetchedObject]:
+    def discover(self, spec, since, cursor_token: str | None = None) -> list[FetchedObject]:
         fs = self._client_for(spec)
         root = spec.root
         if not fs.exists(root):

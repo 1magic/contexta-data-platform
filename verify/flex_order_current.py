@@ -1,10 +1,10 @@
-"""DoD：flex 当前态（silver）与 raw 镜像的最新态一致。
+"""DoD：flex 当前态（silver）与 raw change 表的最新态一致。
 
 这不是与旧平台 change 表的等价对拍——测试库没有 binlog/change 表，当前只能做
 **基表当前态 sanity**。它证明的是：
 
   ① 表被真写过：`$snapshots` / `$files` 都非 0，不是只看 `COUNT(*)`；
-  ② `silver` 当前态 == `raw` 里每个 `(source_id, id)` 的最新版本（`is_delete=0`）；
+  ② `silver` 当前态 == `raw` change 表里每个 `(source_id, id)` 按 `change_seq` 取最新、排除 `op='d'` 与 `is_delete=0`；
   ③ 行数一致（不是「两边都空」的假绿）；
   ④ 判别力自检：把一个数值列 +1，对拍必须报差异。
 
@@ -26,8 +26,8 @@ CATALOG = "iceberg"
 
 # (silver 表, raw 表, 用来做判别力自检的数值列)
 TABLES = (
-    ("flex_order_current", "cm_flex_order", "is_terraces"),
-    ("flex_order_renew_current", "cm_flex_order_renew", "is_finish"),
+    ("flex_order_current", "cm_flex_order_change", "is_terraces"),
+    ("flex_order_renew_current", "cm_flex_order_renew_change", "is_finish"),
 )
 
 
@@ -77,11 +77,11 @@ def latest_sql(raw_table: str, cols: str) -> str:
         SELECT {cols}
         FROM (
           SELECT *, ROW_NUMBER() OVER (
-            PARTITION BY source_id, id ORDER BY modify_time DESC
+            PARTITION BY source_id, id ORDER BY change_seq DESC
           ) AS rn
           FROM {CATALOG}.raw.{raw_table}
         ) t
-        WHERE rn = 1 AND COALESCE(is_delete, 0) = 0
+        WHERE rn = 1 AND op <> 'd' AND COALESCE(is_delete, 0) = 0
     """
 
 
@@ -146,7 +146,7 @@ def check_table(t: Trino, silver_table: str, raw_table: str, tamper_col: str) ->
 
 def main() -> int:
     print("=" * 72)
-    print("flex 当前态 DoD：silver 产出 vs raw 镜像最新态")
+    print("flex 当前态 DoD：silver 产出 vs raw change 最新态")
     print("=" * 72)
 
     try:

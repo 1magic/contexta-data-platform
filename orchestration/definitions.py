@@ -144,7 +144,7 @@ if str(PLATFORM) not in sys.path:
     sys.path.insert(0, str(PLATFORM))
 
 from runtime.sqlmesh.compose import ensure_project  # noqa: E402
-from ingest import db, mirror as mirror_run, registry, run as ingest_run  # noqa: E402
+from ingest import cdc as cdc_run, cdc_producer as cdc_producer_run, db, registry, run as ingest_run  # noqa: E402
 from parse import run as parse_run  # noqa: E402
 
 # orchestration/ 自己也得在 sys.path 上。Dagster 用 `python_file` 方式加载本文件时，
@@ -714,32 +714,69 @@ def _make_chunk_asset(contract: str, parse_asset_name: str, chunk_model: str):
     return _chunk
 
 
-# ------------------------------------------------------- flex 业务线（镜像 → 当前态）
+# ------------------------------------------------------- flex 业务线（CDC → 当前态）
 
 
-# 业务库镜像在 sources/mirror/ 下，不在 sources/*.yaml 顶层，也不走契约门禁：
-# 源表 DDL 就是结构契约。所以这里显式建两个镜像 asset + 一个 Spark 当前态 asset。
+# 业务库 CDC 源在 sources/mirror/ 下，不在 sources/*.yaml 顶层，也不走契约门禁：
+# 源表 DDL 就是结构契约。所以这里显式建两个 CDC asset + 一个 Spark 当前态 asset。
 #
 # 和 seed 源的区别：
-#   · raw_mirror_* 是「增量镜像」，保留 modify_time 版本；
-#   · silver_flex_order_current 是 SQLMesh 取的当前态（每个 id 最新、is_delete=0）；
+#   · raw_cdc_* 消费 CDC 落地文件，raw 是 change 事件表（op + change_seq）；
+#   · silver_flex_order_current 是 SQLMesh 取的当前态（按 change_seq 取最新、排除 op=d 和 is_delete）；
 #   · 不参与 CONTRACTS/bronze，因为业务库表没有 doc_asset/record_event 契约。
-def _make_flex_mirror_asset(source_id: str):
-    @asset(name=f"raw_mirror_{source_id}", group_name="raw", compute_kind="python",
+def _make_flex_cdc_producer_asset(source_id: str):
+    @asset(name=f"cdc_land_{source_id}", group_name="raw", compute_kind="python",
            retry_policy=RETRY_POLICY)
-    def _mirror(context: AssetExecutionContext) -> dict:
+    def _produce(context: AssetExecutionContext) -> dict:
+        from ingest.cdc_producer import BinlogPrivilegeError
         from ingest.credentials import CredentialError
 
         try:
-            result = mirror_run.sync(source_id)
+            result = cdc_producer_run.produce(source_id)
         except CredentialError as e:
             if os.environ.get("CONTEXTA_MIRROR_ALLOW_MISSING_CRED") == "1":
-                context.log.warning(f"镜像凭据缺失，按配置跳过：{source_id}（{e}）")
+                context.log.warning(f"CDC producer 凭据缺失，按配置跳过：{source_id}（{e}）")
+                context.add_output_metadata({"skipped": True, "reason": "credential_missing"})
+                return {"skipped": True, "events": 0}
+            raise Failure(description=f"CDC producer 失败（{source_id}）：{type(e).__name__}: {e}") from e
+        except BinlogPrivilegeError as e:
+            raise Failure(description=f"CDC producer 权限不足（{source_id}）：{e}") from e
+        except Exception as e:  # noqa: BLE001 - 源库/binlog/落地任何失败都必须红
+            raise Failure(description=f"CDC producer 失败（{source_id}）：{type(e).__name__}: {e}") from e
+        context.add_output_metadata(
+            {
+                "events": result.get("events", 0),
+                "file": result.get("file") or "",
+                "log_file": result.get("log_file") or "",
+                "log_pos": result.get("log_pos") or 0,
+                "snapshot": bool(result.get("snapshot")),
+            }
+        )
+        context.log.info(
+            f"CDC producer 完成：{source_id} 事件 {result.get('events', 0)} 条 → {result.get('file') or '(无新事件)'}"
+        )
+        return result
+
+    return _produce
+
+
+def _make_flex_cdc_asset(source_id: str):
+    @asset(name=f"raw_cdc_{source_id}", group_name="raw", compute_kind="python",
+           deps=[AssetKey(f"cdc_land_{source_id}")],
+           retry_policy=RETRY_POLICY)
+    def _cdc(context: AssetExecutionContext) -> dict:
+        from ingest.credentials import CredentialError
+
+        try:
+            result = cdc_run.sync(source_id)
+        except CredentialError as e:
+            if os.environ.get("CONTEXTA_MIRROR_ALLOW_MISSING_CRED") == "1":
+                context.log.warning(f"CDC 凭据缺失，按配置跳过：{source_id}（{e}）")
                 context.add_output_metadata({"skipped": True, "reason": "credential_missing"})
                 return {"skipped": True, "rows": 0, "rows_landed": 0, "rows_duplicated": 0}
-            raise Failure(description=f"镜像同步失败（{source_id}）：{type(e).__name__}: {e}") from e
-        except Exception as e:  # noqa: BLE001 - 源库/湖仓/PG 任何失败都必须红
-            raise Failure(description=f"镜像同步失败（{source_id}）：{type(e).__name__}: {e}") from e
+            raise Failure(description=f"CDC 同步失败（{source_id}）：{type(e).__name__}: {e}") from e
+        except Exception as e:  # noqa: BLE001 - 落地/湖仓/PG 任何失败都必须红
+            raise Failure(description=f"CDC 同步失败（{source_id}）：{type(e).__name__}: {e}") from e
         context.add_output_metadata(
             {
                 "rows_read": result.get("rows", 0),
@@ -747,28 +784,37 @@ def _make_flex_mirror_asset(source_id: str):
                 "rows_duplicated": result.get("rows_duplicated", 0),
                 "nessie_commit_hash": (result.get("commit") or "")[:16],
                 "tag": result.get("tag") or "",
-                "cursor": result.get("cursor") or "",
+                "cursor": result.get("cursor_token") or "",
             }
         )
         context.log.info(
-            f"镜像完成：{source_id} 读 {result.get('rows', 0)} 行，"
-            f"落 {result.get('rows_landed', 0)} 行，重复 {result.get('rows_duplicated', 0)} 行"
+            f"CDC 完成：{source_id} 读 {result.get('rows', 0)} 条事件，"
+            f"折叠后 {result.get('rows_collapsed', 0)}，落 {result.get('rows_landed', 0)} 行"
         )
         return result
 
-    return _mirror
+    return _cdc
 
 
-FLEX_MIRROR_ASSETS = {
-    sid: _make_flex_mirror_asset(sid) for sid in ("flex_order", "flex_order_renew")
-}
+def _make_flex_cdc_assets(source_id: str) -> list:
+    return [
+        _make_flex_cdc_producer_asset(source_id),
+        _make_flex_cdc_asset(source_id),
+    ]
+
+
+FLEX_CDC_ASSETS = [
+    asset
+    for sid in ("flex_order", "flex_order_renew")
+    for asset in _make_flex_cdc_assets(sid)
+]
 
 
 @asset(
     name="silver_flex_order_current",
     group_name="silver",
     compute_kind="sqlmesh",
-    deps=[AssetKey("raw_mirror_flex_order"), AssetKey("raw_mirror_flex_order_renew")],
+    deps=[AssetKey("raw_cdc_flex_order"), AssetKey("raw_cdc_flex_order_renew")],
     retry_policy=RETRY_POLICY,
 )
 def flex_order_current(context: AssetExecutionContext) -> dict:
@@ -835,7 +881,7 @@ def flex_order_current(context: AssetExecutionContext) -> dict:
     return {"ok": True}
 
 
-FLEX_ASSETS = [*FLEX_MIRROR_ASSETS.values(), flex_order_current]
+FLEX_ASSETS = [*FLEX_CDC_ASSETS, flex_order_current]
 
 
 # ------------------------------------------------------------------------ 装配

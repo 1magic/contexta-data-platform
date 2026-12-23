@@ -146,8 +146,9 @@ EXPECTED_ASSETS = {
     # 「同时只有一个 ready」的唯一约束就是全局语义，拆开会让两批索引互相顶替）。
     # 2026-12-04 加，红了就该这样红。
     "build_index",
-    # 业务库镜像 + silver 当前态
-    "raw_mirror_flex_order", "raw_mirror_flex_order_renew",
+    # 业务库 CDC producer + raw + silver 当前态
+    "cdc_land_flex_order", "cdc_land_flex_order_renew",
+    "raw_cdc_flex_order", "raw_cdc_flex_order_renew",
     "silver_flex_order_current",
 }
 # 探针源不该进定时任务（它装的是 m4/m5/m6 写进去的测试对象）

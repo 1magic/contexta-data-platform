@@ -24,6 +24,7 @@ from pyiceberg.types import (
     DateType,
     DecimalType,
     IntegerType,
+    LongType,
     NestedField,
     StringType,
     TimestamptzType,
@@ -117,10 +118,28 @@ _PROVENANCE: list[tuple[str, object]] = [
 
 _REQUIRED = {"id", "modify_time", "source_id", "ingest_batch_id", "ingested_at"}
 
+# CDC 变更事件表的元数据列。op: c/u/d/r；change_seq 是同源内单调递增的变更序号。
+_CHANGE_COLUMNS: list[tuple[str, object]] = [
+    ("op", StringType()),
+    ("change_seq", LongType()),
+    ("change_ts", TimestamptzType()),
+]
+
+# 墓碑（op=d）只带主键，所以业务列（除 id）必须 nullable。
+_CHANGE_REQUIRED = {"id", "source_id", "op", "change_seq", "ingest_batch_id", "ingested_at"}
+
 
 def _schema(columns: list[tuple[str, object]]) -> Schema:
     fields = [
         NestedField(i, name, typ, required=name in _REQUIRED)  # type: ignore[arg-type]
+        for i, (name, typ) in enumerate(columns, start=1)
+    ]
+    return Schema(*fields)
+
+
+def _change_schema(columns: list[tuple[str, object]]) -> Schema:
+    fields = [
+        NestedField(i, name, typ, required=name in _CHANGE_REQUIRED)  # type: ignore[arg-type]
         for i, (name, typ) in enumerate(columns, start=1)
     ]
     return Schema(*fields)
@@ -150,6 +169,25 @@ MIRROR_TABLES: dict[str, MirrorTable] = {
 }
 
 
+# CDC 变更事件表：同一源一条链路对应一张 change 表。
+# 与 row 镜像表的区别是幂等键换成 (source_id, id, change_seq) 且带 op，
+# 因此硬删除（op=d）和无 modify_time 的表都能表达。
+CHANGE_TABLES: dict[str, MirrorTable] = {
+    "flex_order": MirrorTable(
+        name="cm_flex_order_change",
+        schema=_change_schema(_FLEX_ORDER_COLUMNS + _CHANGE_COLUMNS + _PROVENANCE),
+        dedupe_key=("source_id", "id", "change_seq"),
+        comment="灵活短租订单 CDC 变更事件（op + change_seq，供 silver 当前态重放）",
+    ),
+    "flex_order_renew": MirrorTable(
+        name="cm_flex_order_renew_change",
+        schema=_change_schema(_FLEX_ORDER_RENEW_COLUMNS + _CHANGE_COLUMNS + _PROVENANCE),
+        dedupe_key=("source_id", "id", "change_seq"),
+        comment="灵活短租续租单 CDC 变更事件（op + change_seq，供 silver 当前态重放）",
+    ),
+}
+
+
 def table_for(source_id: str) -> MirrorTable:
     try:
         return MIRROR_TABLES[source_id]
@@ -158,13 +196,21 @@ def table_for(source_id: str) -> MirrorTable:
         raise KeyError(f"没有镜像表定义：{source_id!r}；已知：{known}") from None
 
 
+def change_table_for(source_id: str) -> MirrorTable:
+    try:
+        return CHANGE_TABLES[source_id]
+    except KeyError:
+        known = ", ".join(sorted(CHANGE_TABLES))
+        raise KeyError(f"没有 CDC 变更表定义：{source_id!r}；已知：{known}") from None
+
+
 def ensure_all(namespace: str = NAMESPACE) -> list[str]:
     from lakehouse.catalog import catalog
 
     cat = catalog()
     cat.create_namespace_if_not_exists(namespace)
     created: list[str] = []
-    for table in MIRROR_TABLES.values():
+    for table in [*MIRROR_TABLES.values(), *CHANGE_TABLES.values()]:
         ident = (namespace, table.name)
         if cat.table_exists(ident):
             print(f"  [exists] {namespace}.{table.name}")
@@ -183,7 +229,7 @@ def main(argv: list[str]) -> int:
         print(f"完成：新建 {len(created)} 张，其余已存在。")
         return 0
     if cmd == "list":
-        for table in MIRROR_TABLES.values():
+        for table in [*MIRROR_TABLES.values(), *CHANGE_TABLES.values()]:
             print(f"{NAMESPACE}.{table.name}  字段 {len(table.schema.fields)} 个")
             print(f"  幂等键 {'+'.join(table.dedupe_key)}")
         return 0

@@ -79,15 +79,16 @@ m9 的断言和产品改动同时发生，那会让人分不清「断言不严�
 
 ---
 
-## 二、PG 侧（服务态，可重建：计划 12 张 + 计划外 4 张）
+## 二、PG 侧（服务态，可重建：计划 12 张 + 计划外 5 张）
 
 计划 §4.3 标题写「11 张」，但清单逐行点名的实际是 12 张
 （`pii_policy` 与 `tenant_policy` 被合写在了一行）。本文件按 12 张定稿，见 ADR 0001-D3。
-第 13–16 行是计划外的，见 ADR 0004 / 0006 / 0007。
+第 13–17 行是计划外的：`idempotency_key` / `eval_report` / `chat_log` / `bad_case` /
+`cdc_producer_state`。
 
 | # | 表 | 关键列 | 写模式 | 落地 | 状态 |
 |---|---|---|---|---|---|
-| 1 | `ops.ingest_state` | source_id, partition_key, cursor_id, cursor_updated_at, last_batch_id, consecutive_failures | upsert | M1 | ✅ 已落地 |
+| 1 | `ops.ingest_state` | source_id, partition_key, cursor_id, cursor_updated_at, cursor_token, last_batch_id, consecutive_failures | upsert | M1 | ✅ 已落地（CDC 源用 `cursor_token` 存落地对象 key） |
 | 2 | `ops.run_evidence` | run_id, source_id, batch_id, stage, status, rows_*, snapshot_id, nessie_ref | append | M1 | ✅ 已落地 |
 | 3 | `gov.contract_violation` | id, source_id, contract, failed_field, severity, payload | append | M1 | ✅ 已落地 |
 | 4 | `gov.pii_policy` | level, action, role_matrix, retention | upsert | M1 | ⬜ 待建 |
@@ -103,6 +104,7 @@ m9 的断言和产品改动同时发生，那会让人分不清「断言不严�
 | 14 | `ops.eval_report` | eval_report_id, golden_set_size, metrics(jsonb), passed, index_release, embedding_model, judge_name, top_k, llm_name | append | P2（计划外） | ✅ 已落地（ADR 0006-D2。后四列是「尺子」：换编码器 / 换判据 / 换窗口 / 换生成侧，各自改变指标数值但指标名不变。`index_release` 是第五把尺子，见下） |
 | 15 | `ops.chat_log` | trace_id(PK), question, answer, refused/degraded(+理由), cited_ids(jsonb), retrieval(jsonb), mode, release_id, origin, elapsed_ms, tokens | append（**不可改**） | P2（计划外） | ✅ 已落地（ADR 0007。`retrieval` 存当次检索快照 —— 没有它就无法证明「同一个问句当时返回了别的东西」） |
 | 16 | `ops.bad_case` | bad_case_id(PK), trace_id(FK), source, severity, status, note | upsert（状态可流转） | P2（计划外） | ✅ 已落地（ADR 0007。`UNIQUE(trace_id, source)` 让规则每天扫一遍也不长重复行） |
+| 17 | `ops.cdc_producer_state` | source_id(PK), log_file, log_pos, snapshot_done, updated_at | upsert | P2（计划外） | ✅ 已落地（CDC producer 的 binlog 位点，跨宿主机/容器共享；与 `ops.ingest_state.cursor_token` 是两层游标） |
 
 ### `ops.eval_report.index_release`：第五把尺子，也是第一把「量对象的尺子」
 
@@ -139,6 +141,9 @@ m9 的断言和产品改动同时发生，那会让人分不清「断言不严�
 计划 C8 要求六指标「每条写清分母」，C10 要求「差评 / 拒答落库，带 trace_id 可回放」，
 但 §4.3 的 12 张表里没有请求记录的位置 —— 第三次遇到「点了名字没给落点」
 （前两次是 `idempotency_key` 和 `eval_report`）。
+
+同理，CDC producer 的 binlog 位点（`ops.cdc_producer_state`）也是计划外的第 17 行：
+它必须跨宿主机/容器共享，放本地文件会出现「宿主机跑一次、容器看不到位点」的双游标。
 
 两张表分开而不是合成一张，理由是**性质不同**：
 

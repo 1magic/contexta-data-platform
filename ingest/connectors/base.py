@@ -42,6 +42,8 @@ class FetchedObject:
     meta: dict[str, str] = field(default_factory=dict)
     connector: str = "s3"
     payload: bytes | None = None
+    # CDC 等非时间游标：记录产出该对象的落地文件 key / 位点 token。
+    cursor_token: str | None = None
     # 业务库连接器保留原始行（datetime/Decimal 等原生类型），镜像落湖仓时直接用它，
     # 不要从 payload 的 JSON 字符串反解，否则时间/小数类型会丢。
     row: dict | None = field(default=None, repr=False, compare=False)
@@ -53,7 +55,9 @@ class FetchedObject:
 class Connector(Protocol):
     name: str
 
-    def discover(self, spec, since: datetime | None) -> list[FetchedObject]: ...
+    def discover(
+        self, spec, since: datetime | None, cursor_token: str | None = None
+    ) -> list[FetchedObject]: ...
 
     def read_bytes(self, obj: FetchedObject) -> bytes: ...
 

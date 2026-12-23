@@ -101,10 +101,12 @@
 凭据用 `credential_ref` 引用，**不写进 YAML**。
 **判据**：新增一个非 S3 源只改 YAML + 一个 connector 实现，接入主链路不改；
 secret 不出现在 data-model 的任何文件里。
-**不做**：50+ 源广度；CDC / 流式接入（红线，见 §4）。
+**不做**：50+ 源广度；实时流式 CDC（红线，见 §4）。
 
 **进展（2026-12-10）**：已落地 `s3` / `postgres` / `mysql`（业务库行 → `record_event`），
-`credential_ref` 走 `CONTEXTA_CRED_*` 环境变量；HTTP API / 文件上传待做。
+`credential_ref` 走 `CONTEXTA_CRED_*` 环境变量；**业务库 CDC 冷链路**（binlog → 落地 JSONL →
+`raw.*_change` → silver 当前态）已落地，producer 位点存 `ops.cdc_producer_state`；
+HTTP API / 文件上传待做。
 
 ### B-03 gold 层 + knowledge_section
 
@@ -325,7 +327,7 @@ P2（A 组）AI 友好能力（暂缓）
 | 抄 Multica 31 CLI 复用 + 看板 UI | 不是数据平台的问题域 |
 | 任何形式的自动发布 | 保留评测证据门 + 人工批准 |
 | 让 agent 运行时写 Iceberg | 两仓写入边界是最值钱的东西 |
-| CDC / 实时接入 | 证据锚点依赖 Nessie commit，流式会另立真相；单开项目 |
+| 实时流式 CDC | 证据锚点依赖 Nessie commit，流式会另立真相；当前只做冷链路微批（binlog → 落地文件 → 批式入湖），单开项目 |
 | BI / 即席分析 | 已有五个现成界面（Swagger / Dagster / Trino / MinIO / Nessie） |
 | 多写入引擎（同一张表两个引擎写） | 破坏两仓「谁写数据」的单一边界。注意口径：**计算**可以多引擎（见 §5.3），**写入**不行 |
 | 50+ 数据源广度 | 加源只改 YAML 已够用 |

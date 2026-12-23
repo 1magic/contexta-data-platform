@@ -19,6 +19,7 @@ import sys
 from datetime import datetime
 
 from ingest.connectors.base import Connector, FetchedObject, FetchError
+from ingest.connectors.cdc import CdcConnector
 from ingest.connectors.mysql import MySqlConnector
 from ingest.connectors.postgres import PostgresConnector
 from ingest.connectors.s3 import S3Connector
@@ -27,6 +28,7 @@ _CONNECTORS: dict[str, Connector] = {
     "s3": S3Connector(),
     "postgres": PostgresConnector(),
     "mysql": MySqlConnector(),
+    "cdc": CdcConnector(),
 }
 
 
@@ -39,8 +41,10 @@ def get(name: str) -> Connector:
         ) from None
 
 
-def discover(spec, since: datetime | None = None) -> list[FetchedObject]:
-    return get(spec.connector["type"]).discover(spec, since)
+def discover(
+    spec, since: datetime | None = None, cursor_token: str | None = None
+) -> list[FetchedObject]:
+    return get(spec.connector["type"]).discover(spec, since, cursor_token=cursor_token)
 
 
 def read_bytes(obj: FetchedObject) -> bytes:

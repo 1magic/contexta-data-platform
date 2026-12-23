@@ -3,10 +3,10 @@
 契约管线是 fetch → gate → land；镜像是 fetch → land（源表 DDL 就是结构契约）。
 落湖仓复用 `land.append_rows` 的幂等键 + Nessie tag，所以镜像同样可回滚。
 
-用法：
-    python -m ingest.mirror --source flex_order --dry-run
-    python -m ingest.mirror --source flex_order
-    python -m ingest.mirror --source flex_order --ignore-cursor
+用法（DB 源已切 CDC 落地文件的请改用 `python -m ingest.cdc`，本模块留给仍走轮询的镜像源）：
+    python -m ingest.mirror --source <source_id> --dry-run
+    python -m ingest.mirror --source <source_id>
+    python -m ingest.mirror --source <source_id> --ignore-cursor
 """
 
 from __future__ import annotations
@@ -50,6 +50,10 @@ def sync(
     dry_run: bool = False,
 ) -> dict:
     spec = registry.load_mirror(source_id)
+    if spec.connector.get("type") == "cdc":
+        raise RuntimeError(
+            f"源 {source_id} 已切到 CDC 落地文件，请用 `python -m ingest.cdc --source {source_id}`"
+        )
     table = mirror_tables.table_for(source_id)
     bid = batch_id or default_batch_id()
 

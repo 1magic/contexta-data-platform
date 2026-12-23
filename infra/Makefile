@@ -391,8 +391,11 @@ verify-silver: compose-sqlmesh  ## DoD：silver 当前态（平台结构/upsert/
 	@$(WITH_MODEL_ENV) $(PY) $(PLATFORM)/verify/data/m5_silver.py
 	@$(WITH_MODEL_ENV) CONTEXTA_SQLMESH_PROJECT=$(RUNTIME_SQLMESH) $(PY) $(DATA_MODEL)/tests/model/silver.py
 
-verify-flex:	## DoD：flex 当前态（silver）vs raw 镜像最新态（双向 EXCEPT + 判别力自检）
+verify-flex:	## DoD：flex 当前态（silver）vs raw change 最新态（双向 EXCEPT + 判别力自检）
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/flex_order_current.py
+
+verify-cdc:      ## DoD：CDC 冷链路（位点持久化/续读幂等/墓碑/PII 过滤/过期重快照/权限边界）
+	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/cdc_cold_chain.py
 
 verify-record-activity:	## DoD：silver.record_activity 与 bronze/silver.record_current 一致
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/silver_record_activity.py
@@ -400,14 +403,19 @@ verify-record-activity:	## DoD：silver.record_activity 与 bronze/silver.record
 verify-shell:    ## DoD：视图不得指向空壳；未引用空壳数应为 0
 	@$(WITH_ENV) $(PY) $(PLATFORM)/verify/m35_shell.py
 
-mig-flex: compose-sqlmesh  ## flex 业务线：增量镜像 → SQLMesh Spark gateway 当前态
-	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m ingest.mirror --source flex_order
-	@$(WITH_ENV) cd $(PLATFORM) && $(PY) -m ingest.mirror --source flex_order_renew
+cdc-produce:     ## CDC producer：MySQL binlog → landing JSONL（make cdc-produce SRC=flex_order）
+	@$(WITH_MODEL_ENV) cd $(PLATFORM) && $(PY) -m ingest.cdc_producer --source $(or $(SRC),flex_order) $(if $(SNAPSHOT),--snapshot,)
+
+mig-flex: compose-sqlmesh  ## flex 业务线：MySQL binlog → landing JSONL → raw change 表 → SQLMesh Spark gateway 当前态
+	@$(WITH_MODEL_ENV) cd $(PLATFORM) && $(PY) -m ingest.cdc_producer --source flex_order
+	@$(WITH_MODEL_ENV) cd $(PLATFORM) && $(PY) -m ingest.cdc_producer --source flex_order_renew
+	@$(WITH_MODEL_ENV) cd $(PLATFORM) && $(PY) -m ingest.cdc --source flex_order
+	@$(WITH_MODEL_ENV) cd $(PLATFORM) && $(PY) -m ingest.cdc --source flex_order_renew
 	@# 第 1 步：把新模型加进 prod state（首次/模型定义变更时）。
 	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) --log-file-dir /tmp/sqlmesh-logs plan prod --auto-apply --no-prompts
 	@# 第 2 步：EXTERNAL 内容变化 SQLMesh 看不见，显式 restate flex 两张表。
 	@$(WITH_ENV) cd $(TRANSFORMS) && $(SQLMESH) --log-file-dir /tmp/sqlmesh-logs plan prod --auto-apply --no-prompts \
-		--restate-model mig.flex_order_current --restate-model mig.flex_order_renew_current
+		--restate-model silver.flex_order_current --restate-model silver.flex_order_renew_current
 
 parse: compose-sqlmesh $(STACK_PREREQS)  ## 解析正文并重切：字节 → bronze.doc_text → silver.doc_chunk
 	@test -x $(SQLMESH_BIN) || (echo "先 make env"; exit 1)
@@ -753,7 +761,7 @@ orchestrate: dagster-home  ## 跑一次编排链（raw → bronze → silver）�
 	@$(WITH_ENV) DAGSTER_HOME=$(DAGSTER_HOME) $(PY) $(ORCHESTRATION)/run.py \
 		--source $(or $(SRC),seed_s3_apac) $(if $(FULL),--ignore-cursor,)
 
-orchestrate-flex: dagster-home  ## 跑一次 flex 业务线（镜像 → Spark 当前态）
+orchestrate-flex: dagster-home  ## 跑一次 flex 业务线（CDC → raw change → Spark 当前态）
 	@test -x $(PY) || (echo "先 make env"; exit 1)
 	@$(WITH_ENV) DAGSTER_HOME=$(DAGSTER_HOME) $(PY) $(ORCHESTRATION)/run.py --flex
 
@@ -805,7 +813,7 @@ QUICK = purge-verify refresh-index verify-parse verify-anchor verify-index \
         verify-judge verify-fixture verify-observability verify-query
 
 VERIFY_ALL = purge-verify refresh-index verify-pg verify-raw verify-ingest verify-bronze \
-             verify-silver verify-flex verify-record-activity verify-shell verify-audit verify-parse verify-anchor verify-index verify-vector verify-hybrid \
+             verify-silver verify-flex verify-cdc verify-record-activity verify-shell verify-audit verify-parse verify-anchor verify-index verify-vector verify-hybrid \
              verify-rebuild verify-release verify-release-state verify-checklist \
              verify-eval verify-ledger \
              verify-gate verify-trace \

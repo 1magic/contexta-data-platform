@@ -117,7 +117,7 @@ def record_violation(
 
 def load_state(conn, source_id: str) -> dict | None:
     row = conn.execute(
-        """SELECT cursor_updated_at, cursor_id, last_batch_id, last_ref,
+        """SELECT cursor_updated_at, cursor_id, cursor_token, last_batch_id, last_ref,
                   last_commit_hash, last_success_at, consecutive_failures
              FROM ops.ingest_state WHERE source_id = %s AND partition_key = ''""",
         (source_id,),
@@ -127,6 +127,7 @@ def load_state(conn, source_id: str) -> dict | None:
     keys = (
         "cursor_updated_at",
         "cursor_id",
+        "cursor_token",
         "last_batch_id",
         "last_ref",
         "last_commit_hash",
@@ -145,27 +146,32 @@ def save_success(
     batch_id: str,
     ref: str,
     commit: str,
+    cursor_token: str | None = None,
 ) -> None:
     """**提交式推进**：这个函数只能在 Iceberg 真的落盘成功之后调用。
 
     反过来（先推水位再落盘）= 进程一被杀，这批数据永远不来、系统还以为跑过了。
     恢复失败计数也在这一句里 —— 成功一次就把 consecutive_failures 清零。
+
+    `cursor_token` 是 CDC 等非时间游标；未传的旧调用方用 COALESCE 保留已有值。
     """
     conn.execute(
         """INSERT INTO ops.ingest_state
-               (source_id, partition_key, cursor_updated_at, cursor_id, last_batch_id,
-                last_ref, last_commit_hash, last_success_at, consecutive_failures, updated_at)
-           VALUES (%s, '', %s, %s, %s, %s, %s, now(), 0, now())
+               (source_id, partition_key, cursor_updated_at, cursor_id, cursor_token,
+                last_batch_id, last_ref, last_commit_hash, last_success_at,
+                consecutive_failures, updated_at)
+           VALUES (%s, '', %s, %s, %s, %s, %s, %s, now(), 0, now())
            ON CONFLICT (source_id, partition_key) DO UPDATE
               SET cursor_updated_at    = EXCLUDED.cursor_updated_at,
                   cursor_id            = EXCLUDED.cursor_id,
+                  cursor_token         = COALESCE(EXCLUDED.cursor_token, ops.ingest_state.cursor_token),
                   last_batch_id        = EXCLUDED.last_batch_id,
                   last_ref             = EXCLUDED.last_ref,
                   last_commit_hash     = EXCLUDED.last_commit_hash,
                   last_success_at      = now(),
                   consecutive_failures = 0,
                   updated_at           = now()""",
-        (source_id, cursor_at, cursor_id, batch_id, ref, commit),
+        (source_id, cursor_at, cursor_id, cursor_token, batch_id, ref, commit),
     )
 
 

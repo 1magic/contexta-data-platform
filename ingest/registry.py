@@ -56,7 +56,7 @@ SOURCES_DIR = Path(__file__).resolve().parents[1] / "sources"
 # 业务库镜像源放在子目录：`list_sources()` 只 glob 顶层，daemon 不会把它们当契约源建 asset。
 MIRROR_DIR = SOURCES_DIR / "mirror"
 
-CONNECTOR_TYPES = frozenset({"s3", "postgres", "mysql"})
+CONNECTOR_TYPES = frozenset({"s3", "postgres", "mysql", "cdc"})
 
 # 这些键一旦出现在 YAML 里，就是凭据被写进了版本库。`credential_ref` 是名字，不在名单里。
 _SECRET_KEYS = {
@@ -87,6 +87,8 @@ class SourceSpec:
     defaults: dict[str, str] = field(default_factory=dict)
     display_name: str = ""
     notes: str = ""
+    # CDC producer 配置（例如 mysql_binlog）；不是平台消费端连接信息。
+    producer: dict[str, object] = field(default_factory=dict)
 
     @property
     def contract_name(self) -> str:
@@ -98,8 +100,8 @@ class SourceSpec:
 
     @property
     def root(self) -> str:
-        """s3fs 用的路径：`bucket/prefix/`。非 s3 源返回空串（它们没有桶）。"""
-        if self.connector.get("type") != "s3":
+        """s3fs 用的路径：`bucket/prefix/`。非 S3 类源返回空串（它们没有桶）。"""
+        if self.connector.get("type") not in ("s3", "cdc"):
             return ""
         prefix = self.prefix.strip("/")
         return f"{self.bucket}/{prefix}/" if prefix else f"{self.bucket}/"
@@ -108,7 +110,7 @@ class SourceSpec:
     def location(self) -> str:
         """给人看的地址。**不解析凭据** —— 这里只显示引用名，不碰真值。"""
         ctype = self.connector.get("type")
-        if ctype == "s3":
+        if ctype in ("s3", "cdc"):
             return f"s3://{self.root}"
         if ctype in ("postgres", "mysql"):
             return f"{ctype}://{self.connector.get('credential_ref') or '?'}"
@@ -178,9 +180,18 @@ def parse_spec(source_id: str, data: dict) -> SourceSpec:
 
     bucket = ""
     prefix = ""
-    if ctype == "s3":
+    if ctype in ("s3", "cdc"):
         bucket = _resolve_env(_require(connector, "bucket"))
         prefix = _resolve_env(str(connector.get("prefix") or ""))
+        if ctype == "cdc":
+            fmt = str(connector.get("format") or "jsonl")
+            if fmt != "jsonl":
+                raise SourceSpecError(
+                    f"{source_id}.yaml 的 cdc 连接器只支持 format=jsonl，现在是 {fmt!r}"
+                )
+            fields = connector.get("fields")
+            if fields is not None and not isinstance(fields, dict):
+                raise SourceSpecError(f"{source_id}.yaml 的 connector.fields 必须是对象")
     else:
         if not connector.get("credential_ref"):
             raise SourceSpecError(
@@ -195,6 +206,12 @@ def parse_spec(source_id: str, data: dict) -> SourceSpec:
                 f"{source_id}.yaml 的 connector.fields 必须给 id / updated_at"
             )
 
+    producer_raw = data.get("producer") or {}
+    if not isinstance(producer_raw, dict):
+        raise SourceSpecError(f"{source_id}.yaml 的 producer 必须是对象")
+    if producer_raw:
+        _check_no_secrets(producer_raw, "producer")
+
     return SourceSpec(
         source_id=source_id,
         contract=contract,
@@ -205,6 +222,7 @@ def parse_spec(source_id: str, data: dict) -> SourceSpec:
         defaults={str(k): str(v) for k, v in (data.get("defaults") or {}).items()},
         display_name=str(data.get("display_name") or ""),
         notes=str(data.get("notes") or ""),
+        producer=producer_raw,
     )
 
 

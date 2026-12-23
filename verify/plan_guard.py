@@ -126,15 +126,15 @@ def run_static() -> int:
     try:
         if str(PLATFORM) not in sys.path:
             sys.path.insert(0, str(PLATFORM))
-        from lakehouse.mirror_tables import MIRROR_TABLES
+        from lakehouse.mirror_tables import CHANGE_TABLES, MIRROR_TABLES
         from lakehouse.parsed_tables import doc_text_schema
         from lakehouse.raw_tables import RAW_TABLES
     except Exception as exc:  # noqa: BLE001 - 缺依赖/路径错，统一按环境错误
         print(f"  ✗ 加载表定义失败：{type(exc).__name__}: {exc}", file=sys.stderr)
         return EXIT_USAGE
 
-    # MIRROR_TABLES 的 key 是 source_id（flex_order），这里按真实表名查。
-    mirror_by_name = {t.name: t for t in MIRROR_TABLES.values()}
+    # MIRROR_TABLES / CHANGE_TABLES 的 key 是 source_id（flex_order），这里按真实表名查。
+    mirror_by_name = {t.name: t for t in [*MIRROR_TABLES.values(), *CHANGE_TABLES.values()]}
 
     def schema_for(bare: str):
         """<schema>.<table> → (Iceberg Schema, None) / (None, 错误) / (None, None)=跳过。"""

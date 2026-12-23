@@ -86,7 +86,7 @@ def rejects(c: psycopg.Connection, sql: str, expect: str) -> tuple[bool, str]:
 
 EXPECTED_TABLES = {
     ("ops", "ingest_state"): {
-        "source_id", "partition_key", "cursor_updated_at", "cursor_id",
+        "source_id", "partition_key", "cursor_updated_at", "cursor_id", "cursor_token",
         "last_batch_id", "last_snapshot_id", "last_success_at",
         "consecutive_failures", "updated_at",
         "last_ref", "last_commit_hash",
@@ -100,6 +100,9 @@ EXPECTED_TABLES = {
     ("gov", "contract_violation"): {
         "id", "occurred_at", "source_id", "batch_id", "asset_ref",
         "contract", "failed_field", "severity", "payload",
+    },
+    ("ops", "cdc_producer_state"): {
+        "source_id", "log_file", "log_pos", "snapshot_done", "updated_at",
     },
 }
 

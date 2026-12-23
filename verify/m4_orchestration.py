@@ -113,7 +113,8 @@ def main() -> int:
     sources = registry.list_sources()
     want_raw = sorted(f"raw_{s}" for s in sources)
     raw_contract_keys = sorted(
-        k for k in keys if k.startswith("raw_") and not k.startswith("raw_mirror_")
+        k for k in keys
+        if k.startswith("raw_") and not k.startswith(("raw_mirror_", "raw_cdc_"))
     )
     check(
         "raw asset 数 == 源数，且每个源一个（不是共用一个 raw_doc_asset）",
